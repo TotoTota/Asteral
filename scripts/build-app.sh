@@ -1,0 +1,59 @@
+#!/bin/zsh
+# Builds Asteral.app and Asteral Code.app into ./dist (release build, icons, ad-hoc signatures).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Keep every build byproduct inside this folder: SwiftPM writes to ~/.swiftpm and ~/Library otherwise,
+# and the compiler and icon renderer use the system temp folder.
+export HOME="$PWD/.swiftpm-cache/home" TMPDIR="$PWD/.build/tmp/"
+mkdir -p "$HOME" "$TMPDIR"
+SPM=(--manifest-cache local --cache-path .swiftpm-cache --config-path .swiftpm-cache/config --security-path .swiftpm-cache/security)
+# SwiftPM always creates these (empty) folders in the real home. Remove the ones this build created.
+REAL_HOME=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory | awk '{print $2}')
+SWIFTPM_DIRS=("$REAL_HOME/.swiftpm" "$REAL_HOME/Library/Caches/org.swift.swiftpm" "$REAL_HOME/Library/org.swift.swiftpm")
+typeset -A PREEXISTING
+for d in "${SWIFTPM_DIRS[@]}"; do [[ -e "$d" ]] && PREEXISTING[$d]=1; done
+# The Command Line Tools 27.2 ship SwiftUI's 27.2 SDK, whose @State is a macro, without the SwiftUI macro plugin
+# (only Xcode has it), so nothing using SwiftUI compiles against it. Then build against the macOS 26 SDK that the
+# tools still include (the apps target macOS 15 either way); SwiftTerm then takes its pre-6.4 code paths.
+SDK_FLAGS=()
+CLT=$(xcode-select -p 2>/dev/null || true)
+if [[ -z "${SDKROOT:-}" && "$CLT" == */CommandLineTools && ! -e "$CLT/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]] \
+   && [[ "$(readlink "$CLT/SDKs/MacOSX.sdk")" == MacOSX27* && -d "$CLT/SDKs/MacOSX26.sdk" ]]; then
+  export SDKROOT="$CLT/SDKs/MacOSX26.sdk"
+  SDK_FLAGS=(-Xswiftc -DASTERAL_SDK26)
+  echo "Building against $(readlink "$SDKROOT" || echo MacOSX26.sdk): these Command Line Tools have no SwiftUI macro plugin for the 27 SDK."
+elif [[ "${SDKROOT:-}" == *MacOSX26* ]]; then
+  SDK_FLAGS=(-Xswiftc -DASTERAL_SDK26)
+fi
+swift build -c release "${SPM[@]}" "${SDK_FLAGS[@]}"
+for d in "${SWIFTPM_DIRS[@]}"; do
+  if [[ -z "${PREEXISTING[$d]:-}" && -d "$d" && -z "$(find "$d" -type f)" ]]; then rm -r "$d"; fi
+done
+
+bundle() { # name executable plist icon-variant
+  local APP="dist/$1.app"
+  rm -rf "$APP"
+  mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+  cp ".build/release/$2" "$APP/Contents/MacOS/$2"
+  cp "$3" "$APP/Contents/Info.plist"
+  local ICONSET=".build/icons/$4/AppIcon.iconset"
+  rm -rf "$ICONSET"
+  swift scripts/make-icon.swift "$ICONSET" "$4"
+  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+  codesign --force --sign - "$APP"
+  echo "Built $APP"
+}
+bundle "Asteral" Asteral Resources/Info.plist app
+bundle "Asteral Code" AsteralCode Resources/AsteralCode-Info.plist code
+# The apps carry the scripts they run, so a copy of just the two apps can still set everything up
+# (each script works on the Asteral folder the app passes in ASTERAL_ROOT). Signed again with them inside.
+cp scripts/build-llama-inkling.sh "dist/Asteral.app/Contents/Resources/build-llama-inkling.sh"
+cp scripts/engine-tools/asteral-measure.cpp "dist/Asteral.app/Contents/Resources/asteral-measure.cpp"
+cp scripts/engine-tools/inkling-indexed-bias.patch "dist/Asteral.app/Contents/Resources/inkling-indexed-bias.patch"
+cp scripts/build-llama-qwen4.sh "dist/Asteral.app/Contents/Resources/build-llama-qwen4.sh"
+cp scripts/engine-tools/qwen4exp-loop.patch "dist/Asteral.app/Contents/Resources/qwen4exp-loop.patch"
+codesign --force --sign - "dist/Asteral.app"
+cp scripts/install-video-tools.sh "dist/Asteral Code.app/Contents/Resources/install-video-tools.sh"
+cp scripts/install-safeagents.sh "dist/Asteral Code.app/Contents/Resources/install-safeagents.sh"
+cp scripts/safeagents/asteral_rules.py "dist/Asteral Code.app/Contents/Resources/asteral_rules.py"
+codesign --force --sign - "dist/Asteral Code.app"

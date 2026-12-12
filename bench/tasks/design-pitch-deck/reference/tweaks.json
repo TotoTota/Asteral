@@ -1,0 +1,5 @@
+{"tweaks": [
+  {"name": "--accent", "label": "Accent", "type": "color", "value": "#1F6F8B"},
+  {"name": "--title-size", "label": "Title size", "type": "range", "min": 72, "max": 140, "step": 4, "unit": "px", "value": "104"},
+  {"name": "--pad", "label": "Margins", "type": "range", "min": 80, "max": 200, "step": 10, "unit": "px", "value": "140"}
+]}
