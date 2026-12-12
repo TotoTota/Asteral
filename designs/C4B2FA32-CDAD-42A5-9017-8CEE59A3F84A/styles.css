@@ -1,2 +1,0 @@
-/* Motion styles: the look of every element at rest. No CSS transitions or @keyframes. */
-.stage { background: var(--color-bg, #fff); }

@@ -1,8 +1,0 @@
-{
-  "tweaks": [
-    { "name": "--accent", "label": "Aqua accent", "type": "color", "value": "#6FD9E8" },
-    { "name": "--bg", "label": "Background navy", "type": "color", "value": "#0A1526" },
-    { "name": "--title-size", "label": "Hook headline size", "type": "range", "min": 72, "max": 120, "step": 4, "unit": "px", "value": "92" },
-    { "name": "--t-muted", "label": "Muted text", "type": "color", "value": "#94AAC1" }
-  ]
-}
