@@ -1,0 +1,3 @@
+{ "concept": "A gallery of every motion block", "personality": "bold", "principles": ["Every block once"], "duration": 36,
+  "scenes": [{ "name": "Blocks 1", "start": 0, "end": 3, "purpose": "text" }],
+  "beats": [{ "at": 0.5, "target": "#t1 .mk-word", "move": "mask reveal", "ease": "expoOut", "duration": 0.7 }] }

@@ -1,0 +1,7 @@
+{
+  "title": "Fix invoice totals",
+  "category": "Bug fix",
+  "language": "Python",
+  "timeoutMinutes": 20,
+  "prompt": "Customers report that invoice totals are sometimes off by a cent, and finance says enterprise invoices charge tax on the wrong amount. Fix the invoicing package so every amount follows the rules in README.md exactly. Keep the public functions and their names. Use only the standard library."
+}

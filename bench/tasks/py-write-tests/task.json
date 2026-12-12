@@ -1,0 +1,7 @@
+{
+  "title": "Write tests that catch bugs",
+  "category": "Testing",
+  "language": "Python",
+  "timeoutMinutes": 20,
+  "prompt": "textutils.py has no tests. Write thorough unit tests for both functions in tests/test_textutils.py using unittest from the standard library. Cover the edge cases the docstrings describe. The tests must pass against the current code, which is correct."
+}

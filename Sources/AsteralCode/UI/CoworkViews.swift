@@ -1,0 +1,328 @@
+import AppKit
+import AsteralBrand
+import SwiftUI
+
+// Cowork's task view (docs/COWORK_REDESIGN.md, step 4): the right panel with Progress, Outputs, Context and Changes.
+
+/// Where a Cowork task stands, in a few words (the header, the panel, the sidebar).
+@MainActor
+enum CoworkPhase {
+    static func text(_ s: AgentSession) -> String {
+        if s.record.cowork?.queued != nil { return "Queued" }
+        if s.pendingPlan != nil { return "Plan ready for you" }
+        if s.pendingPermission != nil || s.pendingPause != nil { return "Needs you" }
+        let staged = s.record.cowork?.staged == true
+        if s.running {
+            guard staged else { return "Working" }
+            if s.record.cowork?.approved != true { return "Looking and planning" }
+            let todos = s.record.todos
+            if let i = todos.firstIndex(where: { $0.status == "in_progress" }) { return "Step \(i + 1) of \(todos.count)" }
+            return todos.allSatisfy { $0.status == "completed" } && !todos.isEmpty ? "Checking the work" : "Working"
+        }
+        if staged && s.record.cowork?.approved == true { return "Done" }
+        return s.record.items.isEmpty ? "Not started" : "Waiting for you"
+    }
+
+    /// When the current step (or the turn) started, for the elapsed time.
+    static func stepStart(_ s: AgentSession) -> Date? {
+        let items = s.record.items
+        guard let i = items.lastIndex(where: { $0.kind == .user || ($0.kind == .notice && CoworkSteps.isStepNotice($0.text)) }) else { return nil }
+        return items[i].date
+    }
+}
+
+/// The task panel's remembered layout: open or closed, and which sections are folded. Kept in the Asteral folder
+/// (`data/code/cowork/panel.json`), since the app clears its macOS preferences.
+struct CoworkPanelPrefs: Codable, Equatable {
+    var open = true
+    var folded: Set<String> = []
+    /// "Keep Qwen" on the Cowork home's offer to switch to Inkling.
+    var keepQwen: Bool?
+
+    private static var file: URL { CoworkStore.folder.appendingPathComponent("panel.json") }
+    static func load() -> CoworkPanelPrefs { (try? JSONDecoder().decode(Self.self, from: Data(contentsOf: file))) ?? CoworkPanelPrefs() }
+    func save() { try? JSONEncoder().encode(self).write(to: Self.file, options: .atomic) }
+}
+
+/// The right panel of a Cowork task: Progress, Outputs (with the viewer), Context, and Changes (keep or undo).
+struct CoworkTaskPanel: View {
+    @ObservedObject var session: AgentSession
+    @Binding var prefs: CoworkPanelPrefs
+    @Binding var wide: Bool
+    @EnvironmentObject var engine: EngineConnection
+    @State private var shown: URL?
+
+    var body: some View {
+        let changes = session.coworkChanges
+        let pending = changes.filter { !$0.kept }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                Color.clear.frame(height: 8)
+                section("progress", "Progress", systemImage: "list.bullet.circle", trailing: CoworkPhase.text(session)) { progress }
+                section("outputs", "Outputs", systemImage: "doc.richtext", trailing: session.coworkResults.isEmpty ? nil : "\(session.coworkResults.count)") { outputs }
+                section("context", "Context", systemImage: "folder", trailing: nil) { context }
+                section("changes", "Changes", systemImage: "arrow.triangle.2.circlepath",
+                        trailing: pending.isEmpty ? (changes.isEmpty ? nil : "all reviewed") : "\(pending.count) to review") { changeList(changes, pending) }
+            }
+            .padding(.horizontal, 12).padding(.bottom, 16)
+        }
+    }
+
+    // MARK: Sections
+
+    @ViewBuilder private var progress: some View {
+        let todos = session.record.todos
+        if todos.isEmpty {
+            Text(session.running ? "Nova is looking at the folder; the steps appear here with the plan." : "The steps appear here once Nova plans the task.")
+                .font(Typo.caption).foregroundStyle(Palette.ink3).fixedSize(horizontal: false, vertical: true)
+        }
+        ForEach(Array(todos.enumerated()), id: \.element.id) { i, t in
+            HStack(alignment: .top, spacing: 8) {
+                Group {
+                    if t.status == "in_progress" && session.running {
+                        ProgressView().controlSize(.mini).frame(width: 13, height: 13)
+                    } else {
+                        Image(systemName: t.status == "completed" ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 12)).foregroundStyle(t.status == "completed" ? Palette.lilacStrong : Palette.ink3)
+                    }
+                }
+                .padding(.top, 1)
+                Text("\(i + 1). \(t.content)").font(t.status == "in_progress" ? Typo.caption.weight(.semibold) : Typo.caption)
+                    .foregroundStyle(t.status == "completed" ? Palette.ink3 : Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        if session.running {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let since = CoworkPhase.stepStart(session).map { ctx.date.timeIntervalSince($0) } ?? 0
+                Text("\(nowLine) · \(Self.elapsed(since))").font(.system(size: 10.5)).foregroundStyle(Palette.ink3).monospacedDigit()
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    @ViewBuilder private var outputs: some View {
+        let files = session.coworkResults
+        if files.isEmpty {
+            Text(session.running ? "Documents appear here as Nova writes them." : "No documents yet.").font(Typo.caption).foregroundStyle(Palette.ink3)
+        } else {
+            let current = shown.flatMap { files.contains($0) ? $0 : nil } ?? files.last!
+            ForEach(files, id: \.self) { url in
+                Button { shown = url } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: DocumentViewer.symbol(url)).font(.system(size: 12)).foregroundStyle(Palette.ink2).frame(width: 16)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(url.lastPathComponent).font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink).lineLimit(1)
+                            Text(session.relative(url.deletingLastPathComponent().path)).font(.system(size: 10.5)).foregroundStyle(Palette.ink3).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 6).frame(height: 32)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(url == current ? Palette.selection : .clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("Open") { NSWorkspace.shared.open(url) }
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                }
+            }
+            VStack(spacing: 0) {
+                HStack {
+                    Text(current.lastPathComponent).font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink2).lineLimit(1)
+                    Spacer()
+                    Button { withAnimation(.snappy(duration: 0.2)) { wide.toggle() } } label: {
+                        Image(systemName: wide ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).help(wide ? "Narrower panel" : "Wider panel")
+                    Button { NSWorkspace.shared.open(current) } label: { Image(systemName: "arrow.up.forward.app") }
+                        .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Open in its app")
+                }
+                .padding(.horizontal, 10).frame(height: 30)
+                .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+                DocumentViewer(url: current).id(current).frame(height: wide ? 520 : 380)
+            }
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.canvas))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
+            .padding(.top, 4)
+        }
+    }
+
+    @ViewBuilder private var context: some View {
+        Button { NSWorkspace.shared.activateFileViewerSelecting([session.workspace.root]) } label: {
+            Label(session.workspace.root.lastPathComponent, systemImage: "folder.fill").font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink)
+        }
+        .buttonStyle(.plain).help(session.workspace.root.path)
+        Label("Locked to this folder", systemImage: "lock").font(Typo.caption).foregroundStyle(Palette.ink2)
+        Label(session.record.cowork?.web == true ? "Web and connectors on" : "No web or connectors", systemImage: "globe")
+            .font(Typo.caption).foregroundStyle(Palette.ink2)
+        Label(engine.modelName, systemImage: "cpu").font(Typo.caption).foregroundStyle(Palette.ink2)
+        ForEach(session.record.memoryFiles, id: \.self) { f in
+            Label(session.relative(f), systemImage: "text.book.closed").font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(1)
+        }
+        let read = filesRead
+        if !read.isEmpty {
+            Text("Read (\(read.count))").font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.ink3).padding(.top, 4)
+            ForEach(read.prefix(12), id: \.self) { f in
+                Label(f, systemImage: "doc.text").font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(1).truncationMode(.middle)
+            }
+            if read.count > 12 { Text("…and \(read.count - 12) more").font(.system(size: 10.5)).foregroundStyle(Palette.ink3) }
+        }
+    }
+
+    @ViewBuilder private func changeList(_ changes: [CoworkChange], _ pending: [CoworkChange]) -> some View {
+        if pending.isEmpty {
+            Text(changes.isEmpty ? "Every change Nova makes is listed here, to keep or undo." : "All \(changes.count) reviewed.")
+                .font(Typo.caption).foregroundStyle(Palette.ink3)
+        }
+        ForEach(pending.reversed().prefix(30)) { c in
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: icon(c.title)).font(.system(size: 11)).foregroundStyle(Palette.ink2).frame(width: 14).padding(.top, 1)
+                Text(c.title).font(Typo.caption).foregroundStyle(Palette.ink).lineLimit(2)
+                Spacer(minLength: 4)
+                Button("Keep") { session.keep(c) }.buttonStyle(.plain).font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink2)
+                Button("Undo") { session.undo(c) }.buttonStyle(.plain).font(Typo.caption.weight(.medium)).foregroundStyle(Palette.roseInk)
+                    .disabled(session.running)
+            }
+        }
+        if pending.count > 30 { Text("…and \(pending.count - 30) more").font(.system(size: 10.5)).foregroundStyle(Palette.ink3) }
+        if !pending.isEmpty {
+            HStack {
+                Button("Keep all") { pending.forEach(session.keep) }.buttonStyle(SecondaryButtonStyle(height: 24))
+                Spacer()
+                Button("Undo all") { session.undoAll() }.buttonStyle(SecondaryButtonStyle(height: 24)).disabled(session.running)
+                    .help("Put the folder back as it was before this task. You can redo it until you send another message.")
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    // MARK: Pieces
+
+    /// The documents the task read, newest first, once each.
+    private var filesRead: [String] {
+        var seen = Set<String>(), out: [String] = []
+        for item in session.record.items.reversed() where ["read_document", "read_file"].contains(item.toolName ?? "") && item.status == .done {
+            if let d = item.detail, seen.insert(d).inserted { out.append(d) }
+        }
+        return out
+    }
+
+    private var nowLine: String {
+        switch session.activity {
+        case .tool(let name): return "Now: " + name.replacingOccurrences(of: "_", with: " ")
+        case .thinking: return "Now: thinking"
+        case .answering: return "Now: writing"
+        case .waiting: return "Waiting for you"
+        default: return "Working"
+        }
+    }
+
+    static func elapsed(_ t: TimeInterval) -> String {
+        let s = Int(max(0, t))
+        if s < 60 { return "\(s) s" }
+        if s < 3600 { return s % 60 == 0 ? "\(s / 60) min" : "\(s / 60) min \(s % 60) s" }
+        return "\(s / 3600) h \((s % 3600) / 60) min"
+    }
+
+    private func icon(_ title: String) -> String {
+        title.hasPrefix("Move") ? "arrow.right.doc.on.clipboard" : title.hasPrefix("Delete") ? "trash"
+            : title.hasPrefix("New folder") ? "folder.badge.plus" : title.hasPrefix("Edit") ? "pencil" : "doc.badge.plus"
+    }
+
+    /// A section with a header that folds it; the folded ones are remembered.
+    private func section<C: View>(_ key: String, _ title: String, systemImage: String, trailing: String?, @ViewBuilder _ content: () -> C) -> some View {
+        let open = !prefs.folded.contains(key)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.snappy(duration: 0.15)) { if open { prefs.folded.insert(key) } else { prefs.folded.remove(key) } }
+                prefs.save()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: systemImage).font(.system(size: 12)).foregroundStyle(Palette.ink2).frame(width: 16)
+                    Text(title).font(Typo.label).foregroundStyle(Palette.ink)
+                    Spacer(minLength: 4)
+                    if let trailing { Text(trailing).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1) }
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.ink3)
+                }
+                .frame(height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open { VStack(alignment: .leading, spacing: 6) { content() }.padding(.bottom, 8) }
+        }
+        .padding(.horizontal, 10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+        .padding(.bottom, 6)
+    }
+}
+
+// MARK: Folded steps in the conversation
+
+/// The task's steps in the transcript: everything a step did folds under one line.
+enum CoworkSteps {
+    static func isStepNotice(_ text: String) -> Bool { text.hasPrefix("Step ") || text.hasPrefix("Checking the work") }
+
+    struct Group: Identifiable {
+        let id: UUID
+        let title: String
+        var items: [TranscriptItem]
+        let start: Date
+    }
+
+    enum Row: Identifiable {
+        case item(TranscriptItem)
+        case group(Group)
+        var id: UUID {
+            switch self {
+            case .item(let i): return i.id
+            case .group(let g): return g.id
+            }
+        }
+    }
+
+    /// The transcript as rows: tool calls and the model's working text fold into groups, one per step (and one for
+    /// looking and planning); messages, plans, notices and reports stay as they are.
+    static func rows(_ items: [TranscriptItem]) -> [Row] {
+        var out: [Row] = []
+        var group: Group?
+        var nextTitle: String?
+        var users = 0
+        func close() { if let g = group { out.append(.group(g)); group = nil } }
+        for it in items {
+            switch it.kind {
+            case .user:
+                close()
+                users += 1
+                out.append(.item(it))
+                nextTitle = users == 1 ? "Looking and planning" : "Working on your message"
+            case .notice where isStepNotice(it.text):
+                close()
+                nextTitle = it.text
+                group = Group(id: it.id, title: it.text, items: [], start: it.date)
+            case .tool, .assistant:
+                if group == nil, let t = nextTitle { group = Group(id: it.id, title: t, items: [], start: it.date) }
+                if group != nil { group!.items.append(it) } else { out.append(.item(it)) }
+            default:
+                close()
+                out.append(.item(it))
+            }
+        }
+        close()
+        return out
+    }
+
+    /// "2 min · read 3 files · 2 changes".
+    static func summary(_ g: Group, end: Date) -> String {
+        let reading: Set<String> = ["read_document", "read_file", "find", "search_documents", "list_dir", "glob", "grep", "find_duplicates"]
+        let writing: Set<String> = ["write_document", "edit_document", "move_file", "make_folder", "delete_file", "edit_file", "write_file"]
+        let tools = g.items.filter { $0.kind == .tool }
+        let reads = tools.filter { reading.contains($0.toolName ?? "") }.count
+        let changes = tools.filter { writing.contains($0.toolName ?? "") && $0.status == .done }.count
+        var parts = [CoworkTaskPanel.elapsed(end.timeIntervalSince(g.start))]
+        if reads > 0 { parts.append("\(reads) look\(reads == 1 ? "" : "s")") }
+        if changes > 0 { parts.append("\(changes) change\(changes == 1 ? "" : "s")") }
+        return parts.joined(separator: " · ")
+    }
+}

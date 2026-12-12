@@ -1,0 +1,11 @@
+Played 36.00s at 30 fps, 1920×1080, 12 scenes (Blocks 1 0.00–3.00s, Blocks 2 3.00–6.00s, Blocks 3 6.00–9.00s, Blocks 4 9.00–12.00s, Blocks 5 12.00–15.00s, Blocks 6 15.00–18.00s, Blocks 7 18.00–21.00s, Blocks 8 21.00–24.00s, Blocks 9 24.00–27.00s, Blocks 10 27.00–30.00s, Blocks 11 30.00–33.00s, Blocks 12 33.00–36.00s), 128 elements checked over 577 frames.
+- [custom] The piece is assembled from motion blocks (38 used) with almost no motion of your own (3 tween/track/set calls). Blocks are ingredients: write the hero moment, the scene transitions and the camera yourself with tween, track and set, specific to this concept.
+Issues, in time order:
+- 0.00s (Blocks 1) [reading] span.mk-rot-word "video" is fully readable for only 0.4s; 1 word need about 0.8s. Hold it longer or cut words.
+- 0.00s (Blocks 1) [contrast] div#mark "A" has low contrast (3.0:1) against its background.
+- 0.00s (Blocks 1) [reading] div.card "Three" is fully readable for only 0.4s; 1 word need about 0.8s. Hold it longer or cut words.
+- 15.50s (Blocks 6) [no-stagger] 4 elements start moving at the same moment (b "52", div.bar "88", path#line, circle#dot). Stagger them 40–80 ms apart and lead with the most important one, or move them as one group.
+- 24.69s (Blocks 9) [off-frame] div#stack "OneTwoThree" rests 54px outside the frame.
+- 26.00s (Blocks 9) [clipped] div.card "Three" rests only 75% visible (cut off by a mask, clip or the frame). Check mask padding for descenders, or its position.
+- 26.06s (Blocks 9) [off-frame] div.card "Three" rests 57px outside the frame.
+- 27.69s (Blocks 10) [off-frame] div#ticker "BREAKINGMotion blocks ship today…" rests 7px outside the frame.

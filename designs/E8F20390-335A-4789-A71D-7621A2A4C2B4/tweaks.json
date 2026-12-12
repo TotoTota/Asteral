@@ -1,0 +1,40 @@
+{
+  "tweaks": [
+    {
+      "name": "--accent",
+      "label": "Accent colour",
+      "type": "color",
+      "value": "#D6C8F4"
+    },
+    {
+      "name": "--headline-size",
+      "label": "Headline size",
+      "type": "range",
+      "min": 44,
+      "max": 96,
+      "step": 4,
+      "unit": "px",
+      "value": "64"
+    },
+    {
+      "name": "--section-space",
+      "label": "Section spacing",
+      "type": "range",
+      "min": 56,
+      "max": 128,
+      "step": 8,
+      "unit": "px",
+      "value": "96"
+    },
+    {
+      "name": "--radius",
+      "label": "Corner radius",
+      "type": "range",
+      "min": 4,
+      "max": 24,
+      "step": 2,
+      "unit": "px",
+      "value": "12"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+.build/
+dist/
+.DS_Store
+.swiftpm/
+models/
+data/
+.swiftpm-cache/
+.scratch/

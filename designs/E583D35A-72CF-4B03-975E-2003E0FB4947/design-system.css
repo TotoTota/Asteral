@@ -1,0 +1,15 @@
+:root {
+  --color-bg: #FBFAF7; --color-surface: #FFFFFF; --color-subtle: #F4F1EA; --color-border: #E9E3D6;
+  --color-text: #3A2F5E; --color-text-muted: #736C86; --color-accent: #D6C8F4; --color-accent-strong: #C9B8F0;
+  --color-warm: #F7E7AE; --color-cool: #B9E4E8; --color-cool-ink: #1B4A50; --color-danger: #F4C6CF; --color-danger-ink: #6B2737;
+  --font-display: ui-rounded, "SF Pro Rounded", -apple-system, system-ui, sans-serif;
+  --font-body: -apple-system, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px; --space-7: 48px; --space-8: 64px; --space-9: 96px;
+  --radius-sm: 8px; --radius-md: 12px; --radius-lg: 20px; --shadow: 0 8px 24px rgba(58, 47, 94, 0.10);
+  --text-xs: 12px; --text-sm: 14px; --text-md: 16px; --text-lg: 20px; --text-xl: 28px; --text-2xl: 40px; --text-3xl: 56px; --text-4xl: 80px;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --color-bg: #17151C; --color-surface: #24212D; --color-subtle: #1F1C26; --color-border: rgba(255,255,255,0.08);
+          --color-text: #EFEAFB; --color-text-muted: #ADA6C2; }
+}

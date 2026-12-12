@@ -1,0 +1,8 @@
+{
+  "tweaks": [
+    { "name": "--accent", "label": "Accent", "type": "color", "value": "#D6C8F4" },
+    { "name": "--bg", "label": "Background", "type": "color", "value": "#17151C" },
+    { "name": "--title-size", "label": "Title size", "type": "range", "min": 120, "max": 220, "step": 4, "unit": "px", "value": "168px" },
+    { "name": "--counter-size", "label": "Counter size", "type": "range", "min": 90, "max": 180, "step": 4, "unit": "px", "value": "132px" }
+  ]
+}
