@@ -244,7 +244,7 @@ private struct DuoTodoPage: View {
                         }
                         if engine.state != .ready {
                             Banner(text: "Agents pick tasks up while Asteral's engine is on.", kind: .busy,
-                                   action: engine.launching ? nil : ("Start engine", { engine.startAsteral() }))
+                                   action: engine.launching ? nil : (engine.external ? "Retry" : "Start engine", { engine.startAsteral() }))
                         }
                         if duo.todos.isEmpty {
                             Text(duo.agents.isEmpty ? "Create an agent, then give it tasks here." : "Nothing to do. Add a task and assign it to an agent; it starts as soon as that agent is free.")

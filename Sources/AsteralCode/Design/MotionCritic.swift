@@ -29,10 +29,12 @@ enum MotionCritic {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("low", forHTTPHeaderField: "X-Asteral-Effort")
-        guard let body = try? JSONSerialization.data(withJSONObject: [
+        var fields: [String: Any] = [
             "model": "asteral", "stream": false, "max_tokens": 900, "reasoning_effort": "low",
             "messages": [["role": "system", "content": MotionPrompt.critic], ["role": "user", "content": parts]],
-        ] as [String: Any]) else { return nil }
+        ]
+        if let server = InferenceEndpoint.current() { await server.adapt(&fields) }
+        guard let body = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
         request.httpBody = body
         guard let (data, response) = try? await Net.session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

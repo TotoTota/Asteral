@@ -60,13 +60,13 @@ final class SafeAgentsGate {
 
     struct Failure: LocalizedError { let message: String; var errorDescription: String? { message } }
 
-    private var proxies: [String: (process: Process, port: UInt16)] = [:]
+    private var proxies: [String: (process: Process, port: UInt16, upstream: URL)] = [:]
     private(set) var lastError: String?
 
     /// The base URL the agent should call for this project, starting the proxy if needed.
     func base(for project: URL, upstream: URL, blockSeverity: String) async throws -> URL {
         let key = SafetyStore.canonical(project.path)
-        if let p = proxies[key], p.process.isRunning, await Self.healthy(port: p.port) {
+        if let p = proxies[key], p.upstream == upstream, p.process.isRunning, await Self.healthy(port: p.port) {
             return URL(string: "http://127.0.0.1:\(p.port)")!
         }
         proxies[key]?.process.terminate()
@@ -95,7 +95,7 @@ final class SafeAgentsGate {
         if let h = try? FileHandle(forWritingTo: log) { h.seekToEndOfFile(); p.standardOutput = h; p.standardError = h }
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { throw Failure(message: "SafeAgents didn't start: \(error.localizedDescription)") }
-        proxies[key] = (p, port)
+        proxies[key] = (p, port, upstream)
         for _ in 0..<60 {
             if !p.isRunning { break }
             if await Self.healthy(port: port) {

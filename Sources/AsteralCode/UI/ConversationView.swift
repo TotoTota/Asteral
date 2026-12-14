@@ -192,11 +192,12 @@ struct ConversationView: View {
     }
 
     private var engineBanner: some View {
-        Banner(text: engine.state == .starting || engine.launching
+        Banner(text: engine.external ? "No answer from \(engine.base.absoluteString). Start your server, or change the link in Settings."
+               : engine.state == .starting || engine.launching
                ? "Asteral is loading the model. You can type now; Nova will start when it's ready."
                : "Asteral's engine is off. Asteral Code runs on the model Asteral serves locally.",
                kind: engine.state == .offline && !engine.launching ? .busy : .ready,
-               action: engine.state == .offline && !engine.launching ? ("Start engine", { engine.startAsteral() }) : nil)
+               action: engine.state == .offline && !engine.launching ? (engine.external ? "Retry" : "Start engine", { engine.startAsteral() }) : nil)
             .padding(.horizontal, 20).padding(.top, 12)
     }
 }

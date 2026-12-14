@@ -79,6 +79,11 @@ final class CodeSettings: ObservableObject {
     @Published var videoDetailEdge: Int { didSet { save() } }
     @Published var videoChunkSize: Int { didSet { save() } }
     @Published var whisperModel: String { didSet { save() } }
+    /// Your own OpenAI-compatible server instead of Asteral's engine; empty = Asteral (see InferenceEndpoint).
+    @Published var inferenceURL: String { didSet { save() } }
+    @Published var inferenceModel: String { didSet { save() } }
+    @Published var inferenceKey: String { didSet { save() } }
+    @Published var inferenceContext: Int { didSet { save() } }
     var videoSettings: VideoSettings {
         VideoSettings(frameBudget: videoFrameBudget, edge: videoEdge, detailEdge: videoDetailEdge, chunkSize: videoChunkSize, whisperModel: whisperModel)
     }
@@ -133,6 +138,10 @@ final class CodeSettings: ObservableObject {
     init() {
         let d = (try? Data(contentsOf: Self.file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         recentProjects = d["recentProjects"] as? [String] ?? []
+        inferenceURL = d["inferenceURL"] as? String ?? ""
+        inferenceModel = d["inferenceModel"] as? String ?? ""
+        inferenceKey = d["inferenceKey"] as? String ?? ""
+        inferenceContext = max(0, d["inferenceContext"] as? Int ?? 0)
         verifyAfterEdits = d["verifyAfterEdits"] as? Bool ?? true
         fixRounds = d["fixRounds"] as? Int ?? 3
         runTests = d["runTests"] as? Bool ?? true
@@ -181,6 +190,8 @@ final class CodeSettings: ObservableObject {
     private func save() {
         guard !Self.readOnly else { return }
         let d: [String: Any] = [
+            "inferenceURL": inferenceURL, "inferenceModel": inferenceModel, "inferenceKey": inferenceKey,
+            "inferenceContext": inferenceContext,
             "recentProjects": recentProjects, "verifyAfterEdits": verifyAfterEdits, "fixRounds": fixRounds,
             "autocomplete": autocomplete, "showNova": showNova, "editorFontSize": editorFontSize,
             "defaultMode": defaultMode, "defaultEffort": defaultEffort, "projectDefaults": projectDefaults,

@@ -61,6 +61,7 @@ private struct GeneralSettings: View {
 
     var body: some View {
         Form {
+            ModelServerSection()
             PetPickerSection()
             Section {
                 Picker("Mode", selection: $settings.defaultMode) {
@@ -95,6 +96,56 @@ private struct GeneralSettings: View {
     private func projectBinding(_ project: String, _ key: String, _ fallback: String) -> Binding<String> {
         Binding(get: { settings.projectDefaults[project]?[key] ?? fallback },
                 set: { var d = settings.projectDefaults[project] ?? [:]; d[key] = $0; settings.projectDefaults[project] = d })
+    }
+}
+
+/// The inference link. Typed into drafts and applied on Connect, so a half-typed address never receives the key.
+private struct ModelServerSection: View {
+    @EnvironmentObject var settings: CodeSettings
+    @EnvironmentObject var engine: EngineConnection
+    @State private var url = ""
+    @State private var model = ""
+    @State private var key = ""
+    @State private var context = ""
+
+    private var invalid: Bool { !url.trimmingCharacters(in: .whitespaces).isEmpty && InferenceEndpoint.parse(url) == nil }
+
+    var body: some View {
+        Section {
+            TextField("Inference link", text: $url, prompt: Text(verbatim: "http://127.0.0.1:8000/v1"))
+            TextField("Model", text: $model, prompt: Text("The first one the server lists"))
+            SecureField("API key", text: $key, prompt: Text("Only if the server asks for one"))
+            TextField("Context (tokens)", text: $context, prompt: Text("From the server, else \(InferenceEndpoint.fallbackContext)"))
+            HStack {
+                Text(status).font(Typo.caption).foregroundStyle(invalid ? Palette.rose : Palette.ink2)
+                Spacer()
+                Button("Use Asteral") { url = ""; apply() }.disabled(settings.inferenceURL.isEmpty)
+                Button("Connect") { apply() }.disabled(invalid)
+            }
+        } header: { Text("Model server") } footer: {
+            note("Leave the link empty to use Asteral's engine. With a link, Asteral Code talks straight to that OpenAI-compatible server, so prompts and code go to that address. The server needs tool calling switched on. Asteral's gateway features are off: Auto effort, automatic compaction (use /compact), image generation and the engine dashboard.")
+        }
+        .onSubmit { if !invalid { apply() } }
+        .onAppear {
+            url = settings.inferenceURL; model = settings.inferenceModel; key = settings.inferenceKey
+            context = settings.inferenceContext > 0 ? String(settings.inferenceContext) : ""
+        }
+    }
+
+    private var status: String {
+        if invalid { return "That isn't an http or https address." }
+        guard engine.external else { return "Using Asteral's engine." }
+        return engine.state == .ready ? "Connected · \(engine.modelName) · \(engine.context.formatted()) tokens" : "No answer from \(engine.base.absoluteString)/v1/models"
+    }
+
+    private func apply() {
+        // The link is written last: the others are in place when it takes effect.
+        if url.isEmpty { settings.inferenceURL = "" }
+        settings.inferenceModel = model.trimmingCharacters(in: .whitespaces)
+        settings.inferenceKey = key
+        settings.inferenceContext = Int(context.filter(\.isNumber)) ?? 0
+        settings.inferenceURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { await engine.poll() }
     }
 }
 

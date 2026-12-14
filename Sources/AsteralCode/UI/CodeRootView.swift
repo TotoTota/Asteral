@@ -90,7 +90,7 @@ func novaMood(_ session: AgentSession?, engine: EngineConnection) -> NovaMood {
 @MainActor
 func novaStatus(_ session: AgentSession?, engine: EngineConnection) -> String {
     switch engine.state {
-    case .offline: return engine.launching ? "Starting Asteral…" : "Engine is off"
+    case .offline: return engine.external ? "Server not answering" : engine.launching ? "Starting Asteral…" : "Engine is off"
     case .starting: return "Waking up…"
     case .ready: break
     }

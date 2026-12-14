@@ -4,6 +4,8 @@ import Foundation
 struct LLMClient {
     let base: URL
     let apiKey: String
+    /// Set when an inference link replaces Asteral's engine.
+    var server: InferenceEndpoint? = InferenceEndpoint.current()
 
     struct TurnResult {
         var content = ""
@@ -63,6 +65,7 @@ struct LLMClient {
             body["tool_choice"] = "auto"
             body["parallel_tool_calls"] = true
         }
+        if let server { await server.adapt(&body) }
         var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

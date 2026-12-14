@@ -169,7 +169,7 @@ struct NovaFooter: View {
             }
             Spacer(minLength: 0)
             if engine.state == .offline && !engine.launching {
-                Button("Start") { engine.startAsteral() }.buttonStyle(PrimaryButtonStyle(height: 24))
+                Button(engine.external ? "Retry" : "Start") { engine.startAsteral() }.buttonStyle(PrimaryButtonStyle(height: 24))
                     .help("Start the engine in Asteral")
             }
         }

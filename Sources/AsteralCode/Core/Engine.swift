@@ -1,7 +1,8 @@
 import AppKit
 import Foundation
 
-/// The connection to Asteral's local endpoint. Asteral Code never runs a model itself.
+/// The connection to Asteral's local endpoint, or to your own server when an inference link is set.
+/// Asteral Code never runs a model itself.
 @MainActor
 final class EngineConnection: ObservableObject {
     enum State: Equatable { case offline, starting, ready }
@@ -24,6 +25,7 @@ final class EngineConnection: ObservableObject {
     @Published private(set) var modelID = "qwen4"
     var modelShortName: String {
         switch modelID {
+        case "external": return String(modelName.split(separator: "/").last ?? "Server")
         case "inkling": return "Inkling"
         case "qwen4loop": return "Looped Qwen 4"
         default: return "Qwen 4"
@@ -31,6 +33,8 @@ final class EngineConnection: ObservableObject {
     }
     static let modelNames = ["inkling": "Inkling 2 Mini", "qwen4": "Qwen4-35B-A3B", "qwen4loop": "Looped Qwen4-35B-A3B"]
 
+    /// An inference link is set: there is no Asteral engine to start, switch or ask for metrics.
+    @Published private(set) var external = false
     private(set) var base = URL(string: "http://127.0.0.1:7777")!
     private(set) var apiKey = "asteral"
     private var timer: Timer?
@@ -46,6 +50,7 @@ final class EngineConnection: ObservableObject {
     /// Port and key come from Asteral's own settings in the shared folder.
     private func readAsteralSettings() {
         (base, apiKey) = Self.endpoint()
+        if InferenceEndpoint.current() != nil { return }
         let file = CodePaths.root.appendingPathComponent("data/settings.json")
         let d = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         var id = d["modelChoice"] as? String ?? "qwen4"
@@ -67,6 +72,7 @@ final class EngineConnection: ObservableObject {
     /// Switches the model Asteral serves ("inkling", "qwen4" or "qwen4loop"). With Asteral open it restarts its engine on it;
     /// otherwise the choice goes into Asteral's settings for its next start.
     func switchModel(to model: String) async {
+        if external { return }
         if asteralRunning {
             var r = authorized(base.appendingPathComponent("asteral/model"))
             r.httpMethod = "POST"
@@ -83,6 +89,7 @@ final class EngineConnection: ObservableObject {
     }
 
     nonisolated static func endpoint() -> (URL, String) {
+        if let server = InferenceEndpoint.current() { return (server.base, server.apiKey) }
         var base = URL(string: "http://127.0.0.1:7777")!, key = "asteral"
         let file = CodePaths.root.appendingPathComponent("data/settings.json")
         guard let data = try? Data(contentsOf: file),
@@ -93,6 +100,14 @@ final class EngineConnection: ObservableObject {
     }
 
     func poll() async {
+        if let server = InferenceEndpoint.current() { await poll(server); return }
+        if external {
+            // Back to Asteral: forget what the other server reported.
+            external = false
+            state = .offline
+            context = 135_168
+            supportsImages = false
+        }
         readAsteralSettings()
         var request = URLRequest(url: base.appendingPathComponent("health"), timeoutInterval: 2)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -116,6 +131,26 @@ final class EngineConnection: ObservableObject {
         }
     }
 
+    private func poll(_ server: InferenceEndpoint) async {
+        let models = await server.listedModels()
+        // The setting may have changed while waiting.
+        guard InferenceEndpoint.current()?.base == server.base else { return }
+        (base, apiKey) = (server.base, server.apiKey)
+        external = true
+        asteralRunning = false
+        launching = false
+        autoEffort = false // Auto is chosen by Asteral's gateway.
+        canGenerateImages = false
+        let entry = models.flatMap { server.entry(in: $0) }
+        let name = server.model.isEmpty ? (entry?["id"] as? String ?? "Your server") : server.model
+        if name != modelName { modelName = name }
+        if modelID != "external" { modelID = "external" }
+        state = models == nil ? .offline : .ready
+        guard models != nil else { return }
+        context = server.contextWindow(entry)
+        supportsImages = (entry?["input_modalities"] as? [String])?.contains("image") ?? false
+    }
+
     func authorized(_ url: URL) -> URLRequest {
         var r = URLRequest(url: url)
         r.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -124,6 +159,7 @@ final class EngineConnection: ObservableObject {
 
     /// Starts the engine: through Asteral's endpoint when Asteral is open, else by opening Asteral with `--ignite`.
     func startAsteral() {
+        if external { Task { await poll() }; return }
         launching = true
         if asteralRunning {
             var r = authorized(base.appendingPathComponent("asteral/ignite"))

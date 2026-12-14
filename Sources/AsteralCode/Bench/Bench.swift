@@ -439,10 +439,12 @@ enum Bench {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("client", forHTTPHeaderField: "X-Asteral-Effort")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "model": "asteral", "stream": true, "stream_options": ["include_usage": true], "max_tokens": 300, "reasoning_effort": "low",
             "messages": [["role": "system", "content": "You are a concise assistant."], ["role": "user", "content": prompt]],
-        ] as [String: Any])
+        ]
+        if let server = InferenceEndpoint.current() { await server.adapt(&body) }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let start = Date()
         var first: Date?
         var chunks = 0
@@ -517,7 +519,7 @@ enum Bench {
             guard let data = try? Data(contentsOf: file), let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             for (k, v) in d {
                 let l = k.lowercased()
-                if l.contains("key") || l.contains("token") || l.contains("secret") || l.contains("recent") || l.contains("path") || l.contains("dir") { continue }
+                if l.hasPrefix("inferenceurl") || l.contains("key") || l.contains("token") || l.contains("secret") || l.contains("recent") || l.contains("path") || l.contains("dir") { continue }
                 if v is String || v is NSNumber { out["\(prefix): \(k)"] = "\(v)" }
             }
         }

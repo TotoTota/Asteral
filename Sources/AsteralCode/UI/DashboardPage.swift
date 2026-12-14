@@ -15,6 +15,12 @@ final class MetricsFeed: ObservableObject {
         guard task == nil else { return }
         task = Task { [weak self] in
             while !Task.isCancelled {
+                // The live numbers come from Asteral's gateway.
+                if engine.external {
+                    self?.connected = false
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
                 var request = engine.authorized(engine.base.appendingPathComponent("asteral/metrics/stream"))
                 request.timeoutInterval = 3600
                 if let (bytes, _) = try? await URLSession.shared.bytes(for: request) {

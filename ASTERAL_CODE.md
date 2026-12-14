@@ -404,6 +404,14 @@ reports from finished work as cards on top, your messages in the agent's colour 
   and `strength`, passed to stable-diffusion.cpp as `-i`, `--mask` and `--strength` at the drawn size. The build
   passes; image-to-image, the GIF frames and inpainting haven't been tried with the real model yet.
 
+## Your own model server
+
+Settings → General → **Model server** takes an inference link such as `http://127.0.0.1:8000/v1`, so Asteral Code runs on any OpenAI-compatible server instead of Asteral's engine. Model name, API key and context size are optional. An empty link means Asteral again.
+
+- The server needs streaming chat completions with tool calling, and `/v1/models`.
+- Prompts, code and attachments go to that address.
+- Gateway features are off: Auto effort, automatic compaction (`/compact` still works), KV warm-up, the engine dashboard and image generation. Screenshots are sent only if the server lists image input.
+
 ## Cookies
 
 Every web view in Asteral Code refuses cookies: the Preview tab, Duo's browser, artifacts, design canvases, website

@@ -1156,7 +1156,7 @@ final class AgentSession: ObservableObject, Identifiable {
     /// When a session with history is opened: ask the gateway to bring its KV cache back from disk, ahead of the
     /// first message (llama.cpp). Identified the way the gateway identifies requests.
     func warmCache() {
-        guard let first = record.messages.first(where: { $0.role == "user" }), record.systemPrompt != nil || design != nil else { return }
+        guard !engine.external, let first = record.messages.first(where: { $0.role == "user" }), record.systemPrompt != nil || design != nil else { return }
         let (system, tools) = requestSetup()
         let names = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
         var request = engine.authorized(engine.base.appendingPathComponent("asteral/kv/warm"))

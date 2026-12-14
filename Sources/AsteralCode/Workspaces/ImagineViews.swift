@@ -182,10 +182,11 @@ private struct ImagineChatView: View {
     }
 
     private var banner: some View {
-        Banner(text: engine.state != .ready ? "Asteral's engine is off. Imagine draws through it."
+        Banner(text: engine.external ? "Imagine needs Asteral's engine. Clear the inference link in Settings to use it."
+               : engine.state != .ready ? "Asteral's engine is off. Imagine draws through it."
                : "The image model isn't installed. Download Qwen-Image-2.1-Turbo in Asteral's settings (about 10 GB).",
                kind: .busy,
-               action: engine.state == .offline && !engine.launching ? ("Start engine", { engine.startAsteral() }) : nil)
+               action: !engine.external && engine.state == .offline && !engine.launching ? ("Start engine", { engine.startAsteral() }) : nil)
     }
 
     private var empty: some View {

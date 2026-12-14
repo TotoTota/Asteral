@@ -954,7 +954,7 @@ private struct NovaPanel: View {
             .padding(.horizontal, 10).frame(height: 30)
             PanelDivider()
             if engine.state == .offline && !engine.launching {
-                PanelItem(symbol: "power", title: "Start engine") { engine.startAsteral(); close() }
+                PanelItem(symbol: "power", title: engine.external ? "Retry server" : "Start engine") { engine.startAsteral(); close() }
             }
             PanelItem(symbol: "gauge.with.dots.needle.50percent", title: "Dashboard", detail: "⌥⌘8") { app.page = .dashboard; close() }
             PanelItem(symbol: "gearshape", title: "Settings…", detail: "⌘,") { app.showSettings = true; close() }
@@ -1584,17 +1584,21 @@ struct CoworkHome: View {
 
     @ViewBuilder private var modelMenu: some View {
         caption("Model")
-        row("sparkles", "Inkling 2 Mini", checked: engine.modelShortName == "Inkling") {
-            menu = nil
-            if engine.modelShortName != "Inkling" { Task { await engine.switchModel(to: "inkling") } }
-        }
-        row("square.stack.3d.up", "Qwen4-35B-A3B", checked: engine.modelID == "qwen4") {
-            menu = nil
-            if engine.modelID != "qwen4" { Task { await engine.switchModel(to: "qwen4") } }
-        }
-        row("arrow.triangle.2.circlepath", "Looped Qwen 4", detail: "3 passes", checked: engine.modelID == "qwen4loop") {
-            menu = nil
-            if engine.modelID != "qwen4loop" { Task { await engine.switchModel(to: "qwen4loop") } }
+        if engine.external {
+            row("network", engine.modelShortName, detail: "Your server", checked: true) { menu = nil }
+        } else {
+            row("sparkles", "Inkling 2 Mini", checked: engine.modelShortName == "Inkling") {
+                menu = nil
+                if engine.modelShortName != "Inkling" { Task { await engine.switchModel(to: "inkling") } }
+            }
+            row("square.stack.3d.up", "Qwen4-35B-A3B", checked: engine.modelID == "qwen4") {
+                menu = nil
+                if engine.modelID != "qwen4" { Task { await engine.switchModel(to: "qwen4") } }
+            }
+            row("arrow.triangle.2.circlepath", "Looped Qwen 4", detail: "3 passes", checked: engine.modelID == "qwen4loop") {
+                menu = nil
+                if engine.modelID != "qwen4loop" { Task { await engine.switchModel(to: "qwen4loop") } }
+            }
         }
         divider
         caption("Effort")

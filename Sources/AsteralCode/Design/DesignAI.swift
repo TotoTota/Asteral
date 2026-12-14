@@ -37,9 +37,11 @@ final class DesignAIBridge: NSObject, WKScriptMessageHandlerWithReply {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         // Prototype features should feel quick: low effort, whatever Asteral's default is.
         request.setValue("client", forHTTPHeaderField: "X-Asteral-Effort")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "model": "asteral", "messages": messages, "max_tokens": maxTokens, "stream": false, "reasoning_effort": "low",
-        ] as [String: Any])
+        ]
+        if let server = InferenceEndpoint.current() { await server.adapt(&body) }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await Net.session.data(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
