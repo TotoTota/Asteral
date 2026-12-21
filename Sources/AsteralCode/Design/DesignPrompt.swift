@@ -6,6 +6,7 @@ enum DesignPrompt {
     static func build(design: DesignProject, system: DesignSystem?, canSee: Bool) -> String {
         if design.kind == .motion { return MotionPrompt.build(design: design, system: system, canSee: canSee) }
         var parts = [core, contract(design.kind), craft(design.kind)]
+        if design.kind == .slides && design.speakerNotes == true { parts.append(speakerNotes) }
         parts.append(canSee ? seeing : blind)
         if let system {
             parts.append("""
@@ -61,6 +62,9 @@ enum DesignPrompt {
     - The user can comment on elements; comments arrive as a numbered list with each element's selector (relative to its \
     frame) and text excerpt. Address every comment precisely, then answer with one short line per comment.
     - The user can also edit text directly on the canvas; those edits are already in the files.
+    - The user can restyle elements with the canvas's Edit tool: those rules are in edits.css (loaded last, `!important`, \
+    selectors by frame number and element position). Never delete edits.css or its link. When asked to change an element \
+    that has a rule there, update or remove that rule too.
 
     # Material from the user
     - inputs/ holds what the user attached, converted to Markdown (Word, PowerPoint, Excel, PDF, text) and website \
@@ -96,6 +100,8 @@ enum DesignPrompt {
             - Body text ≥ 28px, titles 56–96px, at most ~6 short lines per slide. One idea per slide. Consistent \
             margins (e.g. 120px) and a consistent title position across slides.
             - Include a title slide and, for longer decks, section dividers and a closing slide.
+            - Give each slide speaker notes: `<aside class="notes">` inside the slide with 2–4 short sentences of what to \
+            say. They're hidden on the slide and shown in the presenter view.
             """
         case .onepager:
             return """
@@ -139,6 +145,14 @@ enum DesignPrompt {
             """
         }
     }
+
+    /// Decks made with "Use speaker notes": Present with notes shows them beside the slides.
+    static let speakerNotes = """
+    # Speaker notes (on for this deck)
+    - Every slide ends with `<aside class="notes">…</aside>`: what the presenter says, 2–5 short spoken sentences, \
+    ending with the bridge to the next slide. Plain text or simple <p> paragraphs.
+    - Hide them on the slides: `.slide aside.notes { display: none; }` in styles.css. Keep them in sync when slides change.
+    """
 
     /// Built-in AI for prototypes: the runtime's asteral.complete reaches the local model through Asteral.
     static let ai = """
@@ -190,44 +204,168 @@ enum DesignPrompt {
 
     // MARK: Design-system builder
 
-    static func systemBuilder(name: String, source: String?, notes: String, site: (String, String)? = nil, screenshot: Bool = false) -> String {
-        """
-        You are Asteral Design's design-system builder. Create the design system "\(name)" in your working folder \
-        (the design system folder) with three files:
+    /// The builder's stages, in order: the task list it starts with and the checklist the system page shows while
+    /// it works. (title, what it covers)
+    static let systemStages: [(String, String)] = [
+        ("Explore sources", "Code, Figma, website, assets and notes"),
+        ("Write the README", "Product context, voice and tone"),
+        ("Fonts and tokens", "Colors and type in tokens.css"),
+        ("Foundations", "Color, type, spacing, radii and elevation"),
+        ("Brand assets", "Logo and icons"),
+        ("Components", "Buttons, inputs, cards, navigation"),
+        ("UI kit", "Layout patterns and example screens"),
+        ("Caveats", "What was assumed or substituted"),
+    ]
 
-        1. tokens.json — the tokens, structured (Asteral generates tokens.css from it; don't write tokens.css): \
+    /// The style guide's sections: (data-section key in preview.html, title). The review goes through them in order.
+    static let systemSections: [(String, String)] = [
+        ("brand", "Brand assets"), ("colors", "Colors"), ("type", "Typography"), ("spacing", "Spacing"),
+        ("components", "Components"), ("layouts", "Layout patterns"), ("examples", "Examples"),
+    ]
+
+    /// The first message to the builder. `source`: a codebase on this Mac (read-only); `github`: a shallow clone of
+    /// the linked repository; `figma`: a Figma file summary written into the folder; `assets`: lines describing the
+    /// files the user added; `fonts`: the @font-face families Asteral made from them; `issues`: sources that failed.
+    static func systemBuilder(name: String, source: String?, notes: String, site: (String, String)? = nil, screenshot: Bool = false,
+                              blurb: String = "", folder: String? = nil, github: (url: String, path: String)? = nil,
+                              figma: (url: String, path: String?)? = nil, assets: [String] = [], fonts: [String] = [],
+                              issues: [String] = []) -> String {
+        let stages = systemStages.enumerated().map { "\($0.offset + 1). \($0.element.0)" }.joined(separator: ", ")
+        let code = [source, github?.path].compactMap { $0 }
+        var sources: [String] = []
+        if !code.isEmpty {
+            sources.append("""
+            ## Code
+            Derive everything from the real product's code at \(code.joined(separator: " and ")). Investigate before writing: \
+            search for theme and token files (tailwind.config.*, *theme*, *tokens*, variables.css/scss, :root custom \
+            properties, design-system folders), global styles, font declarations (@font-face, font files), logos and icons \
+            (svg), and the most-used components (buttons, cards, inputs, navigation). Use the actual values you find (hex \
+            colors, font families, sizes, radii, spacing, shadows). Read files with absolute paths. Never change anything \
+            there.\(github.map { " (\($0.path) is a fresh clone of \($0.url).)" } ?? "")
+            """)
+        }
+        if let figma {
+            sources.append(figma.path.map { """
+            ## Figma
+            The Figma file \(figma.url) is summarized in \($0) (pages, frames, components, styles). Read it, then use \
+            figma_node and figma_image on the key frames and components for exact colors, type and spacing. Figma values \
+            win over guesses.
+            """ } ?? """
+            ## Figma
+            The user linked \(figma.url), but it couldn't be read. If Figma tools are available, open it with them; \
+            otherwise work from the other sources and mention it under Caveats.
+            """)
+        }
+        if let site {
+            sources.append("""
+            ## Website
+            Derive the visual language from the website \(site.0). Asteral loaded it and measured its real computed styles \
+            (below)\(screenshot ? "; a screenshot is attached" : ""). Use those exact colors, font families, sizes, radii, \
+            shadows and component treatments, and infer the roles (background, surface, text, accent…) from how they're used.
+
+            \(site.1.trimmedMiddle(14_000))
+            """)
+        }
+        if !assets.isEmpty {
+            sources.append("## Files from the user (in this folder)\n" + assets.map { "- \($0)" }.joined(separator: "\n")
+                + "\nUse the logos and images as they are (relative paths). Screenshots and decks are references for the look.")
+        }
+        if sources.isEmpty {
+            sources.append("There are no sources: design a cohesive, tasteful system from the name, the description and the notes.")
+        }
+        return """
+        You are Asteral Design's design-system builder. Build the design system "\(name)"\(folder.map { " in \($0) (your working folder; use absolute paths)" } ?? " in your working folder").
+        \(blurb.isEmpty ? "" : "About the product or company: \(blurb)\n")
+        # Stages
+        Your task list is already set up with these stages: \(stages). Work through them in order. When a stage is done, \
+        call todo_write with `complete: [n]` (n is its number) before starting the next. Don't rewrite or rename the list.
+        1. Explore sources: read every source below before writing anything. Note real colors, fonts, sizes, radii, \
+        spacing, logos, components and copy.
+        2. Write the README: README.md with what the product is and who it's for, voice and tone (with do and don't \
+        examples of real copy), and usage rules for designers.
+        3. Fonts and tokens: tokens.json (format below).
+        4. Foundations: preview.html with the colors, type and spacing sections (spacing includes radii and elevation).
+        5. Brand assets: the brand section of preview.html (logo on light and dark, icons). Use files in assets/. With no \
+        logo file, draw a simple SVG wordmark into assets/logo.svg and list it under Caveats.
+        6. Components: system.md, and the components section of preview.html (buttons with states, inputs, cards, \
+        navigation, tags, tables, whatever the product uses).
+        7. UI kit: the layouts and examples sections of preview.html (layout patterns, then one or two realistic \
+        screens built from the components), and SKILL.md.
+        8. Caveats: a "## Caveats" section at the end of README.md, one bullet per thing you assumed or inferred \
+        (substitute fonts, reconstructed logos, placeholder images, guessed colors or roles). Then finish.
+
+        # Files (all in the working folder)
+        - README.md: product context, voice and tone, usage rules, and Caveats at the end.
+        - tokens.json: the tokens, structured (Asteral generates tokens.css from it; never write tokens.css): \
         {"color": {"bg": {"light": "#…", "dark": "#…"}, "surface", "subtle", "border", "text", "text-muted", "accent", \
         "accent-strong", "warm", "cool", "cool-ink", "danger", "danger-ink" (each {"light", "dark"}; "dark" only if the \
         source has a dark theme)}, "font": {"display", "body", "mono"}, "text": {"xs", "sm", "base", "lg", "xl", "2xl", \
         "3xl", "4xl"} (px or rem), "space": {"1" … "9"}, "radius": {"sm", "md", "lg"}, "shadow": {"default", "lg"}, \
         "motion": {"fast", "base", "ease"}}. They become --color-bg, --font-display, --text-xs, --space-1, --radius-sm, \
-        --shadow, --motion-fast and so on, which preview.html uses.
-        2. system.md — concise rules (under 120 lines): principles and tone; color roles and pairing rules with \
-        contrast; typography (families, scale, weights, casing); spacing and layout grid; radii, borders, shadows; \
-        components (buttons, inputs, cards, navigation, tags, tables…) with their exact treatments; voice for copy.
-        3. preview.html — a style guide page linking tokens.css that shows the palette, type scale and key components.
-        If a Figma file is given and Figma tools are available, read its variables (get_variable_defs) and use them as \
-        the source of truth for the tokens.
+        --shadow, --motion-fast and so on.
+        - system.md: concise rules (under 120 lines): principles; color roles and pairing rules with contrast; \
+        typography (families, scale, weights, casing); spacing and layout grid; radii, borders, shadows; components with \
+        their exact treatments; voice for copy.
+        - preview.html: the style guide. Link tokens.css and use only its variables. Seven sections in this order, each \
+        an element with data-section="brand", "colors", "type", "spacing", "components", "layouts" and "examples", with \
+        a heading and specimen cards (the specimen plus a small caption with the token name or value). Offline: no \
+        remote URLs, CDNs or web fonts; images from assets/ with relative paths.
+        - SKILL.md: lets the system be used as a skill. Start with front matter (name: a short-hyphenated-name; \
+        description: "Use the \(name) design system when designing or building UI for …"), then short instructions: \
+        read README.md and system.md first, link tokens.css and use its variables, copy components from preview.html, \
+        fonts and logos are in assets/.
 
-        \(source.map { """
-        Derive everything from the real product at \($0). Investigate before writing: search for theme and token \
-        files (tailwind.config.*, *theme*, *tokens*, variables.css/scss, :root custom properties, design-system \
-        folders), global styles, font declarations, and the most-used components (buttons, cards, inputs). Use the \
-        actual values you find (hex colors, font families, sizes, radii, spacing). Read files with absolute paths. \
-        Don't change anything in that project.
-        """ } ?? (site == nil ? "There is no source project: design a cohesive, tasteful system from the notes below." : ""))
-        \(site.map { """
-        Derive the visual language from the website \($0.0). Asteral loaded it and measured its real computed styles \
-        (below)\(screenshot ? "; a screenshot is attached" : ""). Use those exact colors, font families, sizes, radii, shadows \
-        and component treatments, and infer the roles (background, surface, text, accent…) from how they're used. If a font \
-        isn't available offline, give a close system fallback in the stack after it.
+        # Fonts
+        \(fonts.isEmpty ? "- No font files were provided." : "- tokens.css gets @font-face rules for the font files in assets/fonts automatically. Use these family names first in the font stacks: " + fonts.joined(separator: "; ") + ".")
+        - If the brand uses a font you have no file for, still put the brand family first in its stack, then a close \
+        system substitute ("Brand Sans", -apple-system, system-ui, sans-serif), and list it under Caveats. Asteral \
+        asks the user for the files.
 
-        \($0.1.trimmedMiddle(14_000))
-        """ } ?? "")
-
+        # Sources
+        \(sources.joined(separator: "\n\n"))
+        \(issues.isEmpty ? "" : "\n# Problems with the sources\n" + issues.map { "- \($0)" }.joined(separator: "\n") + "\nWork from the rest and mention these under Caveats.\n")
         Notes from the user: \(notes.isEmpty ? "(none)" : notes)
 
-        Finish with a three-sentence summary of the system's character and anything you had to infer.
+        Finish with a three-sentence summary of the system's character and the main caveats.
         """
+    }
+
+    /// Redo one style-guide section after the user's review.
+    static func systemSectionRedo(_ key: String, title: String, feedback: String) -> String {
+        """
+        Review feedback on the **\(title)** section of the design system: \(feedback)
+
+        Redo only that section: the matching tokens in tokens.json if they change, the related rules in system.md and \
+        README.md, and the cards inside data-section="\(key)" in preview.html. Keep every other section as it is, and \
+        update Caveats if something is still assumed. Reply in one or two sentences with what changed.
+        """
+    }
+
+    /// The user uploaded the brand's font files.
+    static func systemFonts(_ faces: [String]) -> String {
+        """
+        I added the brand's font files to assets/fonts. tokens.css now has @font-face rules for these families: \
+        \(faces.joined(separator: "; ")). Wire them in: put each family first in the matching font stack in tokens.json \
+        (keep the system fallbacks after it), check the type specimens in preview.html, and remove the substitute-font \
+        caveat from README.md. Reply in one sentence.
+        """
+    }
+
+    /// A change the user asked for from the Remix button.
+    static func systemRemix(_ system: DesignSystem, request: String) -> String {
+        """
+        Change the design system "\(system.name)" in \(system.folder.path) (use absolute paths): \(request)
+
+        Its files: README.md (context, voice, Caveats), tokens.json (Asteral generates tokens.css from it; never write \
+        tokens.css), system.md (rules), preview.html (style guide, sections marked data-section="brand|colors|type|\
+        spacing|components|layouts|examples") and SKILL.md. Read what you change first, keep the files consistent with \
+        each other, and reply in two sentences with what changed.
+        """
+    }
+
+    /// Picks up a build that stopped before every stage was done.
+    static func systemContinue(_ remaining: [String]) -> String {
+        "Continue building the design system from where you stopped. Remaining stages: \(remaining.joined(separator: ", ")). "
+            + "Read what is already in the folder first, mark each stage done with todo_write as you finish it, and finish with the Caveats."
     }
 }

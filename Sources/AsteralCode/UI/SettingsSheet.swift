@@ -85,6 +85,7 @@ private struct GeneralSettings: View {
                     }
                 } header: { Text("This project · \(URL(fileURLWithPath: project).lastPathComponent)") }
             }
+            FigmaSection()
             Section {
                 LabeledContent("Folder") { Text(CodePaths.data.path).font(Typo.mono).lineLimit(1).truncationMode(.middle) }
             } header: { Text("Storage") } footer: { note("Sessions, attachments, settings and MCP caches stay in this folder.") }
@@ -111,9 +112,6 @@ private struct AgentSettings: View {
                         value: $settings.stageTimeout, in: 30...1800, step: 30)
                 Toggle("Attach a screenshot of the running preview or simulator to each fix round (vision on)", isOn: $settings.verifyScreenshots)
                 Toggle("Final review against the request", isOn: $settings.finalReview)
-                Toggle("Pin the requirements of each message and keep reminding the agent", isOn: $settings.pinRequirements)
-                Toggle("Fresh review of the pinned requirements (a reviewer without the conversation)", isOn: $settings.freshReview)
-                    .disabled(!settings.pinRequirements)
             } header: { Text("Verification") } footer: {
                 note("After the agent changes code, Asteral Code runs the project's build, type-check or lint commands (or `.asteral/verify.sh`), then its tests (or `.asteral/test.sh`), and hands failures back to the agent this many times. Then, at Medium and XHigh effort, the agent checks each requirement of your request against the code and by running it before it answers. Verification works because it uses real evidence: test results and program output, not the model rereading its own answer.")
             }
@@ -334,4 +332,53 @@ private struct ShortcutList: View {
 
 private func note(_ text: String) -> some View {
     Text(LocalizedStringKey(text)).font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+}
+
+
+/// Figma via its REST API: the user pastes a personal access token they create in Figma (works on every plan).
+private struct FigmaSection: View {
+    @State private var connected = Figma.connected
+    @State private var draft = ""
+    @State private var status: String?
+    @State private var checking = false
+
+    var body: some View {
+        Section {
+            if connected {
+                LabeledContent("Figma") {
+                    HStack {
+                        Text("Connected").foregroundStyle(.secondary)
+                        Button("Disconnect") { Figma.setToken(nil); connected = false; status = nil }
+                    }
+                }
+            } else {
+                SecureField("Personal access token", text: $draft)
+                HStack {
+                    Button(checking ? "Checking…" : "Connect") { Task { await connect() } }
+                        .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || checking)
+                    Link("Create a token in Figma", destination: URL(string: "https://help.figma.com/hc/en-us/articles/8085703771159-Manage-personal-access-tokens")!)
+                }
+            }
+            if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+        } header: { Text("Figma") } footer: {
+            Text("Paste a token from Figma → Settings → Security → Personal access tokens, with File content read access. The agent can then open Figma links: pages, frames, exact layer specs and rendered images. It works on every Figma plan, including Starter. Asteral also runs this as its own MCP server (Settings → MCP servers → Figma, or `AsteralCode --figma-mcp` for any MCP app), so Figma's paid Dev Mode server isn't needed. The token stays in data/code/figma-token and is sent only to api.figma.com.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func connect() async {
+        checking = true
+        defer { checking = false }
+        let previous = Figma.token
+        Figma.setToken(draft)
+        do {
+            let me = try await Figma.get("/v1/me")
+            connected = true
+            draft = ""
+            status = "Signed in to Figma as \(me["handle"] as? String ?? "your account")."
+        } catch {
+            Figma.setToken(previous)
+            status = error.localizedDescription
+        }
+    }
 }

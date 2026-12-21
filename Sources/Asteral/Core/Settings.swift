@@ -12,6 +12,9 @@ final class AppSettings: ObservableObject {
         didSet { Catalog.model = modelChoice.spec; save("modelChoice", modelChoice.rawValue) }
     }
     @Published var contextTokens: Int { didSet { save("contextTokens", contextTokens) } }
+    /// Auto context: when `contextTokens` doesn't fit at start (GPU limit or the memory free then), start with the
+    /// largest context that does instead of refusing. `contextTokens` is then the most it uses.
+    @Published var autoContext: Bool { didSet { save("autoContext", autoContext) } }
     /// Most memory the engine may use, in GiB (24 GB Mac → ~19 GiB leaves room for macOS).
     @Published var memoryCeilingGB: Double { didSet { save("memoryCeilingGB", memoryCeilingGB) } }
     @Published var gatewayPort: Int { didSet { save("gatewayPort", gatewayPort) } }
@@ -46,6 +49,9 @@ final class AppSettings: ObservableObject {
     /// add the learned preferences to every request.
     @Published var learning: Bool { didSet { save("learning", learning) } }
     /// Speculative decoding with the model's draft on llama.cpp (Inkling's DSpark). Takes effect when the engine starts.
+    /// Which engine serves the model: Auto (Splash when the model supports it and Splash is installed, else llama.cpp),
+    /// Splash, or llama.cpp. Takes effect when the engine next starts.
+    @Published var engineChoice: EngineChoice { didSet { save("engineChoice", engineChoice.rawValue) } }
     @Published var draftDecoding: Bool { didSet { Catalog.draftEnabled = draftDecoding; save("draftDecoding", draftDecoding) } }
     /// Stream MoE experts from the SSD when the model doesn't fit in memory otherwise (Inkling, Qwen 4).
     @Published var streamExperts: Bool { didSet { save("streamExperts", streamExperts) } }
@@ -64,6 +70,7 @@ final class AppSettings: ObservableObject {
         modelChoice = model
         Catalog.model = model.spec
         contextTokens = d["contextTokens"] as? Int ?? 135_168 // 132K
+        autoContext = d["autoContext"] as? Bool ?? true
         memoryCeilingGB = d["memoryCeilingGB"] as? Double ?? 19
         gatewayPort = d["gatewayPort"] as? Int ?? 7777
         enginePort = d["enginePort"] as? Int ?? 7778
@@ -85,6 +92,8 @@ final class AppSettings: ObservableObject {
         kvDiskCache = d["kvDiskCache"] as? Bool ?? true
         kvCacheCapGB = d["kvCacheCapGB"] as? Double ?? 16
         draftDecoding = d["draftDecoding"] as? Bool ?? true
+        // Older settings had a Splash on/off switch.
+        engineChoice = EngineChoice(rawValue: d["engineChoice"] as? String ?? "") ?? ((d["useSplash"] as? Bool ?? false) ? .splash : .auto)
         streamExperts = d["streamExperts"] as? Bool ?? true
         learning = d["learning"] as? Bool ?? true
         Catalog.draftEnabled = draftDecoding

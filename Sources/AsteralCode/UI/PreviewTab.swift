@@ -23,6 +23,8 @@ final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     /// Phone-width view with an iPhone user agent, for responsive layouts.
     @Published var mobile = false
     private(set) var webView: WKWebView!
+    /// Annotate mode: mark up the page and send it to Nova.
+    let annotator = PageAnnotator()
     private var fitTask: Task<Void, Never>?
 
     /// A current Safari identity: WebKit's bare default makes some sites (Google, for one) serve old fixed-width pages.
@@ -43,9 +45,13 @@ final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     /// The Preview tab's model (preview_screenshot defaults to its page).
     static weak var shared: PreviewModel?
 
-    override init() {
+    /// Finished (or failed) page loads so far; the agent's browser waits on it.
+    private(set) var finishedLoads = 0
+
+    /// `registerShared`: the Code Preview's model (preview_screenshot's default page). A Cowork task's own browser isn't.
+    init(registerShared: Bool = true) {
         super.init()
-        PreviewModel.shared = self
+        if registerShared { PreviewModel.shared = self }
         let config = WKWebViewConfiguration()
         // No cookies, caches or local storage written to disk.
         config.websiteDataStore = .nonPersistent()
@@ -55,6 +61,7 @@ final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         config.userContentController = controller
         WebPrivacy.apply(to: config)
         webView = WKWebView(frame: .zero, configuration: config)
+        annotator.attach(to: controller, webView: webView)
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
@@ -153,8 +160,10 @@ final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
             self.loading = false
+            self.finishedLoads += 1
             self.title = webView.title ?? ""
             if let u = webView.url?.absoluteString { self.address = u }
+            self.annotator.pageDidLoad()
             self.fitSoon(delay: 0.3)
             self.fitSoon(delay: 1.2) // late layout (web fonts, lazy content)
         }
@@ -162,12 +171,12 @@ final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate, WKSc
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let message = error.localizedDescription
-        Task { @MainActor in self.loading = false; self.loadError = message }
+        Task { @MainActor in self.loading = false; self.loadError = message; self.finishedLoads += 1 }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let message = error.localizedDescription
-        Task { @MainActor in self.loading = false; self.loadError = message }
+        Task { @MainActor in self.loading = false; self.loadError = message; self.finishedLoads += 1 }
     }
 }
 
@@ -182,12 +191,15 @@ struct PreviewTab: View {
     @ObservedObject var session: AgentSession
     @ObservedObject var model: PreviewModel
     @ObservedObject var jobs: JobManager
+    @ObservedObject var annotator: PageAnnotator
+    @EnvironmentObject var engine: EngineConnection
     @State private var showConsole = true
 
     init(session: AgentSession, model: PreviewModel) {
         self.session = session
         self.model = model
         self.jobs = session.jobs
+        self.annotator = model.annotator
     }
 
     /// Local addresses that background jobs printed (Vite, Next, Rails, Django…).
@@ -228,6 +240,12 @@ struct PreviewTab: View {
                 } label: { Text("\(Int((model.zoom * 100).rounded()))%").font(.system(size: 11, weight: .medium)).monospacedDigit() }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(Palette.ink2).fixedSize()
                     .help("Zoom and phone width")
+                Button { annotator.toggle() } label: {
+                    Image(systemName: "pencil.and.scribble")
+                        .foregroundStyle(annotator.active ? Palette.lilacStrong : Palette.ink2)
+                }
+                .buttonStyle(.plain).disabled(model.webView.url == nil)
+                .help("Annotate: select elements, measure, draw and add notes, then send them to Nova")
                 Button { if let u = model.webView.url { NSWorkspace.shared.open(u) } } label: { Image(systemName: "safari") }
                     .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Open in your browser")
             }
@@ -251,6 +269,7 @@ struct PreviewTab: View {
                         .frame(maxWidth: .infinity)
                         .onChange(of: geo.size.width) { _, _ in model.fitSoon() }
                 }
+                if annotator.active { VStack { Spacer(); AnnotateBar(annotator: annotator, onSend: sendAnnotations) } }
                 if model.webView.url == nil && model.loadError == nil {
                     VStack(spacing: 8) {
                         Image(systemName: "globe").font(.system(size: 26)).foregroundStyle(Palette.lilacStrong)
@@ -313,13 +332,24 @@ struct PreviewTab: View {
         .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
     }
 
+    /// The marked-up page goes into the chat box (screenshot attached when the model can see images); the user adds
+    /// what to do and sends it.
+    private func sendAnnotations() {
+        let page = model.address
+        Task {
+            guard let r = await annotator.collect(page: page) else { return }
+            if let img = r.image, engine.supportsImages { session.attachments.append(img) }
+            session.draft = r.text + session.draft
+        }
+    }
+
     private func sendToAgent() {
         let lines = model.console.suffix(30).map { "[\($0.level)] \($0.text)" }.joined(separator: "\n")
         session.send("The page at \(model.address) shows these console errors. Find and fix the cause:\n```\n\(lines)\n```")
     }
 }
 
-private struct PreviewWebView: NSViewRepresentable {
+struct PreviewWebView: NSViewRepresentable {
     let webView: WKWebView
     func makeNSView(context: Context) -> WKWebView { webView }
     func updateNSView(_ nsView: WKWebView, context: Context) {}

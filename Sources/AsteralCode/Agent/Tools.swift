@@ -8,28 +8,45 @@ enum ToolCatalog {
         // plan mode stays read-only through the permission rules, which refuse every change until approval.
         var tools = [searchCode, readFile, listDir, globTool, grepTool, bash, jobOutput, jobStop, todoWrite, task, exitPlanMode]
         // delete_file and move_file keep a recoverable copy (protected trash, no-clobber moves), unlike rm and mv.
-        tools += [editFile, writeFile, CoworkTools.moveFile, CoworkTools.deleteFile] + (images ? [generateImage] : [])
+        tools += [editFile, applyPatch, writeFile, CoworkTools.moveFile, CoworkTools.deleteFile] + (images ? [generateImage] : [])
         if ios { tools += [iosBuildRun, iosScreenshot, iosLogs] }
         tools.append(previewScreenshot)
         tools.append(describeVideo)
         tools.append(createArtifact)
+        // Skills that work with file tools (motion-design, the user's own).
+        tools.append(CoworkTools.useSkill)
+        tools.append(askUser)
         return tools
     }
 
-    static let createArtifact = fn("create_artifact", """
-    Show the user a standalone page in their Artifacts library (it opens when you finish, keeps every version and stays on \
-    this Mac). Use it when the result is better seen than read: reports, dashboards, charts, diagrams, comparison \
-    tables, explainers, small interactive tools or calculators. Not for project code: write project files with the \
-    file tools. Give a complete, self-contained HTML document (inline CSS and JS, no remote scripts unless essential), \
-    responsive, readable in light and dark, with real content. To change one you made, pass its id: that creates a \
-    new version instead of a new artifact. You can also publish an existing HTML file from the project with path.
+    /// Figma's REST API (Settings → Figma, a personal access token): read-only.
+    static var figmaDefinitions: [[String: Any]] { Figma.connected ? [figmaFile, figmaNode, figmaImage] : [] }
+
+    static let figmaFile = fn("figma_file", """
+    Open a Figma file: its pages and top-level frames with their node ids, its components and styles. Start here \
+    when the user gives a Figma link, then read frames with figma_node and see them with figma_image.
+    """, ["file": ["type": "string", "description": "The figma.com link or the file key"]], required: ["file"])
+
+    static let figmaNode = fn("figma_node", """
+    Read a Figma frame or component as exact specs: each layer's type, name, size, auto layout (direction, gap, \
+    padding, alignment), fills and strokes as hex, corner radius, effects, and text with its font, weight, size and \
+    line height. Use these numbers when building the UI instead of guessing from a picture.
     """, [
-        "title": ["type": "string", "description": "Short name shown in the gallery"],
-        "html": ["type": "string", "description": "The full HTML document"],
-        "path": ["type": "string", "description": "Instead of html: an HTML file in the project to publish"],
-        "summary": ["type": "string", "description": "One sentence on what it shows"],
-        "id": ["type": "string", "description": "An existing artifact's id, to publish a new version of it"],
-    ], required: ["title"])
+        "file": ["type": "string", "description": "The figma.com link (a link with ?node-id= names the node) or the file key"],
+        "node_id": ["type": "string", "description": "The node id, e.g. 12:34 (from figma_file)"],
+        "depth": ["type": "integer", "description": "How many levels of children (default 6, max 12)"],
+    ], required: ["file"])
+
+    static let figmaImage = fn("figma_image", """
+    Render a Figma frame or component to an image and look at it, to compare with what you build.
+    """, [
+        "file": ["type": "string", "description": "The figma.com link or the file key"],
+        "node_id": ["type": "string", "description": "The node id, e.g. 12:34"],
+        "scale": ["type": "number", "description": "0.5 to 3 (default 1)"],
+    ], required: ["file"])
+
+    /// Pages, decks, documents, whiteboards and spreadsheets (the schema is in ArtifactKinds.swift).
+    static var createArtifact: [String: Any] { ArtifactKinds.toolDefinition }
 
     static let iosBuildRun = fn("ios_build_run", """
     Build the project's iOS app with Xcode for the iOS Simulator, install it and launch it (the user watches it in the \
@@ -76,7 +93,7 @@ enum ToolCatalog {
     static func designDefinitions(canSee: Bool, images: Bool = false, motion: Bool = false) -> [[String: Any]] {
         [readFile, listDir, globTool, grepTool, editFile, writeFile, todoWrite]
             + (motion ? [inspectMotion] + (canSee ? [lookAtMotion] : []) : [inspectDesign] + (canSee ? [lookAtDesign] : []))
-            + (images ? [generateImage] : [])
+            + (images ? [generateImage] : []) + figmaDefinitions + [createArtifact]
     }
 
     static let inspectMotion = fn("inspect_motion", """
@@ -128,7 +145,7 @@ enum ToolCatalog {
         "frames": ["type": "array", "items": ["type": "integer"], "description": "Frame numbers to capture (default: all, up to 8)"],
     ], required: [])
 
-    private static func fn(_ name: String, _ description: String, _ properties: [String: Any], required: [String]) -> [String: Any] {
+    static func fn(_ name: String, _ description: String, _ properties: [String: Any], required: [String]) -> [String: Any] {
         ["type": "function", "function": [
             "name": name, "description": description,
             "parameters": ["type": "object", "properties": properties, "required": required],
@@ -158,6 +175,29 @@ enum ToolCatalog {
             "replace_all": ["type": "boolean", "description": "Replace every occurrence (default false)"],
         ], "required": ["old_string", "new_string"]]],
     ], required: ["path", "edits"])
+
+    static let applyPatch = fn("apply_patch", """
+    Change several files, or several places far apart in one file, in one call. All or nothing: if any hunk doesn't \
+    match, no file changes. Prefer edit_file for one change in one file. Format:
+    *** Begin Patch
+    *** Update File: path/to/file.py
+    @@ def handler(request):
+     unchanged context line
+    -line to remove
+    +line to add
+    *** Add File: path/to/new_file.py
+    +every line of the new file, each starting with +
+    *** Delete File: path/to/old_file.py
+    *** End Patch
+    Rules: every line inside an Update starts with a space (context), - (remove) or + (add). Give 2-3 context lines \
+    around each change, copied exactly from the file. An optional @@ line names a nearby line (a function or class) \
+    to find the place. *** Move to: new/path right after *** Update File renames the file. Read files before patching them.
+    """, ["patch": ["type": "string", "description": "The whole patch, from *** Begin Patch to *** End Patch"]], required: ["patch"])
+
+    static let webFetch = fn("web_fetch", """
+    Fetch a web page or text file (documentation, an API reference, a changelog, a GitHub file) and return its text. \
+    The user approves web access. Give the exact address; it doesn't search.
+    """, ["url": ["type": "string", "description": "Full http(s) address"]], required: ["url"])
 
     static let writeFile = fn("write_file", """
     Create a new file, or completely replace a file you have read. Prefer edit_file for changes to existing files. \
@@ -234,14 +274,18 @@ enum ToolCatalog {
     ], required: ["description", "prompt"])
 
     static let todoWrite = fn("todo_write", """
-    Create or update your task list for this request. Use it for any task with 3 or more steps. Send the full list each time. \
-    Keep exactly one item in_progress while working, and mark items completed as soon as they are done.
+    Create or update your task list for this request; the user follows your progress through it. Use it for any task \
+    with 3 or more steps. First call: send the full list in `todos`. After that, the short form is enough: `complete` \
+    (item numbers, from 1, that are now done) and `start` (the item you are starting now). Update it every time you \
+    finish an item or move to another, before continuing. Keep exactly one item in_progress while working.
     """, [
         "todos": ["type": "array", "items": ["type": "object", "properties": [
             "content": ["type": "string"],
             "status": ["type": "string", "enum": ["pending", "in_progress", "completed"]],
         ], "required": ["content", "status"]]],
-    ], required: ["todos"])
+        "complete": ["type": "array", "items": ["type": "integer"]],
+        "start": ["type": "integer"],
+    ], required: [])
 
     static let exitPlanMode = fn("exit_plan_mode", """
     Present your implementation plan to the user for approval. Call this once you have explored enough to propose concrete \
@@ -321,8 +365,12 @@ enum Permission {
             if workspace.isInside(path) || mode == .auto { return .allow }
             // Design handoff bundles are Asteral's own read-only material.
             if Workspace(root: CodePaths.data.appendingPathComponent("handoffs", isDirectory: true)).isInside(path) { return .allow }
+            // Long command outputs the harness saved in full.
+            if Workspace(root: CodePaths.data.appendingPathComponent("outputs", isDirectory: true)).isInside(path) { return .allow }
             return sessionAllows.contains("read-outside") ? .allow : .ask(reason: "Reads outside the project")
-        case "todo_write", "exit_plan_mode", "note", "use_skill", "task", "job_output", "job_stop", "inspect_design", "look_at_design", "inspect_motion", "look_at_motion", "ios_screenshot", "ios_logs", "create_artifact", "preview_screenshot":
+        case "figma_file", "figma_node", "figma_image":
+            return locked ? .deny("This workspace is locked to its folder: Figma can't be reached.") : .allow
+        case "todo_write", "exit_plan_mode", "ask_user", "note", "use_skill", "task", "job_output", "job_stop", "inspect_design", "look_at_design", "inspect_motion", "look_at_motion", "ios_screenshot", "ios_logs", "create_artifact", "preview_screenshot":
             return .allow
         case "ios_build_run":
             if mode == .plan { return .deny("Plan mode is read-only. Present your plan with exit_plan_mode first.") }
@@ -333,6 +381,26 @@ enum Permission {
             if !workspace.isInside(path) { return .askOnce(reason: "Saves an image outside the project folder") }
             if mode == .acceptEdits || mode == .auto || sessionAllows.contains("generate_image") { return .allow }
             return .ask(reason: "Generates an image (pauses the text model for about a minute)")
+        case "apply_patch":
+            if mode == .plan { return .deny("Plan mode is read-only. Present your plan with exit_plan_mode first.") }
+            let paths = Patch.paths(args["patch"] as? String ?? "")
+            if paths.contains(where: { !workspace.isInside(workspace.resolve($0)) }) {
+                return locked ? .deny("This workspace is locked to its folder.") : .askOnce(reason: "Patches files outside the project folder (backups are kept)")
+            }
+            if mode == .acceptEdits || mode == .auto || sessionAllows.contains("edits") { return .allow }
+            return .ask(reason: "Applies a patch to \(paths.count) file\(paths.count == 1 ? "" : "s")")
+        case "browser_read", "browser_screenshot":
+            return locked ? .deny("This workspace is locked to its folder: the web can't be reached.") : .allow
+        case "browser_open":
+            if locked { return .deny("This workspace is locked to its folder: the web can't be reached.") }
+            return mode == .auto || sessionAllows.contains("web") ? .allow : .ask(reason: "Opens a web page in Nova's browser")
+        case "browser_act":
+            if locked { return .deny("This workspace is locked to its folder: the web can't be reached.") }
+            if mode == .plan { return .deny("Plan mode is read-only: Nova can read pages but not click or type in them until the plan is approved.") }
+            return mode == .auto || sessionAllows.contains("browser") ? .allow : .ask(reason: "Clicks or types in a web page in Nova's browser")
+        case "web_fetch":
+            if locked { return .deny("This workspace is locked to its folder: the web can't be reached.") }
+            return mode == .auto || sessionAllows.contains("web") ? .allow : .ask(reason: "Fetches a web page")
         case "edit_file", "write_file":
             if mode == .plan { return .deny("Plan mode is read-only. Present your plan with exit_plan_mode first.") }
             let path = workspace.resolve(args["path"] as? String ?? "")

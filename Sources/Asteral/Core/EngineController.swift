@@ -40,7 +40,7 @@ final class EngineController {
     // MARK: Installation
 
     static func installDir(_ kind: EngineKind) -> URL {
-        Paths.engines.appendingPathComponent(Catalog.llama.folder)
+        Paths.engines.appendingPathComponent(kind == .splash ? SplashEngine.folder : Catalog.llama.folder)
     }
 
     static func llamaServer() -> URL? {
@@ -49,12 +49,14 @@ final class EngineController {
     }
 
     static func isInstalled(_ kind: EngineKind) -> Bool {
+        if kind == .splash { return SplashEngine.binary() != nil }
         // A locally built engine comes with its memory measurer; the build script makes both.
         if Catalog.llama.buildScript != nil, EngineMeasure.tool() == nil { return false }
         return llamaServer() != nil
     }
 
     static func install(_ kind: EngineKind, progress: @escaping (Downloader.Progress) -> Void) async throws {
+        if kind == .splash { try await buildLocally(SplashEngine.buildScript); return }
         let build = Catalog.llama
         if let script = build.buildScript {
             try await buildLocally(script)
@@ -124,8 +126,11 @@ final class EngineController {
         var kvCapGB: Double = 16
         /// llama.cpp batch size from the memory plan (nil = llama.cpp's default).
         var ubatch: Int? = nil
-        /// Expert streaming: layers whose MoE experts stay in the memory-mapped file and run on the CPU (`--n-cpu-moe`).
+        /// Streaming: layers whose MoE experts (`--n-cpu-moe`) or dense FFN weights (`--n-cpu-ffn`) stay in the
+        /// memory-mapped file and run on the CPU.
         var streamedLayers = 0
+        /// Speculative decoding with the model's draft, when Settings has it on (off when it alone doesn't fit).
+        var draft = true
     }
 
     static func arguments(_ o: LaunchOptions) -> (URL, [String], [String: String])? {
@@ -135,8 +140,46 @@ final class EngineController {
         env["HOME"] = Paths.engineHome.path
         env["HF_HOME"] = Paths.engineHome.appendingPathComponent("hf").path
         env["TMPDIR"] = Paths.temp.path + "/"
+        if o.kind == .splash {
+            guard let exe = SplashEngine.binary() else { return nil }
+            // Splash's data, weight cache and Hugging Face cache stay in the Asteral folder too.
+            let home = Paths.engineHome.appendingPathComponent("splash")
+            env["SPLASH_DATA_DIR"] = home.appendingPathComponent("data").path
+            env["SPLASH_WEIGHT_CACHE"] = home.appendingPathComponent("weights").path
+            env["HF_HUB_CACHE"] = Paths.engineHome.appendingPathComponent("hf/hub").path
+            env["PIP_CACHE_DIR"] = home.appendingPathComponent("pip").path
+            env["PYTHONUSERBASE"] = home.appendingPathComponent("python").path
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            return (exe, splashArguments(o), env)
+        }
         guard let exe = llamaServer() else { return nil }
         return (exe, llamaArguments(o), env)
+    }
+
+    /// splash serve's flags (docs/server.md, 1.9.0): the local GGUF (its first part; the n-gram table is linked as the
+    /// last part), the memory budget and context, nvfp4 KV, the reasoning effort and the persistent prompt cache.
+    static func splashArguments(_ o: LaunchOptions) -> [String] {
+        let model = Catalog.model
+        let gib = Int((o.memoryCeilingGB * 1024).rounded(.down))
+        var args = [
+            "serve", "--model", "asteral/\(Catalog.servedName)", "--model-dir", Paths.targetFile.path,
+            "--host", "127.0.0.1", "--port", "\(o.port)",
+            "--max-memory", "\(gib)M",
+            "--kv-format", "nvfp4",
+            "--default-reasoning-effort", model.templateEffort(o.effort.templateLevel.rawValue),
+            "--idle-release", o.keepWarm ? "off" : "15m",
+            "--max-concurrent-requests", "1",
+            "--no-webui",
+        ]
+        if o.context > 0 { args += ["--max-context", "\(o.context / 1024)K"] }
+        if o.vision { args += ["--mmproj", Paths.projectorFile.path] }
+        if o.draft, FileManager.default.fileExists(atPath: SplashEngine.draftFolder.appendingPathComponent("model.safetensors").path) {
+            args += ["--draft-model", SplashEngine.draftFolder.path]
+        }
+        if let kv = o.kvFolder {
+            args += ["--persistent-cache", "--cache-dir", kv.path, "--max-cache-disk", "\(Int(o.kvCapGB))G"]
+        }
+        return args
     }
 
     /// llama-server's flags for the chosen model (separate so the self-test can check them without the binary).
@@ -157,7 +200,7 @@ final class EngineController {
         ]
         args += model.llamaExtraArgs
         // Speculative decoding: the draft on the GPU, its KV at q8_0 like the target's; its type comes from the file.
-        if let draft = Catalog.activeLlamaDraft, model.llamaDraft != nil {
+        if o.draft, let draft = Catalog.activeLlamaDraft, model.llamaDraft != nil {
             args += ["-md", Paths.llamaDraftFile(draft).path, "-ngld", "99", "-ctkd", "q8_0", "-ctvd", "q8_0"]
         }
         // Looped Qwen 4: the loop file next to the model and the passes through its core layers.
@@ -165,7 +208,7 @@ final class EngineController {
             args += ["--loop-file", Paths.modelFile(loop).path, "--loop", "\(model.loopPasses)"]
         }
         if let ub = o.ubatch { args += ["-ub", "\(ub)"] }
-        if o.streamedLayers > 0 { args += ["--n-cpu-moe", "\(o.streamedLayers)"] }
+        if o.streamedLayers > 0 { args += [model.streamFlag, "\(o.streamedLayers)"] }
         if o.vision { args += ["--mmproj", Paths.projectorFile.path] }
         // Slot save and restore into the Asteral folder (the gateway decides when).
         if let kv = o.kvFolder { args += ["--slot-save-path", kv.path + "/"] }
@@ -288,7 +331,7 @@ final class EngineController {
     static func waitUntilReady(kind: EngineKind, port: Int, requestedContext: Int,
                                isAlive: @escaping () -> Bool) async -> Ready? {
         let base = URL(string: "http://127.0.0.1:\(port)")!
-        let probe = base.appendingPathComponent("health")
+        let probe = base.appendingPathComponent(kind == .splash ? "ready" : "health")
         while isAlive() {
             if let (status, _) = try? await Upstream.shared.fetch(URLRequest.json(probe, method: "GET", body: nil)),
                status == 200 {
@@ -303,6 +346,13 @@ final class EngineController {
            let first = (json["data"] as? [[String: Any]])?.first {
             modelID = first["id"] as? String ?? modelID
         }
-        return Ready(modelID: modelID, context: requestedContext)
+        var context = requestedContext
+        // Splash serves what its plan holds (without --max-context, up to the native window): read it back.
+        if kind == .splash, let (_, data) = try? await Upstream.shared.fetch(URLRequest.json(base.appendingPathComponent("v1/models"), method: "GET", body: nil)),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let first = (json["data"] as? [[String: Any]])?.first {
+            for key in ["context_length", "max_model_len", "max_context"] { if let n = first[key] as? Int, n > 0 { context = n; break } }
+        }
+        return Ready(modelID: modelID, context: context)
     }
 }

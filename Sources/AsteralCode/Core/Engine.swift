@@ -15,9 +15,9 @@ final class EngineConnection: ObservableObject {
     @Published private(set) var launching = false
     /// Asteral itself is open (its endpoint answers), even if the engine is stopped.
     @Published private(set) var asteralRunning = false
-    /// Auto effort applies to the model Asteral serves (not to Inkling 2 Mini, which runs at XHigh instead).
+    /// Auto effort applies to the model Asteral serves (not to Inkling 2 Mini or Muse Glimmer 1.5, which run at XHigh instead).
     @Published private(set) var autoEffort = true
-    /// The model Asteral serves, as chosen in its Settings ("Inkling 2 Mini", "Qwen4-35B-A3B" or "Looped Qwen4-35B-A3B").
+    /// The model Asteral serves, as chosen in its Settings ("Inkling 2 Mini", "Qwen4-35B-A3B", "Looped Qwen4-35B-A3B" or "Muse Glimmer 1.5").
     @Published private(set) var modelName = "Qwen4-35B-A3B"
     /// Asteral's id for it (its `modelChoice`): inkling, qwen4 or qwen4loop. Settings from before Qwen3.8-27B was
     /// removed may still say "qwen"; Asteral serves Qwen 4 then, and so does this.
@@ -26,10 +26,12 @@ final class EngineConnection: ObservableObject {
         switch modelID {
         case "inkling": return "Inkling"
         case "qwen4loop": return "Looped Qwen 4"
+        case "glimmer": return "Glimmer"
         default: return "Qwen 4"
         }
     }
-    static let modelNames = ["inkling": "Inkling 2 Mini", "qwen4": "Qwen4-35B-A3B", "qwen4loop": "Looped Qwen4-35B-A3B"]
+    static let modelNames = ["inkling": "Inkling 2 Mini", "qwen4": "Qwen4-35B-A3B", "qwen4loop": "Looped Qwen4-35B-A3B",
+                             "glimmer": "Muse Glimmer 1.5"]
 
     private(set) var base = URL(string: "http://127.0.0.1:7777")!
     private(set) var apiKey = "asteral"
@@ -51,7 +53,7 @@ final class EngineConnection: ObservableObject {
         var id = d["modelChoice"] as? String ?? "qwen4"
         if Self.modelNames[id] == nil { id = "qwen4" }
         if id != modelID { modelID = id }
-        let auto = id != "inkling"
+        let auto = id != "inkling" && id != "glimmer"
         if auto != autoEffort { autoEffort = auto }
         let name = Self.modelNames[id] ?? "Qwen4-35B-A3B"
         if name != modelName { modelName = name }
@@ -64,7 +66,7 @@ final class EngineConnection: ObservableObject {
             .contains { $0.hasPrefix("Inkling-2-Mini") && $0.hasSuffix(".gguf") && !$0.lowercased().hasPrefix("mmproj") }
     }
 
-    /// Switches the model Asteral serves ("inkling", "qwen4" or "qwen4loop"). With Asteral open it restarts its engine on it;
+    /// Switches the model Asteral serves ("inkling", "qwen4", "qwen4loop" or "glimmer"). With Asteral open it restarts its engine on it;
     /// otherwise the choice goes into Asteral's settings for its next start.
     func switchModel(to model: String) async {
         if asteralRunning {

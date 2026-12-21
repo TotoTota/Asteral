@@ -32,12 +32,16 @@ struct MemoryPlan {
     /// (part of `mappedBytes`) moved off the GPU.
     var streamedLayers = 0
     var streamedBytes: Double = 0
+    /// The draft was left out so the model fits (it runs without speculative decoding).
+    var draftDropped = false
+    /// The model weights on the GPU (the "weights" slice).
+    var weightsBytes: Double { slices.first { $0.id == "weights" }?.bytes ?? 0 }
 
     /// The same plan against another budget (its `maxContext` follows).
     func withBudget(_ bytes: Double) -> MemoryPlan {
         MemoryPlan(engine: engine, contextTokens: contextTokens, budgetBytes: bytes, slices: slices, ubatch: ubatch,
                    minPerTokenBytes: minPerTokenBytes, hostBytes: hostBytes, mappedBytes: mappedBytes, measured: measured,
-                   streamedLayers: streamedLayers, streamedBytes: streamedBytes)
+                   streamedLayers: streamedLayers, streamedBytes: streamedBytes, draftDropped: draftDropped)
     }
 
     var usedBytes: Double { slices.reduce(0) { $0 + $1.bytes } }
@@ -111,13 +115,31 @@ enum MemoryPlanner {
     }
 
     static func kvBytesPerToken(_ engine: EngineKind, model: ModelSpec = Catalog.model) -> Double {
-        model.kvBytesPerToken(bytesPerElement: model.llamaKVBytesPerElement) // q8_0 blocks
+        if engine == .splash { return SplashEngine.kvBytesPerToken }
+        return model.kvBytesPerToken(bytesPerElement: model.llamaKVBytesPerElement) // q8_0 blocks
+    }
+
+    /// Splash plans its own memory: its floors (resident weights, state, KV, draft, vision) must fit the budget, and
+    /// the routed experts and n-gram table stream from the SSD through whatever the budget leaves.
+    static func splashPlan(context: Int, budgetBytes: Double, vision: Bool, model: ModelSpec = Catalog.model) -> MemoryPlan {
+        var slices: [MemoryPlan.Slice] = [
+            .init(id: "weights", label: "Weights in memory (the rest streams from the SSD)", bytes: SplashEngine.residentFloorBytes),
+            .init(id: "state", label: "State + arenas", bytes: SplashEngine.stateBytes),
+        ]
+        if Catalog.draftEnabled { slices.append(.init(id: "draft", label: "DFlash2 draft", bytes: SplashEngine.draftBytes)) }
+        if vision { slices.append(.init(id: "vision", label: "Vision", bytes: Double(model.projector.size) + 0.25 * gib)) }
+        slices.append(.init(id: "kv", label: "KV cache (nvfp4)", bytes: Double(context) * SplashEngine.kvBytesPerToken))
+        var p = MemoryPlan(engine: .splash, contextTokens: context, budgetBytes: budgetBytes, slices: slices)
+        let total = Double(model.target.size) + model.llamaFiles.reduce(0) { $0 + Double($1.file.size) }
+        p.streamedBytes = max(0, total - max(SplashEngine.residentFloorBytes, budgetBytes - p.usedBytes + SplashEngine.residentFloorBytes))
+        return p
     }
 
     /// For models whose compute buffer grows with context × batch (Inkling), the largest batch size whose plan
     /// fits is used; if none fits, the smallest (the context then has to shrink). Everything stays in memory.
     static func plan(engine: EngineKind, context: Int, budgetBytes: Double, vision: Bool,
                      model: ModelSpec = Catalog.model) -> MemoryPlan {
+        if engine == .splash { return splashPlan(context: context, budgetBytes: budgetBytes, vision: vision, model: model) }
         guard !model.llamaUbatchOptions.isEmpty else {
             return plan(engine: engine, context: context, budgetBytes: budgetBytes, vision: vision, model: model, ubatch: nil)
         }
@@ -136,7 +158,7 @@ enum MemoryPlanner {
         slices.append(.init(id: "weights", label: "Weights", bytes: Double(model.target.size) - model.llamaHostWeightBytes))
         // The DSpark draft: its file and compute, plus the KV of its one full-context layer.
         if Catalog.draftEnabled, model.llamaDraft != nil {
-            slices.append(.init(id: "draft", label: "DSpark draft",
+            slices.append(.init(id: "draft", label: model.draftLabel,
                                 bytes: model.llamaDraftFixedBytes + Double(context) * model.llamaDraftKVBytesPerToken))
         }
         // Live state (+ context checkpoints where they sit in GPU memory); compute buffers.

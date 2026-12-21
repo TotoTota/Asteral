@@ -264,7 +264,7 @@ enum SelfTest {
             let unstreamed = EngineController.llamaArguments(streamed).joined(separator: " ")
             streamed.streamedLayers = 6
             check(!unstreamed.contains("--n-cpu-moe") && EngineController.llamaArguments(streamed).joined(separator: " ").hasSuffix("-ub 512 --n-cpu-moe 6")
-                  && Catalog.inkling.moeLayers == 24 && Catalog.qwen4.moeLayers == 40 && Catalog.qwen4Loop.moeLayers == 40,
+                  && Catalog.inkling.streamLayers == 24 && Catalog.qwen4.streamLayers == 40 && Catalog.qwen4Loop.streamLayers == 40,
                   "streaming: --n-cpu-moe N only when layers stream (Inkling 24 MoE layers, Qwen 4 40)")
             // Qwen4-35B-A3B and Looped Qwen 4: their own llama.cpp build, the n-gram table as the split's second file,
             // the loop file and passes only for the looped one, and formula plans that match the measurer.
@@ -277,6 +277,23 @@ enum SelfTest {
                   "qwen4: its own build, model in models/Qwen 4, n-gram table linked as file 2 of 2, Medium → high")
             let q4p = MemoryPlanner.plan(engine: .llama, context: 135_168, budgetBytes: 19 * gib, vision: false)
             check(abs(q4p.usedBytes / gib - 15.48) < 0.15, String(format: "qwen4: 132K plan %.2f GB matches the measured 15.48 GB", q4p.usedBytes / gib))
+            // Splash for Qwen 4: the same first GGUF part, the budget, nvfp4 KV and the context in K; its plan streams.
+            let sp = EngineController.splashArguments(EngineController.LaunchOptions(
+                kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 17.5, effort: .medium, vision: true, keepWarm: true)).joined(separator: " ")
+            check(sp.hasPrefix("serve --model asteral/") && sp.contains("--model-dir ") && sp.contains("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+                  && sp.contains("--max-memory 17920M") && sp.contains("--max-context 132K") && sp.contains("--kv-format nvfp4")
+                  && sp.contains("--default-reasoning-effort high") && sp.contains("--mmproj ") && sp.contains("--port 7") && sp.contains("--idle-release off"),
+                  "splash: local GGUF part 1, 17.5 GB budget, 132K, nvfp4 KV, Medium → high, vision projector")
+            check(EngineChoice.auto.resolve(for: Catalog.qwen4, splashInstalled: false) == .llama
+                  && EngineChoice.auto.resolve(for: Catalog.qwen4, splashInstalled: true) == .splash
+                  && EngineChoice.splash.resolve(for: Catalog.qwen4, splashInstalled: false) == .splash
+                  && EngineChoice.llama.resolve(for: Catalog.qwen4, splashInstalled: true) == .llama
+                  && EngineChoice.splash.resolve(for: Catalog.glimmer, splashInstalled: true) == .llama,
+                  "engine picker: Auto uses Splash only when installed; Splash/llama.cpp pin; other models stay on llama.cpp")
+            let spp = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: 17.5 * gib, vision: true)
+            check(spp.fits && spp.streamedBytes > 10 * gib && Catalog.qwen4.splashSupported && !Catalog.glimmer.splashSupported
+                  && KVStore.key(.splash).hasPrefix("splash-1.9.0-"),
+                  String(format: "splash: 132K + vision fits 17.5 GB (floors %.2f GB, %.1f GB streams from the SSD); Qwen 4 only", spp.usedBytes / gib, spp.streamedBytes / gib))
             Catalog.model = Catalog.qwen4Loop
             let ql = EngineController.llamaArguments(EngineController.LaunchOptions(
                 kind: .llama, port: 1, context: 65_536, memoryCeilingGB: 19, effort: .xhigh, vision: false, keepWarm: true, ubatch: 512)).joined(separator: " ")
@@ -324,6 +341,37 @@ enum SelfTest {
             var inkOff: [String: Any] = ["chat_template_kwargs": ["enable_thinking": false]]
             g.applyEffort(.chat, &inkOff, link: ink, config: g.config)
             check(inkOff["temperature"] == nil, "inkling: no extra sampling on thinking-off requests")
+            // Muse Glimmer 1.5: its own build, the card's sampling, the DFlash-2 drafter, dense FFN layers to the CPU
+            // with --n-cpu-ffn (never --n-cpu-moe), a 132K plan that matches the measurer, and its effort levels.
+            Catalog.model = Catalog.glimmer
+            var go = EngineController.LaunchOptions(
+                kind: .llama, port: 1, context: 135_168, memoryCeilingGB: 19, effort: .medium, vision: false, keepWarm: true, ubatch: 512)
+            let gl = EngineController.llamaArguments(go).joined(separator: " ")
+            go.streamedLayers = 8
+            let gls = EngineController.llamaArguments(go).joined(separator: " ")
+            go.streamedLayers = 0
+            go.draft = false
+            let gln = EngineController.llamaArguments(go).joined(separator: " ")
+            let gp = MemoryPlanner.plan(engine: .llama, context: 135_168, budgetBytes: 19 * gib, vision: false)
+            check(Catalog.llama.folder == "llama-b4db4eb" && gl.contains("Muse Glimmer 1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
+                  && gl.contains("--temp 1.0 --top-p 0.95 --top-k 64") && gl.contains("-fa on -ctk q8_0 -ctv q8_0")
+                  && gl.contains("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf -ngld 99") && gl.contains(#""reasoning_effort":"high""#)
+                  && !gl.contains("--n-cpu") && gls.hasSuffix("-ub 512 --n-cpu-ffn 8") && !gln.contains("-md ")
+                  && Catalog.glimmer.streamLayers == 52 && Catalog.glimmer.streamsDenseFFN && !Catalog.glimmer.supportsAuto,
+                  "glimmer: b4db4eb build, card sampling, DFlash-2 draft (off on request), --n-cpu-ffn N for its 52 dense layers, Medium → high")
+            check(abs(gp.usedBytes / gib - 17.61) < 0.15 && abs(MemoryPlanner.kvBytesPerToken(.llama) - 7072) < 1,
+                  String(format: "glimmer: 132K plan %.2f GB matches the measured 17.61 GB (KV 7,072 bytes per token)", gp.usedBytes / gib))
+            var glink = EngineLink(kind: .llama, base: URL(string: "http://127.0.0.1:1")!, modelID: "m", context: 1000, apiKey: nil)
+            glink.model = .glimmer
+            var gOff: [String: Any] = ["chat_template_kwargs": ["enable_thinking": false]]
+            g.applyEffort(.chat, &gOff, link: glink, config: g.config)
+            var gAuto: [String: Any] = ["messages": [["role": "user", "content": "hi"]], "reasoning_effort": "auto"]
+            g.applyEffort(.chat, &gAuto, link: glink, config: GatewayConfig(effort: .auto, enforceEffort: false, capThinking: false,
+                                                  compaction: .init(enabled: true, trigger: 0.85, keep: 0.3), apiKey: nil))
+            check((gOff["chat_template_kwargs"] as? [String: Any])?["reasoning_effort"] as? String == "low"
+                  && (gAuto["chat_template_kwargs"] as? [String: Any])?["reasoning_effort"] as? String == "xhigh",
+                  "glimmer: thinking off → low (its template has no off); Auto → xhigh")
+            Catalog.model = Catalog.qwen4
         }
         do {
             let g = Gateway(config: GatewayConfig(effort: .low, enforceEffort: true, capThinking: true,
@@ -678,15 +726,16 @@ enum SelfTest {
         dispatchMain()
     }
 
-    /// `Asteral --print-launch <inkling|qwen4|qwen4loop> <context> <budget-GB> [port] [--vision] [--no-stream]`: prints the memory plan and the
+    /// `Asteral --print-launch <inkling|qwen4|qwen4loop|glimmer> <context> <budget-GB> [port] [--vision] [--no-stream]`: prints the memory plan and the
     /// exact llama-server command the app would run, for running the engine by hand in tests.
     static func printLaunch(_ args: [String]) -> Never {
         guard args.count >= 3, let model = ModelChoice(rawValue: args[0]), let context = Int(args[1]),
               let budget = Double(args[2]) else {
-            print("usage: Asteral --print-launch <inkling|qwen4|qwen4loop> <context> <budget-GB> [port] [--vision] [--no-stream]")
+            print("usage: Asteral --print-launch <inkling|qwen4|qwen4loop|glimmer> <context> <budget-GB> [port] [--vision] [--no-stream]")
             exit(2)
         }
         Catalog.model = model.spec
+        Catalog.draftEnabled = !CommandLine.arguments.contains("--no-draft")
         let vision = CommandLine.arguments.contains("--vision")
         let plan = MemoryPlanner.plan(engine: .llama, context: context, budgetBytes: budget * MemoryPlanner.gib, vision: vision)
         for s in plan.slices { FileHandle.standardError.write(Data("plan: \(s.label) \(MemoryPlanner.formatGiB(s.bytes))\n".utf8)) }
@@ -698,7 +747,6 @@ enum SelfTest {
             .map { $0.contains(where: { " ()|\\\"{}".contains($0) }) ? "'\($0)'" : $0 }.joined(separator: " "))
         // The engine's own measurement of the same arguments (no model is loaded), for each batch size Asteral tries.
         if let tool = EngineMeasure.tool() {
-            Catalog.draftEnabled = !CommandLine.arguments.contains("--no-draft")
             let sem = DispatchSemaphore(value: 0)
             let ubatches = MainActor.assumeIsolated { AppState.measuredUbatches }
             Task.detached {
@@ -718,7 +766,7 @@ enum SelfTest {
                     }
                 }
                 // Expert streaming, as the app plans it when the model doesn't fit the GPU limit.
-                let layers = Catalog.model.moeLayers
+                let layers = Catalog.model.streamLayers
                 if let base = largest, !base.fits, layers > 0, !CommandLine.arguments.contains("--no-stream") {
                     var measurements = 0
                     do {
@@ -732,9 +780,12 @@ enum SelfTest {
                                                        ubatch: base.ubatch ?? 512, smallestUbatch: ubatches.last!)
                             p.streamedLayers = n
                             p.streamedBytes = max(0, p.mappedBytes - base.mappedBytes)
+                            // A dense model's FFN weights on the CPU are copied into RAM (CPU_REPACK, already in hostBytes): what moved
+                            // is what left the GPU.
+                            if Catalog.model.streamsDenseFFN { p.streamedBytes = max(0, base.weightsBytes - p.weightsBytes) }
                             return p
                         }, over: { $0.usedBytes - $0.budgetBytes })
-                        FileHandle.standardError.write(Data("streaming: \(s.streamedLayers) of \(layers) layers (\(MemoryPlanner.formatGiB(s.streamedBytes)) of experts) · GPU \(MemoryPlanner.formatGiB(s.usedBytes)) + RAM \(MemoryPlanner.formatGiB(s.hostBytes)) · fits \(s.fits) · \(measurements) measurements\n".utf8))
+                        FileHandle.standardError.write(Data("streaming: \(s.streamedLayers) of \(layers) layers (\(MemoryPlanner.formatGiB(s.streamedBytes)) of \(Catalog.model.streamsDenseFFN ? "FFN weights to the CPU" : "experts")) · GPU \(MemoryPlanner.formatGiB(s.usedBytes)) + RAM \(MemoryPlanner.formatGiB(s.hostBytes)) · fits \(s.fits) · \(measurements) measurements\n".utf8))
                         if s.fits {
                             var o = opts
                             o.ubatch = s.ubatch

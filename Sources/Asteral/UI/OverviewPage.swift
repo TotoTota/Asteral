@@ -61,6 +61,24 @@ private struct HeroCard: View {
                 Text(app.statusLine).font(Typo.title).foregroundStyle(Palette.ink).multilineTextAlignment(.center)
                 Text(subtitle).font(Typo.caption).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).lineLimit(2)
             }
+            if settings.modelChoice.spec.splashSupported {
+                Menu {
+                    Picker("Engine", selection: $settings.engineChoice) {
+                        ForEach(EngineChoice.allCases) { c in
+                            Text(c == .auto ? "Auto (\(c.resolve(for: settings.modelChoice.spec).title))" : c.title).tag(c)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("Engine: \(settings.engineChoice == .auto ? "Auto · " : "")\(app.engineKind.title)", systemImage: "cpu")
+                        .font(Typo.caption)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .tint(Palette.ink2)
+                .disabled(app.isBusy)
+                .help("Which engine runs the model. Takes effect when the engine restarts.")
+            }
             if case .transfer(_, let r, let t, let rate) = app.activity, t > 0 {
                 VStack(spacing: 4) {
                     ProgressView(value: Double(r), total: Double(t)).tint(Palette.lilacStrong)
@@ -214,12 +232,20 @@ private struct ContextCard: View {
                 }
                 .buttonStyle(PlainLinkStyle())
             }
+            Toggle(isOn: $settings.autoContext) {
+                Text("Auto context: if this much doesn't fit when the engine starts, use the largest context that does")
+                    .font(Typo.caption).foregroundStyle(Palette.ink2)
+            }
+            .toggleStyle(.checkbox)
             MemoryBar(plan: plan)
             if let s = app.engine.isRunning ? app.streamingNow : (plan.streamedLayers > 0 ? plan : nil) {
                 Label(MemoryBar.streamingNote(s), systemImage: "internaldrive")
                     .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
             }
-            if let blocker = app.freeMemoryBlocker(), !app.engine.isRunning {
+            if settings.autoContext, !app.engine.isRunning, !plan.fits || app.freeMemoryBlocker() != nil {
+                Label(autoContextNote(plan), systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+            } else if let blocker = app.freeMemoryBlocker(), !app.engine.isRunning {
                 Label(blocker, systemImage: "exclamationmark.triangle")
                     .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
             }
@@ -232,6 +258,19 @@ private struct ContextCard: View {
                 }
             }
         }
+    }
+
+    /// What Auto context will do at the next start, estimated from the current measurement (the start confirms it).
+    private func autoContextNote(_ plan: MemoryPlan) -> String {
+        var estimate = plan.maxContext
+        if let available = Hardware.availableMemoryBytes() {
+            estimate = min(estimate, MemoryPlanner.freeMemoryPlan(plan, availableBytes: available, vision: settings.vision).maxContext)
+        }
+        let context = min(settings.contextTokens, estimate) / 4096 * 4096
+        guard context >= 16_384 else {
+            return "Not even 16K of context fits in the memory free now. Close apps\(settings.vision ? " or turn off Vision input" : "") and start again."
+        }
+        return "\(MemoryPlanner.formatTokens(settings.contextTokens)) doesn't fit right now, so Auto context will start with about \(MemoryPlanner.formatTokens(context))\(Catalog.activeLlamaDraft != nil ? " (or the full context without the draft model, if that fits)" : ""). Close apps for more."
     }
 
     private func fitPill(_ plan: MemoryPlan) -> some View {
@@ -253,7 +292,10 @@ struct MemoryBar: View {
 
     /// What expert streaming does with this plan, for the Overview.
     static func streamingNote(_ p: MemoryPlan) -> String {
-        let layers = Catalog.model.moeLayers
+        let layers = Catalog.model.streamLayers
+        if Catalog.model.streamsDenseFFN {
+            return "Running the feed-forward weights of \(p.streamedLayers) of \(layers) layers (\(MemoryPlanner.formatGiB(p.streamedBytes))) on the CPU from RAM so the model fits under the GPU limit. Answers are slower the more layers move; Raise GPU limit or closing apps lets fewer move."
+        }
         return "Streaming the experts of \(p.streamedLayers) of \(layers) layers (\(MemoryPlanner.formatGiB(p.streamedBytes))) from the SSD so the model fits: they stay in the model file, macOS keeps what it can in RAM, and the CPU runs them. Answers are slower the more layers stream; closing apps lets fewer stream."
     }
 

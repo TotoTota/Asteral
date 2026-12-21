@@ -56,6 +56,64 @@ enum CodeSnapshot {
         exit(ok ? 0 : 1)
     }
 
+    /// Imagine demo chats (for the pictures only): little landscapes drawn into `<out>/imagine-demo`.
+    @MainActor
+    static func imagineDemo(_ out: URL) -> [ImagineChat] {
+        let folder = out.appendingPathComponent("imagine-demo", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        ImagineStore.imagesOverride = folder
+        func rgb(_ hex: Int) -> NSColor { NSColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1) }
+        func scene(_ name: String, _ w: CGFloat, _ h: CGFloat, sky: (Int, Int), sun: Int, hills: [Int], sunAt: CGPoint = CGPoint(x: 0.68, y: 0.62)) -> String {
+            let img = NSImage(size: NSSize(width: w, height: h), flipped: false) { r in
+                NSGradient(starting: rgb(sky.1), ending: rgb(sky.0))?.draw(in: r, angle: 90)
+                rgb(sun).setFill()
+                let d = min(w, h) * 0.2
+                NSBezierPath(ovalIn: NSRect(x: w * sunAt.x - d / 2, y: h * sunAt.y - d / 2, width: d, height: d)).fill()
+                for (i, c) in hills.enumerated() {
+                    let base = h * (0.42 - CGFloat(i) * 0.12)
+                    let p = NSBezierPath()
+                    p.move(to: NSPoint(x: 0, y: 0))
+                    p.line(to: NSPoint(x: 0, y: base))
+                    var x: CGFloat = 0
+                    while x <= w {
+                        p.line(to: NSPoint(x: x, y: base + sin(x / w * .pi * (2 + CGFloat(i)) + CGFloat(i)) * h * 0.06))
+                        x += w / 60
+                    }
+                    p.line(to: NSPoint(x: w, y: 0))
+                    p.close()
+                    rgb(c).setFill(); p.fill()
+                }
+                return true
+            }
+            let url = folder.appendingPathComponent("\(name).png")
+            if let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) { try? rep.representation(using: .png, properties: [:])?.write(to: url) }
+            return url.lastPathComponent
+        }
+        func done(_ prompt: String, _ image: String, _ w: Int, _ h: Int, ago: Double, style: String = "none", gif: Bool = false, edit: Bool = false) -> ImagineItem {
+            var i = ImagineItem(prompt: prompt, date: Date().addingTimeInterval(-ago), status: .done, image: image, width: w, height: h,
+                                seconds: 52 + ago.truncatingRemainder(dividingBy: 17), seed: 4242, style: style, gif: gif)
+            if edit { i.editOf = UUID() }
+            return i
+        }
+        var a = ImagineChat(title: "Lighthouse at dusk", created: Date().addingTimeInterval(-5400), updated: Date().addingTimeInterval(-60))
+        a.params.style = "pixel"
+        a.items = [done("A lighthouse on a cliff at dusk, calm sea", scene("light-1", 1024, 1024, sky: (0x6E5BB8, 0xF5B9A4), sun: 0xFFE3A3, hills: [0x4A3F7A, 0x2E2850]), 1024, 1024, ago: 4800, style: "pixel"),
+                   done("Wider, with the town lights along the coast", scene("light-2", 1344, 768, sky: (0x5B4AA6, 0xF3A8B5), sun: 0xFFF0C2, hills: [0x5A4C8F, 0x3A3266, 0x241F40], sunAt: CGPoint(x: 0.3, y: 0.66)), 1344, 768, ago: 2400, style: "pixel"),
+                   done("Make the sky a little more violet", scene("light-3", 1344, 768, sky: (0x4B3A9A, 0xD7A2E8), sun: 0xFFE8B8, hills: [0x5A4C8F, 0x3A3266, 0x241F40], sunAt: CGPoint(x: 0.3, y: 0.66)), 1344, 768, ago: 900, style: "pixel", edit: true),
+                   ImagineItem(prompt: "Same scene at night, with stars", status: .generating, style: "pixel")]
+        var b = ImagineChat(title: "Cozy reading nook", created: Date().addingTimeInterval(-90_000), updated: Date().addingTimeInterval(-7200))
+        b.items = [done("A cozy reading nook with plants, warm afternoon light", scene("nook-1", 960, 1280, sky: (0xF6D7A7, 0xFBEBD0), sun: 0xFFFFFF, hills: [0xC9A27A, 0x8C6B4F]), 960, 1280, ago: 9000, style: "illustration"),
+                   done("Add a sleeping cat on the cushion", scene("nook-2", 960, 1280, sky: (0xF2C98F, 0xFBE6C4), sun: 0xFFFDF4, hills: [0xB98E66, 0x7A5A41]), 960, 1280, ago: 7200, style: "illustration")]
+        var c = ImagineChat(title: "Tiny robot gardener", created: Date().addingTimeInterval(-200_000), updated: Date().addingTimeInterval(-86_400 * 2))
+        c.items = [done("A tiny robot watering a sprout, pastel colors", scene("robot-1", 1024, 1024, sky: (0xA8E0E6, 0xE9F7F2), sun: 0xFFF2B0, hills: [0x9BD3A8, 0x6CB383]), 1024, 1024, ago: 190_000, style: "3d"),
+                   done("Closer, morning dew on the leaves", scene("robot-2", 1024, 1024, sky: (0x9AD6E0, 0xF0FAF5), sun: 0xFFF6C9, hills: [0x8FCB9E, 0x5FA676]), 1024, 1024, ago: 180_000, style: "3d"),
+                   done("Make it loop: the robot nods", scene("robot-3", 1024, 1024, sky: (0xB2E4EA, 0xF4FBF7), sun: 0xFFF2B0, hills: [0x9BD3A8, 0x6CB383]), 1024, 1024, ago: 172_800, style: "3d", gif: true)]
+        var d = ImagineChat(title: "Fox in a snowy forest", created: Date().addingTimeInterval(-500_000), updated: Date().addingTimeInterval(-86_400 * 6))
+        d.items = [done("A fox curled up in a snowy forest at dawn", scene("fox-1", 1280, 960, sky: (0xC9D6F2, 0xF7E6EE), sun: 0xFFD9C2, hills: [0xE8EEF8, 0xD3DDF0, 0xBCC8E6]), 1280, 960, ago: 520_000, style: "watercolor")]
+        let e = ImagineChat(title: "New imagination", created: Date().addingTimeInterval(-30), updated: Date().addingTimeInterval(-30))
+        return [a, b, e, c, d]
+    }
+
     @MainActor
     static func run(_ args: [String]) -> Never {
         let out = URL(fileURLWithPath: args.first ?? ".")
@@ -119,20 +177,13 @@ enum CodeSnapshot {
             r.items.append(TranscriptItem(kind: .assistant, text: "Done: the cards now use 24 px gutters like the mockup."))
         }
         if args.contains("--pins") {
-            // Pinned requirements, a fresh review and the harness's change report.
-            r.pinned = [Requirement(id: 1, text: "Keep the output format exactly \"hello world\"", status: "pass", note: "The diff prints \"hello world\" unchanged otherwise."),
-                        Requirement(id: 2, text: "Don't touch tests/", kind: "protect", paths: ["tests"], status: "pass", note: "Checked by Asteral"),
-                        Requirement(id: 3, text: "No new dependencies", kind: "no_new_dependencies", status: "fail", note: "New dependencies: requirements.txt: rich")]
-            var pins = TranscriptItem(kind: .pins, title: "Pinned requirements", status: .done)
-            pins.pins = r.pinned
-            var review = TranscriptItem(kind: .verify, title: "Fresh review: 1 requirement not met", detail: "A reviewer that didn't write the code checks your pinned requirements", status: .failed)
-            review.output = "✓ Keep the output format\n✓ Don't touch tests/\n✗ No new dependencies (requirements.txt: rich)"
+            // The harness's change report (pinned requirements were removed).
             var report = TranscriptItem(kind: .safety, title: "What changed", status: .done)
             var rep = ChangeReport()
             rep.modified = ["hello.py", "requirements.txt"]; rep.created = ["cli.py"]; rep.deleted = ["old_greeting.py"]
             rep.sensitive = ["requirements.txt"]; rep.outsideAttempts = 1; rep.blockedHosts = ["example.com"]; rep.checkpointID = "demo"
             report.safety = rep
-            r.items = [r.items[0], review, report, pins]
+            r.items = [r.items[0], report]
         }
         if args.contains("--timing") {
             var u1 = TranscriptItem(kind: .user, text: "Rename `main` to `run` everywhere")
@@ -159,6 +210,8 @@ enum CodeSnapshot {
             Problem(file: project.appendingPathComponent("hello.py").path, line: 1, column: 1, severity: .warning, message: "Missing function docstring (D103)"),
         ]
         app.checkedAt = Date()
+        if args.contains("--gaps") { gapsShots(app: app, out: out, project: project) }
+        var demoArtifacts: [String: String] = [:]
         var shots: [(String, SidePaneTab, PaletteKind?)] = [("code-changes", .changes, nil), ("code-files", .files, nil), ("code-problems", .problems, nil),
                                                             ("code-search", .search, nil), ("code-palette", .changes, .commands),
                                                             ("code-preview", .preview, nil)]
@@ -201,6 +254,10 @@ enum CodeSnapshot {
                                             html: "<h1>Map</h1>", project: project, locked: false)
             if let r { _ = try? ArtifactStore.save(id: r.id, title: "", summary: "", html: "<h1>Map v2</h1>", project: project, locked: false) }
             shots = [("code-artifacts", .files, nil), ("code-images", .files, nil)]
+            // The four artifact kinds (ArtifactKinds.swift), with their exports written next to the pictures.
+            demoArtifacts = ArtifactDemo.make(project: project, exportTo: out)
+            ArtifactDemo.presentPicture(to: out.appendingPathComponent("artifact-present.png"))
+            shots += ArtifactKind.allCases.map { ("artifact-\($0.rawValue)", SidePaneTab.files, nil) }
         }
         if args.contains("--library") {
             var q = AgentSession.SideQuestion(question: "which python version does this project need?")
@@ -260,8 +317,8 @@ enum CodeSnapshot {
         }
         // The layout shell: Code, the Cowork home, and the Projects and Customize pages.
         if args.contains("--shell") {
-            shots = [("shell-code", .files, nil), ("cowork-new", .files, nil), ("shell-projects", .files, nil), ("shell-customize", .files, nil),
-                     ("cowork-staged", .files, nil), ("imagine-page", .files, nil), ("duo-page", .files, nil), ("duo-tasks", .files, nil), ("duo-computer", .files, nil), ("cowork-live", .files, nil), ("cowork-menu-model", .files, nil), ("cowork-menu-folder", .files, nil), ("chat-menu-add", .files, nil)]
+            shots = [("shell-code", .files, nil), ("code-new", .files, nil), ("cowork-new", .files, nil), ("shell-projects", .files, nil), ("shell-customize", .files, nil),
+                     ("cowork-staged", .files, nil), ("imagine-page", .files, nil), ("imagine-chat", .files, nil), ("imagine-chats", .files, nil), ("imagine-images", .files, nil), ("imagine-switcher", .files, nil), ("duo-page", .files, nil), ("duo-tasks", .files, nil), ("duo-computer", .files, nil), ("cowork-live", .files, nil), ("cowork-browser", .files, nil), ("cowork-menu-model", .files, nil), ("cowork-menu-folder", .files, nil), ("chat-menu-add", .files, nil)]
         }
         if args.contains("--simulator") {
             SimulatorModel.frozen = true
@@ -307,6 +364,18 @@ enum CodeSnapshot {
                 }
             }
             if name == "code-artifacts" { app.page = .artifacts(.pages); app.artifacts.reload(project: project) }
+            if name.hasPrefix("artifact-"), let id = demoArtifacts[String(name.dropFirst(9))] {
+                // Each picture shows the viewer's controls in use: the slide editor, a selected passage, a picked
+                // area, a formula Nova proposed with the version history open.
+                DeckViewer.snapshotEditing = name == "artifact-deck"
+                DocViewer.snapshotSelect = name == "artifact-doc" ? "a four-week trial" : nil
+                BoardViewer.snapshotPick = name == "artifact-whiteboard" ? ["orders", "bar"] : []
+                SheetViewer.snapshotProposal = name == "artifact-sheet" ? ("B8", "=average cups per drink", "=ROUND(AVERAGE(B2:B6),0)") : nil
+                app.page = .artifacts(.pages)
+                app.artifacts.open(id)
+                app.artifacts.historyShown = name == "artifact-sheet"
+                if name == "artifact-deck" { app.artifacts.selection = ArtifactSelection(label: "Slide 2", detail: "slide 2") }
+            }
             if name == "code-images" { app.page = .artifacts(.images) }
             // Cowork is a mode; Duo and Imagine are pages of the main window.
             app.space = name.hasPrefix("cowork") ? .cowork : nil
@@ -318,12 +387,18 @@ enum CodeSnapshot {
                                  DuoTodo(title: "Draft replies to the two client questions", detail: "Keep them short; don't send.", due: Date().addingTimeInterval(7200), agent: a.id),
                                  DuoTodo(title: "Tidy the Downloads folder", detail: "", agent: a.id)]
             }
-            if name.hasPrefix("imagine") { app.page = .imagine }
+            if name.hasPrefix("imagine") {
+                app.page = .imagine
+                ImagineMain.snapshotSwitcher = name == "imagine-switcher"
+                // In memory only: demo images are drawn into the output folder, nothing is saved to Imagine's data.
+                if name == "imagine-page" { app.imagine.useDemo([], tab: .chat) }
+                else { app.imagine.useDemo(imagineDemo(out), tab: name == "imagine-chats" ? .chats : name == "imagine-images" ? .images : .chat) }
+            }
             if name == "shell-projects" { app.page = .projects }
             CoworkHome.snapshotMenu = name == "cowork-menu-model" ? .model : name == "cowork-menu-folder" ? .folder : name == "chat-menu-add" ? .add : nil
             CoworkHome.snapshotKind = name.hasPrefix("chat") ? .chat : nil
             if name.hasPrefix("cowork-menu") || name.hasPrefix("chat-menu") { app.coworkCurrent = nil; app.space = .cowork }
-            if name == "cowork-staged" || name == "cowork-live" {
+            if name == "cowork-staged" || name == "cowork-live" || name == "cowork-browser" {
                 // A task after its steps: the plan, two folded steps and the report, with the task panel.
                 var t = SessionRecord(project: project.path)
                 t.purpose = "cowork"; t.title = "Invoice overview"; t.mode = .acceptEdits
@@ -357,11 +432,38 @@ enum CodeSnapshot {
                     t.todos = [TodoItem(content: "Read the invoices", status: "completed"), TodoItem(content: "Write overview.md", status: "in_progress")]
                     t.items[0].ended = nil
                 }
+                if name == "cowork-browser" {
+                    // Nova comparing prices on a site: its browser in the task panel.
+                    t.items = Array(items.prefix(5)) + [tool("browser_open", "Browse", "https://northwind.example/pricing", "Northwind — Plans"),
+                                                       tool("browser_act", "Browser", "click [7] “Compare plans”", "click [7]"),
+                                                       TranscriptItem(kind: .tool, toolName: "browser_read", title: "Read the page", detail: "“Team”", status: .running)]
+                    t.todos = [TodoItem(content: "Collect Northwind's plans", status: "in_progress"), TodoItem(content: "Write the comparison", status: "pending")]
+                    t.items[0].ended = nil
+                }
                 let live = AgentSession(record: t, engine: app.engine, settings: app.settings, mcp: app.mcp)
                 if name == "cowork-live" { live.running = true; live.activity = .tool("write_document") }
+                if name == "cowork-browser" {
+                    live.running = true; live.activity = .tool("browser_read")
+                    let b = PreviewModel(registerShared: false)
+                    b.address = "https://northwind.example/pricing"
+                    b.webView.loadHTMLString("""
+                    <body style="margin:0;font:15px -apple-system;background:#16302b;color:#fff"><div style="padding:28px 24px">
+                    <div style="opacity:.7;font-size:13px">Northwind · Pricing</div><h1 style="font:500 34px Georgia;margin:14px 0 6px">One price.<br><i style="color:#9fe0c5">No surprises.</i></h1>
+                    <p style="opacity:.8;margin:0 0 18px">Simple pricing, billed monthly.</p><div style="display:flex;gap:10px">
+                    <div style="flex:1;background:#b5553b;border-radius:10px;padding:14px">Starter<br><b style="font:500 26px Georgia">$12</b>/mo</div>
+                    <div style="flex:1;background:#3d7a70;border-radius:10px;padding:14px;outline:3px solid #f3c6a0">Team<br><b style="font:500 26px Georgia">$29</b>/mo</div>
+                    <div style="flex:1;background:#c4913a;border-radius:10px;padding:14px">Business<br><b style="font:500 26px Georgia">$79</b>/mo</div></div></div></body>
+                    """, baseURL: URL(string: "https://northwind.example/pricing"))
+                    live.browser = b
+                }
                 app.coworkCurrent = live
             }
             if name == "shell-customize" { app.page = .customize }
+            if name == "code-new" {
+                // The sidebar's New row in Code: must open an empty code session.
+                app.newInMode()
+                print("code-new: mode \(app.mode) page \(String(describing: app.page)) current \(app.current?.record.purpose ?? "none") items \(app.current?.record.items.count ?? -1)")
+            }
             let root = AnyView(CodeRootView())
             let view = root.environmentObject(app).environmentObject(app.settings).environmentObject(app.engine)
             let host = NSHostingView(rootView: view)
@@ -560,14 +662,16 @@ enum CodeSnapshot {
 
     @MainActor
     static func designShot(app: CodeApp, out: URL, dark: Bool, args: [String]) -> Never {
+        if args.contains("--home") { DesignHomeSnapshot.run(app: app, out: out, dark: dark, args: args) }
         app.enterDesign()
+        if args.contains("--system-generating") || args.contains("--system-review") { DesignSystemShots.run(app: app, out: out, dark: dark, args: args) }
         let system = app.systems.first { $0.id == "builtin-nebula" }!
-        let d = app.newDesign(title: args.contains("--landing") ? "Tidewater landing page" : "Asteral pitch",
-                              kind: args.contains("--landing") ? .landing : .slides, system: system, prompt: "")
+        let d = app.newDesign(title: args.contains("--landing") ? "Tidewater landing page" : args.contains("--motion") ? "Pixel sting" : "Asteral pitch",
+                              kind: args.contains("--landing") ? .landing : args.contains("--motion") ? .motion : .slides, system: system, prompt: "")
         let html = """
         <!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="design-system.css"><link rel="stylesheet" href="asteral-runtime.css"><link rel="stylesheet" href="styles.css"></head>
         <body data-kind="slides">
-        <section class="slide title"><div class="kicker">Asteral · 2026</div><h1>Your models.<br>Your Mac.</h1><p>A private AI studio for code and design, running Qwen 4 locally.</p></section>
+        <section class="slide title"><div class="kicker">Asteral · 2026</div><h1>Your models.<br>Your Mac.</h1><p>A private AI studio for code and design, running Qwen 4 locally.</p><aside class="notes"><p>Open with the promise: everything runs on your own Mac.</p><p>Pause after the tagline.</p></aside></section>
         <section class="slide"><h2>Why now</h2><div class="grid"><div class="card"><b>64 tok/s</b><span>Qwen 4 on an M5 Pro</span></div><div class="card"><b>132K</b><span>context in 24 GB</span></div><div class="card"><b>0 bytes</b><span>leave your machine</span></div></div></section>
         <script src="asteral-runtime.js"></script></body></html>
         """
@@ -579,19 +683,33 @@ enum CodeSnapshot {
         .card{background:var(--color-surface);border:2px solid var(--color-border);border-radius:28px;padding:56px;display:flex;flex-direction:column;gap:16px}
         .card b{font-family:var(--font-display);font-size:88px} .card span{font-size:36px;color:var(--color-text-muted)}
         """
-        try? html.write(to: d.entry, atomically: true, encoding: .utf8)
+        if args.contains("--motion") { try? MotionTest.pixelPiece().write(to: d.entry, atomically: true, encoding: .utf8) }
+        else if !args.contains("--empty") { try? html.write(to: d.entry, atomically: true, encoding: .utf8) }
         DesignEditing.saveComments([
             DesignComment(frame: 2, path: "div.grid > div.card:nth-of-type(2) > b", label: "b \"132K\"", text: "Make the middle stat the hero: larger and lilac"),
             DesignComment(frame: 1, path: "h1", label: "h1 \"Your models. Your Mac.\"", text: "Tighten the line height a little", status: .sent),
+            DesignComment(frame: 1, path: "p", label: "p \"A private AI studio…\"", text: "Shorter subtitle, one line"),
         ], d)
-        try? DesignEditing.tweaksJSON([
+        if !args.contains("--asktweaks") { try? DesignEditing.tweaksJSON([
             DesignTweak(name: "--hero-size", label: "Title size", type: "range", min: 96, max: 200, step: 2, unit: "px", options: nil, value: "150"),
             DesignTweak(name: "--color-accent", label: "Accent", type: "color", min: nil, max: nil, step: nil, unit: nil, options: nil, value: "#D6C8F4"),
             DesignTweak(name: "--card-radius", label: "Card radius", type: "range", min: 0, max: 48, step: 2, unit: "px", options: nil, value: "28"),
-        ]).write(to: DesignEditing.tweaksURL(d), atomically: true, encoding: .utf8)
-        DesignCanvas.initialPanel = args.contains("--nopanel") ? nil : args.contains("--tweaks") ? .tweaks : .comments
+        ]).write(to: DesignEditing.tweaksURL(d), atomically: true, encoding: .utf8) }
+        DesignCanvas.initialPanel = args.contains("--nopanel") || args.contains("--edit") ? nil : args.contains("--tweaks") || args.contains("--asktweaks") ? .tweaks : .comments
+        DesignCanvas.initialMode = args.contains("--comment") ? .comment : args.contains("--edit") ? .edit : .view
+        DesignCanvas.initialPick = args.contains("--edit") ? CanvasPick(["chain": [["h1", 1]], "frame": 1, "label": "h1 \"Your models. Your Mac.\"", "text": false,
+            "x": 60, "y": 120, "w": 420, "h": 140,
+            "styles": ["color": "rgb(58, 47, 94)", "background": "rgba(0, 0, 0, 0)", "fontSize": 150, "fontWeight": 600, "lineHeight": 153,
+                       "letterSpacing": 0, "paddingV": 0, "paddingH": 0, "radius": 0, "opacity": 1, "width": 1640, "translate": "none"]], zoom: 1) : nil
+        if args.contains("--edit") {
+            CanvasEdits.save([CanvasEdits.Rule(selector: "[data-asteral-frame=\"1\"] > h1:nth-of-type(1)", label: "h1", props: ["color": "#5B3FB0", "letter-spacing": "-2px"])], d)
+        }
+        DesignCanvas.initialWidth = args.firstIndex(of: "--device").flatMap { i in i + 1 < args.count ? Double(args[i + 1]).map { CGFloat($0) } : nil }
+        DesignCanvas.initialDraft = args.contains("--comment")
+            ? (DesignComment(frame: 2, path: "div.grid > div.card:nth-of-type(1) > b", label: "b \"64 tok/s\"", text: "Add a small up-arrow icon"), CGRect(x: 70, y: 420, width: 90, height: 24))
+            : nil
         try? css.write(to: d.folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
-        if let s = app.designSession {
+        if let s = app.designSession, !args.contains("--empty") {
             s.record.items = [
                 TranscriptItem(kind: .user, text: args.contains("--landing")
                     ? "A landing page for \"Tidewater\", an iPhone app that gives small-boat sailors tide and current predictions that work offline.\n\nAudience: weekend sailors and kayakers, 30–60, who care about safety more than gadgets."
@@ -600,6 +718,14 @@ enum CodeSnapshot {
                 TranscriptItem(kind: .tool, toolName: "inspect_design", title: "Inspect layout", output: "No layout issues found.", status: .done),
                 TranscriptItem(kind: .assistant, text: "Made a two-slide teaser on the Nebula system: a lilac title slide and a three-stat slide. Next, we could add a product screenshot slide or try a darker cover."),
             ]
+            if args.contains("--todos") {
+                s.record.todos = [
+                    TodoItem(content: "Title slide with the tagline", status: "completed"),
+                    TodoItem(content: "Three-stat slide", status: "completed"),
+                    TodoItem(content: "Product screenshot slide", status: "in_progress"),
+                    TodoItem(content: "Check the layout", status: "pending"),
+                ]
+            }
             if args.contains("--inputs") {
                 s.designInputs = [
                     DesignInput(name: "Q3 results.pptx", kind: "PowerPoint deck", path: "inputs/Q3-results.md", detail: "12 slides, 4 images"),
@@ -610,9 +736,12 @@ enum CodeSnapshot {
         }
         if args.contains("--sheets") {
             let sheets: [(String, AnyView, CGSize)] = [
-                ("sheet-new-design", AnyView(NewDesignSheet()), CGSize(width: 640, height: 600)),
-                ("sheet-new-system", AnyView(NewSystemSheet()), CGSize(width: 560, height: 470)),
-                ("sheet-handoff", AnyView(HandoffSheet(design: d)), CGSize(width: 540, height: 470)),
+                ("sheet-new-design", AnyView(NewDesignSheet()), CGSize(width: 640, height: 640)),
+                ("sheet-new-design-options", AnyView(NewDesignSheet.withOptions()), CGSize(width: 640, height: 640)),
+                ("sheet-new-system", AnyView(NewSystemSheet()), CGSize(width: 720, height: 720)),
+                ("sheet-new-system-filled", AnyView(NewSystemSheet.demo()), CGSize(width: 720, height: 720)),
+                ("sheet-handoff", AnyView(HandoffSheet(design: d)), CGSize(width: 580, height: 480)),
+                ("sheet-handoff-agents", AnyView(HandoffSheet(design: d, target: .agents)), CGSize(width: 580, height: 560)),
             ]
             for (name, view, size) in sheets {
                 let host = NSHostingView(rootView: view.environmentObject(app).environmentObject(app.settings).environmentObject(app.engine))
@@ -638,13 +767,38 @@ enum CodeSnapshot {
         // WKWebView content isn't captured by cacheDisplay; composite a snapshot of the canvas web view.
         if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
             host.cacheDisplay(in: host.bounds, to: rep)
-            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("design\(args.contains("--tweaks") ? "-tweaks" : "")\(args.contains("--inputs") ? "-inputs" : "")\(args.contains("--nopanel") ? "-nopanel" : "")-\(Int(dw))\(dark ? "-dark" : "").png"))
+            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("design\(args.contains("--motion") ? "-motion" : "")\(args.contains("--empty") ? "-empty" : "")\(args.contains("--tweaks") ? "-tweaks" : "")\(args.contains("--asktweaks") ? "-asktweaks" : "")\(args.contains("--comment") ? "-comment" : "")\(args.contains("--edit") ? "-edit" : "")\(args.contains("--todos") ? "-todos" : "")\(args.contains("--inputs") ? "-inputs" : "")\(args.contains("--nopanel") ? "-nopanel" : "")-\(Int(dw))\(dark ? "-dark" : "").png"))
         }
         let renderer = DesignRenderer()
         let sem = Task { @MainActor in
-            for (label, img) in await renderer.images(d) {
+            let images = await renderer.images(d)
+            for (label, img) in images {
                 if let t = img.tiffRepresentation, let r = NSBitmapImageRep(data: t) {
                     try? r.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("design-\(label).png"))
+                }
+            }
+            if args.contains("--presenter") {
+                // The speaker's window while presenting with notes.
+                let m = PresenterNotesModel(title: d.title, count: max(2, images.count),
+                                            notes: ["Open with the promise: everything runs on your own Mac.\n\nPause after the tagline.", ""])
+                // Offscreen web captures can come back empty here: draw stand-in slides so the layout shows.
+                for i in 0..<max(2, images.count) {
+                    m.images[i] = NSImage(size: NSSize(width: 1920, height: 1080), flipped: false) { r in
+                        (i == 0 ? Palette.nsHex(0xD6C8F4) : Palette.nsHex(0xFBFAF7)).setFill(); r.fill()
+                        ("Slide \(i + 1)" as NSString).draw(at: NSPoint(x: 140, y: 820), withAttributes: [.font: NSFont.systemFont(ofSize: 120, weight: .semibold), .foregroundColor: Palette.nsHex(0x3A2F5E)])
+                        return true
+                    }
+                }
+                m.started = Date().addingTimeInterval(-754)
+                let host = NSHostingView(rootView: PresenterNotesView(model: m))
+                host.frame = NSRect(x: 0, y: 0, width: 1200, height: 720)
+                let w = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                w.contentView = host
+                w.appearance = NSAppearance(named: .darkAqua)
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("design-presenter-notes.png"))
                 }
             }
             app.delete(design: d)

@@ -4,7 +4,7 @@ import CryptoKit
 import Foundation
 
 /// `--motion-test [dir]`: the motion workspace end to end, headlessly and without the model. A hand-written piece
-/// and a deliberately flawed one go through the motion kit, the inspection, the pictures for the model and the video
+/// and a deliberately flawed one go through the motion player, the inspection, the pictures for the model and the video
 /// export. Outputs land in <dir> (default .scratch/motion inside the Asteral folder); the test designs are removed.
 enum MotionTest {
     nonisolated(unsafe) static var failures = 0
@@ -161,16 +161,19 @@ enum MotionTest {
             defer { try? fm.removeItem(at: good.folder); try? fm.removeItem(at: bad.folder) }
 
             print("Setup")
-            check(fm.fileExists(atPath: good.folder.appendingPathComponent(MotionKit.fileName).path), "a new motion design gets the motion kit")
+            check(fm.fileExists(atPath: good.folder.appendingPathComponent(MotionKit.fileName).path), "a new motion design gets the motion player")
             let starter = (try? String(contentsOf: good.entry, encoding: .utf8)) ?? ""
             check(starter.contains("class=\"stage\"") && starter.range(of: "asteral-runtime.js")!.lowerBound < starter.range(of: MotionKit.fileName)!.lowerBound
-                  && starter.range(of: MotionKit.fileName)!.lowerBound < starter.range(of: "script.js")!.lowerBound,
-                  "the starter has a stage and loads runtime, kit and script in order")
+                  && !starter.contains("script.js") && !MotionKit.js.contains("motion.blocks"),
+                  "the starter has a stage and loads runtime then player; no blocks, no script.js")
             DesignStore.installRuntime(in: good.folder, system: system)
             check(DesignStore.isMotion(good.folder), "installing the runtime again recognises a motion design")
             let prompt = DesignPrompt.build(design: good, system: system, canSee: true)
-            check(prompt.contains("render(t)") && prompt.contains("beats.json") && prompt.contains("Recall the craft") && !prompt.contains("interactions (prototypes) only"),
-                  "motion designs get the motion prompt (method, beat sheet, craft), not the page prompt")
+            check(prompt.contains("renderAt") && prompt.contains("Bayer") && prompt.contains("# Skill: motion-design") && !prompt.contains("interactions (prototypes) only"),
+                  "motion designs get the motion-design skill in their prompt, not the page prompt")
+            check(CoworkSkills.skill("motion-design") != nil && SystemPrompt.build(workspace: Workspace(root: out), mode: .ask, checks: []).contains("motion-design")
+                  && ToolCatalog.definitions(mode: .ask).contains { ($0["function"] as? [String: Any])?["name"] as? String == "use_skill" },
+                  "the motion-design skill is installed and offered in Code sessions")
             let tools = ToolCatalog.designDefinitions(canSee: true, motion: true).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
             check(tools.contains("inspect_motion") && tools.contains("look_at_motion") && !tools.contains("inspect_design"), "motion sessions get inspect_motion and look_at_motion (\(tools.joined(separator: ",")))")
 
@@ -254,20 +257,71 @@ enum MotionTest {
             let errHevc = await MotionExport.export(good, to: out.appendingPathComponent("tidewater-hevc.mp4"), codec: .hevc, motionBlur: false, range: 0...1, renderer: renderer)
             check(errHevc == nil, "HEVC export works")
 
-            print("Library")
-            let lib = out.appendingPathComponent("library", isDirectory: true)
-            check(MotionLibrary.reference(for: good, in: lib) == nil, "an empty library adds nothing to the prompt")
-            check(MotionLibrary.save(good, title: "Tidewater launch", in: lib) != nil, "a piece can be saved as a reference")
-            check(MotionLibrary.reference(for: good, in: lib) == nil, "a design never gets its own save as reference")
-            let ref = MotionLibrary.reference(for: bad, in: lib) ?? ""
-            check(ref.contains("Tidewater launch") && ref.contains("motion.render"), "other designs get the saved piece as a reference")
+            print("Pixel piece (motion-design skill)")
+            let pixel = DesignStore.create(title: "Pixel test", kind: .motion, system: system)
+            defer { try? fm.removeItem(at: pixel.folder) }
+            try? pixelPiece().write(to: pixel.entry, atomically: true, encoding: .utf8)
+            try? pixelPiece().write(to: out.appendingPathComponent("pixel-piece.html"), atomically: true, encoding: .utf8)
+            let pinfo = await renderer.motionLoad(pixel)
+            check(pinfo?.duration == 6 && pinfo?.fps == 30 && pinfo?.scenes.count == 3 && pinfo?.hasRender == true,
+                  "the player adopts window.MOTION and window.renderAt")
+            let (pixReport, pixIssues) = await renderer.motionInspect(pixel)
+            print(pixReport.split(separator: "\n").map { "      " + $0 }.joined(separator: "\n"))
+            check(pixIssues == 0 && renderer.consoleErrors.isEmpty, "the skill's snippets run and the piece passes the checks (\(pixIssues) issues, \(renderer.consoleErrors.prefix(2)))")
+            let p1 = await renderer.motionFrame(at: 2.2), p0 = await renderer.motionFrame(at: 0.4), p2 = await renderer.motionFrame(at: 2.2)
+            check(p1 != nil && p2 != nil && p0 != nil && pixels(p1!) == pixels(p2!) && pixels(p1!) != pixels(p0!), "pixel frames are exact for the same t")
+            for t in [0.4, 2.2, 4.9] {
+                if let cg = await renderer.motionFrame(at: t) {
+                    try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("pixel-\(t).png"))
+                }
+            }
+            let pixErr = await MotionExport.export(pixel, to: out.appendingPathComponent("pixel.mp4"), codec: .h264, motionBlur: false, range: 0...1, renderer: renderer)
+            check(pixErr == nil, "a pixel piece exports to video")
+            let flat = DesignStore.create(title: "Pixel flat", kind: .motion, system: system)
+            defer { try? fm.removeItem(at: flat.folder) }
+            try? pixelPiece(broken: true).write(to: flat.entry, atomically: true, encoding: .utf8)
+            let (flatReport, _) = await renderer.motionInspect(flat)
+            check(flatReport.contains("[nondeterministic]"), "a canvas piece using Math.random is caught")
 
             print(failures == 0 ? "\nAll motion checks passed. Outputs in \(out.path)" : "\n\(failures) motion check(s) failed. Outputs in \(out.path)")
-            try? fm.removeItem(at: good.folder); try? fm.removeItem(at: bad.folder)
+            for d in [good, bad, pixel, flat] { DesignStore.delete(d) } // exit() skips the defers
             exit(failures == 0 ? 0 : 1)
         }
         RunLoop.main.run()
         exit(0)
+    }
+
+    /// A small piece written the way the motion-design skill teaches, built from the skill's own code snippets.
+    static func pixelPiece(broken: Bool = false) -> String {
+        let blocks = MotionSkill.body.components(separatedBy: "```js\n").dropFirst().map { $0.components(separatedBy: "```")[0] }
+        return """
+        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Pixel test</title><link rel="stylesheet" href="asteral-runtime.css">
+        <style>html,body{margin:0}.stage{position:relative;width:1920px;height:1080px;overflow:hidden;background:#0d0b14}
+        #screen{display:block;width:100%;height:100%;image-rendering:pixelated}</style></head><body data-kind="motion">
+        <div class="stage" data-size="1920x1080"><canvas id="screen" width="320" height="180"></canvas></div>
+        <script src="asteral-runtime.js"></script><script src="asteral-motion.js"></script>
+        <script>
+        (() => {
+        'use strict';
+        \(blocks.joined(separator: "\n"))
+        window.MOTION = { duration: 6, fps: 30, width: 1920, height: 1080, loop: false, scenes: [
+          { name: 'hook', start: 0, end: 1.5 }, { name: 'build', start: 1.5, end: 4.5 }, { name: 'payoff', start: 4.5, end: 6 } ] };
+        const R = rng(7), stars = Array.from({ length: 40 }, () => [R() * W, R() * H * 0.6]);
+        window.renderAt = t => {
+          t = clamp(t, 0, MOTION.duration);
+          for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) lum[i] = 0.1 + 0.6 * (y / H) * seg(t, 0, 2) \(broken ? "+ Math.random() * 0.3" : "");
+          ditherOrdered([0, 1, 2, 3]);
+          stars.forEach(([x, y], k) => { if (hash(k, Math.floor(t * 4)) > 0.3) rect(x, y, 1, 1, 4); });
+          disc(tw(t, 0, 1.2, -20, 250, E.outBack), 50, 14, 6);
+          line(0, 150, W, 150 - px(tw(t, 1.5, 1, 0, 20)), 5);
+          const title = 'PIXEL 01';
+          text(title, (W - textWidth(title, 3)) / 2, tw(t, 1.5, 0.6, H + 10, 70, E.outBack), 7, 3);
+          if (t > 4.5) { const msg = 'HELLO, WORLD!'; text(msg.slice(0, Math.floor(seg(t, 4.5, 0.6, E.linear) * msg.length)), 100, 120, 5); }
+          if (t > 4.5) for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (dissolveMask(x, y, seg(t, 4.5, 1))) rect(300 + x, 10 + y, 1, 1, 7);
+        };
+        })();
+        </script></body></html>
+        """
     }
 
     /// SHA-256 of every pixel (Data's own hash only reads the first bytes).

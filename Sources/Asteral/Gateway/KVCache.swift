@@ -28,14 +28,15 @@ enum KVStore {
     }
 
     static func key(_ kind: EngineKind) -> String {
-        "llama-\(Catalog.llama.version)-\(Catalog.model.llamaKVTag)-\(modelHash)"
+        if kind == .splash { return "splash-\(SplashEngine.version)-\(modelHash)" }
+        return "llama-\(Catalog.llama.version)-\(Catalog.model.llamaKVTag)-\(modelHash)"
     }
 
     /// The folder for this engine's cache; other keys for the same engine are discarded.
     static func folder(_ kind: EngineKind) -> URL {
         let k = key(kind)
         let fm = FileManager.default
-        let prefix = "llama-"
+        let prefix = kind == .splash ? "splash-" : "llama-" // each engine discards only its own old keys
         // The other downloaded model's cache is kept for when the user switches back; any other key goes.
         let others = ModelChoice.allCases.map(\.spec).filter { $0.choice != Catalog.model.choice }
             .map { modelHash($0) }.filter { $0 != "unverified" && $0 != modelHash }

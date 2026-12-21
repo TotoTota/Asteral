@@ -68,7 +68,7 @@ final class Gateway {
     var onIgnite: (() -> Void)?
     /// Where the user's messages are kept for learning (set by the app).
     var learning: LearningStore?
-    /// Asteral Code asks to serve another model ("inkling", "qwen4" or "qwen4loop"); the engine restarts if it's running.
+    /// Asteral Code asks to serve another model ("inkling", "qwen4", "qwen4loop" or "glimmer"); the engine restarts if it's running.
     var onModel: ((String) -> Void)?
     /// Auto effort's choice for a new user turn (Activity, Nova, metrics).
     var onEffort: ((AutoEffort.Decision) -> Void)?

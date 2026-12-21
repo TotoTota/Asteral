@@ -53,7 +53,7 @@ enum DesignHandoff {
         case .landing: what = "A landing page"
         case .wireframe: what = "A wireframe"
         case .social: what = "A set of social posts"
-        case .motion: what = "A motion design (animated in HTML, CSS and JavaScript with a render(t) timeline)"
+        case .motion: what = "A motion design (a pixel-art or dithered animation in one HTML file, drawn by window.renderAt(t))"
         }
         s += "\(what) made in Asteral Design"
         if let system { s += " with the \(system.name) design system" }
@@ -71,6 +71,9 @@ enum DesignHandoff {
         s += "## Screens\n" + screens.map { "- `screens/\($0)`" }.joined(separator: "\n") + "\n\n"
         s += "## Files\n"
         s += "- `design/index.html`: structure and content.\n- `design/styles.css`: all styling, using the tokens.\n"
+        if !CanvasEdits.load(design).isEmpty {
+            s += "- `design/edits.css`: the designer's final style adjustments, made directly on the canvas (selectors by frame number and element position). Apply them; they win over styles.css.\n"
+        }
         if FileManager.default.fileExists(atPath: design.folder.appendingPathComponent("script.js").path),
            let js = try? String(contentsOf: design.folder.appendingPathComponent("script.js"), encoding: .utf8),
            js.trimmingCharacters(in: .whitespacesAndNewlines).count > 30 {
@@ -105,6 +108,32 @@ enum DesignHandoff {
         return s + "\n"
     }
 
+    /// For coding agents outside Asteral: the bundle travels as a .zip next to this prompt.
+    static func agentPrompt(design: DesignProject, notes: String, zipName: String) -> String {
+        var p = """
+        Build the design "\(design.title)" from Asteral Design in this project.
+
+        The handoff bundle is \(zipName). Unzip it and read HANDOFF.md first: it has the brief, the \
+        \(design.kind.frameSelector == nil ? "pages" : "frames"), the design tokens and implementation notes.
+        - design/index.html and design/styles.css (and design/script.js, if present): the reference implementation in plain HTML and CSS.
+        - design/edits.css, if present: the designer's final style adjustments; they win over styles.css.
+        - screens/: screenshots of every \(design.kind.frameSelector == nil ? "page" : "frame"), the visual source of truth.
+
+        Explore this project first to find where the design belongs and which components, styles and tokens to reuse. \
+        Then build it in the project's own stack, matching layout, spacing, type, colors and states, and compare your \
+        result with the screenshots. Don't port design/asteral-runtime.*; it's the design tool's canvas runtime.
+        """
+        let n = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !n.isEmpty { p += "\n\nExtra instructions: \(n)" }
+        return p
+    }
+
+    /// The bundle folder as a .zip.
+    static func zip(_ folder: URL, to dest: URL) -> Bool {
+        try? FileManager.default.removeItem(at: dest)
+        return (try? Workspace.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", folder.path, dest.path], timeout: 120))?.status == 0
+    }
+
     static func prompt(bundle: URL, design: DesignProject, notes: String, plan: Bool) -> String {
         var p = """
         Build the design "\(design.title)" from Asteral Design in this project.
@@ -124,72 +153,154 @@ enum DesignHandoff {
     }
 }
 
-/// Picks the project and how the Code session starts.
+/// Hands the design off: to a Code session in a project (Asteral Code), or as a .zip and a copy-ready prompt for any
+/// other coding agent.
 struct HandoffSheet: View {
     let design: DesignProject
     @EnvironmentObject var app: CodeApp
     @EnvironmentObject var settings: CodeSettings
     @Environment(\.dismiss) private var dismiss
+    enum Target: Hashable { case asteral, agents }
+    @State private var target: Target
     @State private var project: URL?
     @State private var notes = ""
     @State private var plan = true
     @State private var working = false
+    @State private var copied = false
+    @State private var saved: URL?
+    @State private var failed = false
+
+    init(design: DesignProject, target: Target = .asteral) {
+        self.design = design
+        _target = State(initialValue: target)
+    }
+
+    private var zipName: String { design.title.safeFileName.replacingOccurrences(of: " ", with: "-") + "-handoff.zip" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Build in code").font(Typo.title).foregroundStyle(Palette.ink)
-            Text("Nova packs the design, screenshots of every \(design.kind.frameSelector == nil ? "page" : "frame") and a written spec, then opens a Code session in your project to build it with the project's own stack.")
-                .font(Typo.body).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Image(systemName: "folder").foregroundStyle(Palette.ink2)
-                Menu {
-                    ForEach(settings.recentProjects.prefix(8), id: \.self) { path in
-                        Button(URL(fileURLWithPath: path).lastPathComponent) { project = URL(fileURLWithPath: path) }
-                    }
-                    if !settings.recentProjects.isEmpty { Divider() }
-                    Button("Choose folder…") {
-                        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
-                        p.prompt = "Build here"
-                        if p.runModal() == .OK { project = p.url }
-                    }
-                } label: {
-                    Text(project?.path ?? "Choose a project").font(Typo.body).lineLimit(1).truncationMode(.middle)
+                Text("Hand off to code").font(Typo.title).foregroundStyle(Palette.ink)
+                Spacer()
+                Picker("", selection: $target) {
+                    Text("Asteral Code").tag(Target.asteral)
+                    Text("Other coding agents").tag(Target.agents)
                 }
-                .menuStyle(.button).fixedSize(horizontal: false, vertical: true)
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
             }
-            .padding(10).background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
+            Text(target == .asteral
+                 ? "Nova packs the design, screenshots of every \(design.kind.frameSelector == nil ? "page" : "frame") and a written spec, then opens a Code session in your project to build it with the project's own stack."
+                 : "Download the bundle (the design's files, screenshots of every \(design.kind.frameSelector == nil ? "page" : "frame") and HANDOFF.md), then give it and this prompt to Claude Code, Codex, Cursor or any coding agent.")
+                .font(Typo.body).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+            if target == .asteral { projectPicker }
             VStack(alignment: .leading, spacing: 6) {
-                Text("Notes for the build (optional)").font(Typo.label).foregroundStyle(Palette.ink)
+                Text("Extra instructions (optional)").font(Typo.label).foregroundStyle(Palette.ink)
                 TextEditor(text: $notes)
-                    .font(Typo.body).scrollContentBackground(.hidden).padding(8).frame(height: 70)
+                    .font(Typo.body).scrollContentBackground(.hidden).padding(8).frame(height: 56)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline))
                 Text("For example: \"Use our React components and Tailwind\" or \"Only the settings screen\".").font(Typo.caption).foregroundStyle(Palette.ink3)
             }
-            Picker("Start with", selection: $plan) {
-                Text("A plan to approve").tag(true)
-                Text("Building right away (accept edits)").tag(false)
-            }
-            .pickerStyle(.radioGroup)
-            HStack {
-                if working { ProgressView().controlSize(.small); Text("Rendering screens…").font(Typo.caption).foregroundStyle(Palette.ink2) }
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(SecondaryButtonStyle(height: 28)).keyboardShortcut(.cancelAction)
-                Button("Build in code") {
-                    guard let project else { return }
-                    working = true
-                    Task {
-                        await app.handoff(design, to: project, notes: notes, plan: plan)
-                        working = false
-                        dismiss()
-                    }
+            if target == .asteral {
+                Picker("Start with", selection: $plan) {
+                    Text("A plan to approve").tag(true)
+                    Text("Building right away (accept edits)").tag(false)
                 }
-                .buttonStyle(PrimaryButtonStyle(height: 28)).keyboardShortcut(.defaultAction).disabled(project == nil || working)
+                .pickerStyle(.radioGroup)
+            } else {
+                promptBlock
+            }
+            HStack {
+                if working { ProgressView().controlSize(.small); Text(target == .asteral ? "Rendering screens…" : "Packing the bundle…").font(Typo.caption).foregroundStyle(Palette.ink2) }
+                else if target == .agents, let saved {
+                    Image(systemName: "checkmark.circle").foregroundStyle(Palette.aquaInk)
+                    Button("Saved \(saved.lastPathComponent) · Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                        .buttonStyle(PlainLinkStyle()).font(Typo.caption).lineLimit(1)
+                } else if failed { Text("Couldn't pack the bundle.").font(Typo.caption).foregroundStyle(Palette.roseInk) }
+                Spacer()
+                Button(target == .asteral ? "Cancel" : "Done") { dismiss() }.buttonStyle(SecondaryButtonStyle(height: 28)).keyboardShortcut(.cancelAction)
+                if target == .asteral {
+                    Button("Build in Asteral Code") {
+                        guard let project else { return }
+                        working = true
+                        Task {
+                            await app.handoff(design, to: project, notes: notes, plan: plan)
+                            working = false
+                            dismiss()
+                        }
+                    }
+                    .buttonStyle(PrimaryButtonStyle(height: 28)).keyboardShortcut(.defaultAction).disabled(project == nil || working)
+                } else {
+                    Button { downloadZip() } label: { Label("Download .zip", systemImage: "arrow.down.circle") }
+                        .buttonStyle(PrimaryButtonStyle(height: 28)).keyboardShortcut(.defaultAction).disabled(working)
+                }
             }
         }
         .padding(22)
-        .frame(width: 540)
+        .frame(width: 580)
         .background(Palette.canvas)
         .onAppear { project = app.project ?? settings.recentProjects.first.map { URL(fileURLWithPath: $0) } }
+        .onChange(of: notes) { _, _ in copied = false }
+    }
+
+    private var projectPicker: some View {
+        HStack {
+            Image(systemName: "folder").foregroundStyle(Palette.ink2)
+            Menu {
+                ForEach(settings.recentProjects.prefix(8), id: \.self) { path in
+                    Button(URL(fileURLWithPath: path).lastPathComponent) { project = URL(fileURLWithPath: path) }
+                }
+                if !settings.recentProjects.isEmpty { Divider() }
+                Button("Choose folder…") {
+                    let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
+                    p.prompt = "Build here"
+                    if p.runModal() == .OK { project = p.url }
+                }
+            } label: {
+                Text(project?.path ?? "Choose a project").font(Typo.body).lineLimit(1).truncationMode(.middle)
+            }
+            .menuStyle(.button).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10).background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
+    }
+
+    /// The prompt to paste into another agent, with the extra instructions folded in.
+    private var promptBlock: some View {
+        let text = DesignHandoff.agentPrompt(design: design, notes: notes, zipName: zipName)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Prompt").font(Typo.label).foregroundStyle(Palette.ink)
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    copied = true
+                } label: { Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") }
+                    .buttonStyle(SecondaryButtonStyle(height: 24)).help("Copy the prompt")
+            }
+            ScrollView {
+                Text(text).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.ink2)
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(10)
+            }
+            .frame(height: 150)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline))
+        }
+    }
+
+    private func downloadZip() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = zipName
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        working = true
+        failed = false
+        saved = nil
+        Task {
+            let bundle = await app.handoffBundle(design)
+            let ok = bundle.map { DesignHandoff.zip($0.folder, to: url) } ?? false
+            working = false
+            if ok { saved = url } else { failed = true }
+        }
     }
 }

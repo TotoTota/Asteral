@@ -92,9 +92,10 @@ enum CoworkPrompt {
         - Never invent facts, figures, names or dates. Use what the files say, and say when something is missing.
         - Keep the user's originals unless they asked to change them; write new files for results.
         - Summaries and drafts: clear headings, short paragraphs, the key numbers, and where each fact came from.
-        - Use create_artifact for a report or dashboard the user should look at rather than read.
+        - Use create_artifact for something the user should look at rather than a file in the folder: a deck, doc, \
+        whiteboard or sheet (kind) or an HTML page for a dashboard.
         """]
-        parts.append(web ? "# Web\nWeb access and connectors are on for this task: use fetch_url and the connector tools when the files aren't enough."
+        parts.append(web ? "# Web\nWeb access and connectors are on for this task: use fetch_url and the connector tools when the files aren't enough. For sites that need clicking, searching or forms, use your browser (browser_open, browser_act; the user watches it in the panel). Never type passwords or payment details: ask the user to do that step in the browser panel."
                          : "# Web\nThere is no web access for this task. Work from the files; if something needs the internet, say so.")
         if staged {
             parts.append("# Skills\nBefore you write a deck, Word document, spreadsheet or PDF, or organize files, take notes, or work with an inbox or calendar, load the matching skill with use_skill in the step that does it. Skills:\n" + CoworkSkills.promptList())
@@ -259,14 +260,14 @@ enum CoworkTools {
     /// The task tool set (about ten tools): fewer, broader tools a small model picks between reliably.
     static func taskDefinitions(web: Bool, video: Bool) -> [[String: Any]] {
         [find, readDocument, writeDocument, editDocument, moveFile, makeFolder, deleteFile, findDuplicates,
-         ToolCatalog.todoWrite, ToolCatalog.exitPlanMode, note, useSkill, lookAt] + (video ? [ToolCatalog.describeVideo] : []) + (web ? [fetchURL] : [])
+         ToolCatalog.todoWrite, ToolCatalog.exitPlanMode, ToolCatalog.askUser, note, useSkill, lookAt, ToolCatalog.createArtifact] + (video ? [ToolCatalog.describeVideo] : []) + (web ? [fetchURL] : [])
     }
 
     /// Older work chats keep the tools they were made with.
     static func definitions(web: Bool) -> [[String: Any]] {
         [ToolCatalog.listDir, ToolCatalog.globTool, ToolCatalog.grepTool, ToolCatalog.readFile, ToolCatalog.editFile, readDocument, searchDocuments,
          writeDocument, moveFile, deleteFile, makeFolder, findDuplicates, ToolCatalog.describeVideo, ToolCatalog.todoWrite, ToolCatalog.exitPlanMode,
-         note, ToolCatalog.createArtifact] + (web ? [fetchURL] : [])
+         note, ToolCatalog.askUser, ToolCatalog.createArtifact] + (web ? [fetchURL] : [])
     }
 
     static let writing: Set<String> = ["write_document", "edit_document", "move_file", "delete_file", "make_folder"]

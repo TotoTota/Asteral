@@ -3,7 +3,7 @@ import Foundation
 
 /// The text models Asteral can serve. Only one runs at a time; every client still calls it `asteral`.
 enum ModelChoice: String, CaseIterable, Codable, Identifiable {
-    case inkling, qwen4, qwen4loop
+    case inkling, qwen4, qwen4loop, glimmer
     var id: String { rawValue }
     /// Settings saved before Qwen3.8-27B was removed (December 12, 2026) said "qwen"; they open on Qwen 4.
     static func saved(_ raw: String?) -> ModelChoice { raw.flatMap(ModelChoice.init(rawValue:)) ?? .qwen4 }
@@ -12,6 +12,7 @@ enum ModelChoice: String, CaseIterable, Codable, Identifiable {
         case .inkling: return Catalog.inkling
         case .qwen4: return Catalog.qwen4
         case .qwen4loop: return Catalog.qwen4Loop
+        case .glimmer: return Catalog.glimmer
         }
     }
 }
@@ -78,13 +79,21 @@ struct ModelSpec {
     /// A looped (recurrent-depth) adapter for llama.cpp's `--loop-file` and the passes it runs; nil = plain model.
     var llamaLoop: Catalog.RemoteFile? = nil
     var loopPasses: Int = 1
-    /// Layers with MoE experts that can be streamed from the SSD when the model doesn't fit (llama.cpp `--n-cpu-moe`
-    /// counts from layer 0); 0 = a dense model, no streaming.
-    var moeLayers = 0
+    /// Layers whose weights can move off the GPU when the model doesn't fit, counted from layer 0; 0 = no streaming.
+    /// MoE models stream their experts (`--n-cpu-moe`): each token reads a few, so they may page in from the SSD.
+    /// Dense models (`streamsDenseFFN`) keep their feed-forward weights on the CPU (`--n-cpu-ffn`): every token reads
+    /// all of them, so those must stay in RAM, and the plan counts them as RAM.
+    var streamLayers = 0
+    var streamsDenseFFN = false
+    /// Whether Splash can serve this model (Settings → Engine).
+    var splashSupported: Bool { choice == .qwen4 }
+    var streamFlag: String { streamsDenseFFN ? "--n-cpu-ffn" : "--n-cpu-moe" }
 
     /// The thinking ceiling for a level on this model (nil = no limit).
     func thinkingBudget(_ level: Effort) -> Int? { level == .xhigh ? xhighThinkingBudget : level.thinkingBudget }
 
+    /// What the plan calls the draft: Inkling's is a DSpark draft, Glimmer's Meta's DFlash-2 drafter.
+    var draftLabel: String { choice == .glimmer ? "DFlash-2 draft" : "DSpark draft" }
     func templateEffort(_ level: String) -> String { effortMap[level] ?? level }
     /// The Asteral level for a template value (for the X-Asteral-Effort header).
     func asteralEffort(_ template: String) -> String { effortMap.first { $0.value == template }?.key ?? template }
@@ -181,7 +190,7 @@ enum Catalog {
             sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48"),
         llamaDraftFixedBytes: 404_128_576 + 0.25 * 1_073_741_824,
         llamaDraftKVBytesPerToken: 2 * 8 * 128 * 34.0 / 32.0,
-        moeLayers: 24)
+        streamLayers: 24)
 
     // MARK: Qwen4-35B-A3B
 
@@ -251,7 +260,7 @@ enum Catalog {
                 sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
                 localPath: "\(qwen4Folder)/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
             linkAs: "\(qwen4Folder)/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf")],
-        moeLayers: 40)
+        streamLayers: 40)
 
     // MARK: Looped Qwen 4
 
@@ -288,9 +297,80 @@ enum Catalog {
             revision: "483c30d9528fcb218ba2027ce3a63021be6beae8")
         // The adapter's default and its author's suggestion for agent, tool and bug-fix work.
         m.loopPasses = 3
-        m.moeLayers = qwen4.moeLayers
+        m.streamLayers = qwen4.streamLayers
         return m
     }()
+
+    // MARK: Muse Glimmer 1.5
+
+    // Meta's 30B dense model (Apache-2.0, released 2026-12-18), GGUF arch `muse-glimmer`: 52 layers in a [local, local,
+    // local, global] pattern, so only the 13 global layers keep a KV entry for every token (2 KV heads × 128, no RoPE);
+    // the other 39 attend over a 2,048-token sliding window. Gated attention, SwiGLU FFN (6,656 → 19,968), 202,048-token
+    // vocabulary with untied input and output embeddings. Unsloth's UD-Q4_K_XL is their near-lossless conversion of
+    // Meta's INT4 quantization-aware-distilled checkpoint (model card); a 3-bit file would give up the QAT. Being dense,
+    // it has no experts to stream: when it doesn't fit, the FFN weights of its first layers run on the CPU from RAM
+    // (`--n-cpu-ffn`). The KV cache is tiny (about 0.9 GB at 132K, q8_0), so the weights decide what fits.
+    // Runs on its own llama.cpp build (b4db4eb: Glimmer 1.5 vision and video, #35153), with Meta's DFlash-2 drafter.
+    static let glimmerRepo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+    static let glimmerFolder = "Muse Glimmer 1.5"
+
+    static let glimmer = ModelSpec(
+        choice: .glimmer,
+        displayName: "Muse Glimmer 1.5",
+        variant: "30B · UD-Q4_K_XL",
+        repo: glimmerRepo,
+        target: RemoteFile(
+            repo: glimmerRepo, path: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", size: 15_686_273_120,
+            sha256: "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+            localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"),
+        // Glimmer 1.5's perception encoder (ViT-G/14, 1.8B) at Q8_0; Meta ships it quantized (INT4/INT8 mixed) too.
+        projector: RemoteFile(
+            repo: glimmerRepo, path: "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", size: 2_055_298_080,
+            sha256: "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",
+            localPath: "\(glimmerFolder)/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"),
+        nativeContext: 1_048_576,
+        attentionLayers: 13,
+        kvHeads: 2,
+        headDim: 128,
+        // The 39 sliding-window layers' KV (2,560 cells: the 2,048 window plus a batch), q8_0. Measured: 58.6 MB.
+        fixedStateBytes: 58_600_000,
+        // Measured compute buffer: 0.09 GB fixed, plus 4.0 bytes per context token per batch token.
+        llamaScratchBytes: 91_000_000,
+        llamaBuild: llamaGlimmer,
+        // Model card and generation_config.json: temperature 1.0, top-p 0.95, top-k 64.
+        llamaSampling: ["--temp", "1.0", "--top-p", "0.95", "--top-k", "64", "--min-p", "0"],
+        effortKwarg: "reasoning_effort",
+        llamaStateCopies: 1,
+        llamaScratchPerTokenPerUbatch: 4.0,
+        llamaUbatchOptions: [512],
+        // q8_0 K and V on the 13 global layers: 13 × 2 × 2 × 128 × 34/32 = 7,072 bytes per token (measured the same):
+        // 0.96 GB at 132K, 7.4 GB at the full 1M.
+        llamaKVBytesPerElement: 34.0 / 32.0,
+        llamaKVArgs: ["-ctk", "q8_0", "-ctv", "q8_0"],
+        llamaKVTag: "q8_0",
+        llamaFlashAttention: "on",
+        llamaExtraArgs: ["--cache-ram", "0"],
+        // The template's levels are low, medium, high and xhigh ("Reasoning strength" 8, 32, 256, 512 in the system
+        // prompt; xhigh is its default). It has no off switch, so thinking-off requests get low. Medium maps to high:
+        // the template's medium (strength 32) is closer to low, and Meta advises high or xhigh for coding and agents.
+        thinkingOffEffort: "low",
+        effortMap: ["low": "low", "medium": "high", "xhigh": "xhigh"],
+        // The level is part of the system prompt, so Auto's per-turn note doesn't apply: Auto runs at XHigh, the
+        // model's default and Meta's advice for coding and agentic work.
+        supportsAuto: false,
+        // Token embedding (0.76 GB) in system memory, memory-mapped.
+        llamaHostWeightBytes: 756_467_712,
+        // Meta's DFlash-2 drafter (about 2.8B, 5 layers, QAT W4A16) at Q4_K_M.
+        llamaDraft: RemoteFile(
+            repo: glimmerRepo, path: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", size: 1_883_987_232,
+            sha256: "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+            localPath: "\(glimmerFolder)/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+        // Measured: weights 1.87 GB, compute 0.44 GB, the target hidden states it reads 0.27 GB and its own small KV
+        // (it attends over the drafted block, so nothing grows with the context).
+        llamaDraftFixedBytes: 2_616_000_000,
+        llamaDraftKVBytesPerToken: 0,
+        streamLayers: 52,
+        streamsDenseFFN: true)
 
     struct RemoteFile: Hashable {
         let repo: String
@@ -347,6 +427,16 @@ enum Catalog {
     /// llama.cpp commit 4066b9d (2026-12-05, after Qwen4 support #33626) with internet-projects/looped-qwen4's
     /// qwen4exp-loop.patch (MIT, pinned by SHA-256 in the script) for `--loop-file`. Built from source by
     /// `scripts/build-llama-qwen4.sh`; used for Qwen 4 and Looped Qwen 4 (without `--loop-file` it is plain llama.cpp).
+    /// llama.cpp commit b4db4eb (2026-12-18), the merge of #35153 (Muse Glimmer 1.5 vision and video). Plain llama.cpp,
+    /// built from source by `scripts/build-llama-glimmer.sh`; used for Muse Glimmer 1.5.
+    static let llamaGlimmer = EngineBuild(
+        version: "b4db4eb",
+        url: URL(string: "https://github.com/ggml-org/llama.cpp/pull/35153")!,
+        sha256: "",
+        folder: "llama-b4db4eb",
+        buildScript: "scripts/build-llama-glimmer.sh",
+        about: "llama.cpp b4db4eb with Muse Glimmer 1.5 vision and video (#35153)")
+
     static let llamaQwen4 = EngineBuild(
         version: "4066b9d-loop5",
         url: URL(string: "https://github.com/internet-projects/looped-qwen4")!,
@@ -361,11 +451,67 @@ enum Catalog {
     static var activeLlamaDraft: RemoteFile? { draftEnabled ? model.llamaDraft : nil }
 }
 
-/// The engine that serves the text model. Splash (DFlash2 kernels for Qwen3.8 only) went with that model on
-/// December 12, 2026; llama.cpp, built from source for each model, is the one engine. Kept as an enum because the KV
-/// folders, the gateway's link and the measurements are keyed by it.
+/// The engine that serves the text model: llama.cpp, built from source for each model, or Splash (incoai/splash,
+/// Apache-2.0) for Qwen4-35B-A3B, which streams experts and the n-gram table from the SSD within its memory budget.
 enum EngineKind: String, CaseIterable, Codable, Identifiable {
-    case llama
+    case llama, splash
     var id: String { rawValue }
-    var title: String { "llama.cpp" }
+    var title: String { self == .splash ? "Splash" : "llama.cpp" }
+}
+
+/// The engine the user picks (Settings → Engine, or the menu on the Overview card).
+enum EngineChoice: String, CaseIterable, Codable, Identifiable {
+    case auto, splash, llama
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .splash: return "Splash"
+        case .llama: return "llama.cpp"
+        }
+    }
+    /// The engine this choice runs for a model. Auto picks Splash only when it is already installed, so it never
+    /// starts a from-source build on its own; choosing Splash explicitly builds it if needed.
+    func resolve(for model: ModelSpec, splashInstalled: Bool = SplashEngine.binary() != nil) -> EngineKind {
+        guard model.splashSupported else { return .llama }
+        switch self {
+        case .splash: return .splash
+        case .llama: return .llama
+        case .auto: return splashInstalled ? .splash : .llama
+        }
+    }
+}
+
+/// Splash for Qwen4-35B-A3B (Settings → Engine). Built from source by `scripts/build-splash.sh` into
+/// data/engines/splash-1.9.0 (it needs Xcode 26.3+ for its Metal 4 kernels and Python 3.12-3.14), or a Splash
+/// installed with Homebrew. It loads the same GGUF parts as llama.cpp (the n-gram table linked as the last part).
+enum SplashEngine {
+    static let version = "1.9.0"
+    static let folder = "splash-\(version)"
+    static let buildScript = "scripts/build-splash.sh"
+    static let repo = "incoai/Qwen4-35B-A3B-DFlash2"
+    /// The DFlash2 draft Splash uses for Qwen4-35B-A3B (default since 1.8.0), checked against its published hash.
+    static let draftFiles = [
+        Catalog.RemoteFile(repo: repo, path: "model.safetensors", size: 790_326_328,
+                           sha256: "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1",
+                           localPath: "Qwen 4/Qwen4-35B-A3B-DFlash2/model.safetensors"),
+        Catalog.RemoteFile(repo: repo, path: "config.json", size: 2_072, sha256: nil,
+                           localPath: "Qwen 4/Qwen4-35B-A3B-DFlash2/config.json"),
+    ]
+    static var draftFolder: URL { Paths.models.appendingPathComponent("Qwen 4/Qwen4-35B-A3B-DFlash2") }
+    /// KV per token at nvfp4, the format Qwen4-35B-A3B was trained with (Splash's docs: 6,400 bytes; int8 is 11,040).
+    static let kvBytesPerToken = 6_400.0
+    /// What always stays in GPU memory: attention, shared experts, embeddings and runtime reserves (an estimate;
+    /// Splash streams the routed experts and the n-gram table through whatever the budget leaves).
+    static let residentFloorBytes = 4.0 * 1_073_741_824
+    /// One request's live state (Splash's docs: 161 MiB) plus arenas.
+    static let stateBytes = 0.66 * 1_073_741_824
+    static let draftBytes = 0.95 * 1_073_741_824
+
+    /// The splash executable: the local build, else Homebrew's.
+    static func binary() -> URL? {
+        let candidates = [Paths.engines.appendingPathComponent(folder).appendingPathComponent("splash").path,
+                          "/opt/homebrew/bin/splash", "/usr/local/bin/splash"]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
 }

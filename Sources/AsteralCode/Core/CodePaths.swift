@@ -107,12 +107,6 @@ final class CodeSettings: ObservableObject {
     /// Notice when the model's reasoning goes in circles and get it moving again (act now → nudge → ask you).
     @Published var reasoningLoopCheck: Bool { didSet { save() } }
 
-    // MARK: Instruction following
-    /// After each message, pin the explicit requirements and keep reminding the agent of them.
-    @Published var pinRequirements: Bool { didSet { save() } }
-    /// At the end of a task, a reviewer without the conversation checks each pinned requirement.
-    @Published var freshReview: Bool { didSet { save() } }
-
     // MARK: Floating companion
     /// A pet above every app and Space showing what the agent is doing while you're elsewhere.
     @Published var floatingCompanion: Bool { didSet { save() } }
@@ -164,8 +158,6 @@ final class CodeSettings: ObservableObject {
         maxSteps = max(0, d["maxSteps"] as? Int ?? 0)
         checkpointDays = max(0, d["checkpointDays"] as? Int ?? 14)
         reasoningLoopCheck = d["reasoningLoopCheck"] as? Bool ?? true
-        pinRequirements = d["pinRequirements"] as? Bool ?? true
-        freshReview = d["freshReview"] as? Bool ?? true
         floatingCompanion = d["floatingCompanion"] as? Bool ?? true
         floatingSize = min(200, max(36, d["floatingSize"] as? Double ?? 64))
         floatingStatus = d["floatingStatus"] as? Bool ?? true
@@ -195,7 +187,7 @@ final class CodeSettings: ObservableObject {
             "floatingCompanion": floatingCompanion, "floatingSize": floatingSize, "floatingStatus": floatingStatus,
             "floatingOnlyInBackground": floatingOnlyInBackground,
             "designChatWidth": designChatWidth, "designPanelWidth": designPanelWidth,
-            "pinRequirements": pinRequirements, "freshReview": freshReview, "reasoningLoopCheck": reasoningLoopCheck,
+            "reasoningLoopCheck": reasoningLoopCheck,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: Self.file, options: .atomic)

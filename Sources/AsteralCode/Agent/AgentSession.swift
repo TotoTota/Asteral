@@ -69,9 +69,6 @@ final class AgentSession: ObservableObject, Identifiable {
     /// Recent file changes, newest last, for "Undo last change" (this launch only; Undo task survives restarts).
     enum UndoAction { case file(path: String, backup: String?, existed: Bool), shell(ShellChange) }
     private var actions: [UndoAction] = []
-    /// When the pinned requirements were last put back in front of the model (prompt size and tool batches since).
-    private var reminderTokens = 0
-    private var batchesSinceReminder = 0
     var canUndoLastChange: Bool { !actions.isEmpty }
     @Published var decodeRate: Double?
     /// Auto effort: the level the gateway chose for the current turn, and a one-turn override the user picked.
@@ -134,6 +131,17 @@ final class AgentSession: ObservableObject, Identifiable {
     @Published var subagentLogs: [UUID: [String]] = [:]
     /// The composer's text and image attachments (here so Rewind can put a message back).
     @Published var draft = ""
+    /// Messages typed while Nova works, sent one at a time when the turn ends (Stop puts them back in the box).
+    @Published var queued: [QueuedMessage] = []
+    /// A next prompt offered in the empty box after a turn; Tab or → takes it.
+    @Published var suggestion: String?
+    /// The /rewind list over the composer (Esc Esc in an empty box opens it too).
+    @Published var showRewind = false
+    /// An ask_user question waiting for the user.
+    @Published var pendingQuestion: PendingQuestion?
+    private var questionContinuation: CheckedContinuation<String?, Never>?
+    /// Comments on lines in the Changes view, sent to Nova together.
+    @Published var reviewComments: [ReviewComment] = []
     /// Receives the full output of every project-check run (for the Problems tab).
     var onCheckOutput: ((String) -> Void)?
     @Published var attachments: [String] = []
@@ -170,6 +178,21 @@ final class AgentSession: ObservableObject, Identifiable {
     var writeRoot: URL?
     /// Screenshots produced by look_at_design, sent to the model after the current tool batch.
     private var pendingImages: [String] = []
+    /// Nova's browser (browser_* tools): Code uses the Preview tab's; a Cowork task gets its own, shown in its panel.
+    @Published var browser: PreviewModel?
+
+    private func agentBrowser() -> PreviewModel {
+        if let b = browser { return b }
+        let b = !isCowork ? (PreviewModel.shared ?? PreviewModel(registerShared: false)) : PreviewModel(registerShared: false)
+        browser = b
+        return b
+    }
+    /// The schemas of the tools in the latest request, to check each call's arguments against.
+    private var toolSchemas: [String: [String: Any]] = [:]
+    /// Long command outputs saved in full (data/code/outputs), numbered per session.
+    /// Tool batches since the task list was last updated (see the nudge in the run loop).
+    private var batchesSinceTodo = 0
+    private var savedOutputs = 0
     private(set) lazy var checks: [Verifier.Check] = Verifier.detect(in: workspace.root)
     /// The project's test command, run after the checks pass.
     private(set) lazy var testCheck: Verifier.Check? = Verifier.detectTests(in: workspace.root)
@@ -204,7 +227,6 @@ final class AgentSession: ObservableObject, Identifiable {
         netGate?.updateExtra(settings.networkAllow)
         var p = Sandbox.Policy(workspace: workspace.root, strict: strict, proxyPort: strict ? nil : netGate?.port,
                                proxyToken: strict ? nil : netGate?.token)
-        p.extraReadOnly = Requirements.protectedPaths(record.pinned, root: workspace.root)
         return p
     }
 
@@ -227,12 +249,30 @@ final class AgentSession: ObservableObject, Identifiable {
         ("/plan", "Switch to plan mode, then describe the task"),
         ("/review", "Review the uncommitted changes for bugs"),
         ("/btw", "Ask a side question, even while Nova works (not added to the conversation)"),
+        ("/rewind", "Go back to an earlier message: restore code, conversation, or summarize from there"),
+        ("/context", "Show what fills the context window"),
         ("/verify", "Run the project's checks now"),
         ("/compact", "Summarize the conversation to free context"),
         ("/memory", "Open ASTERAL.md, the project's memory (# note in the chat adds a line)"),
         ("/clear", "Start the conversation over (changes stay)"),
         ("/help", "Show commands"),
     ]
+
+    /// The skills, as commands: `/name` loads that skill into the request (the composer's / menu and Skills button).
+    nonisolated static func skillCommands() -> [(String, String)] {
+        CoworkSkills.enabled().map { ("/" + $0.name, $0.description.isEmpty ? "Skill" : $0.description) }
+    }
+
+    /// A request with a skill the user chose: the skill's instructions, then the task.
+    nonisolated static func skillRequest(_ skill: CoworkSkill, task: String) -> String {
+        var out = "The user chose the \(skill.name) skill for this request: follow its instructions (no need to call use_skill for it).\n\n# Skill: \(skill.name)\n\n" + skill.body
+        if skill.name == "pptx", let theme = try? String(contentsOf: skill.folder.appendingPathComponent("theme.json"), encoding: .utf8) {
+            out += "\n\nCurrent theme (theme.json):\n" + theme
+        }
+        if skill.name == "skill-creator" { out += "\n\nThe skills folder: \(CoworkSkills.folder.path)" }
+        let t = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out + "\n\n# Request\n\n" + (t.isEmpty ? "Ask me briefly what I want made with this skill." : t)
+    }
 
     func customCommands() -> [(String, String)] {
         let dir = workspace.root.appendingPathComponent(".asteral/commands")
@@ -248,6 +288,7 @@ final class AgentSession: ObservableObject, Identifiable {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if !running { self.unattended = unattended }
         if text == "/btw" || text.hasPrefix("/btw ") { return askBtw(String(text.dropFirst(4))) } // works while running
+        if text == "/context" { notice(contextBreakdown().report); return } // works while running too
         // "# note" remembers a line in the project's ASTERAL.md (not "##" Markdown headings).
         if text.hasPrefix("# "), !text.contains("\n"), images.isEmpty, design == nil, !running {
             let note = String(text.dropFirst(2))
@@ -278,8 +319,12 @@ final class AgentSession: ObservableObject, Identifiable {
                 NotificationCenter.default.post(name: .asteralOpenFile, object: url.path)
                 return
             case "/verify": task = Task { await verifyNow(feedBack: false) }; return
+            case "/rewind":
+                if record.checkpoints.isEmpty { notice("Nothing to rewind yet: send a message first.") } else { showRewind = true }
+                return
             case "/help":
-                notice((Self.commands + customCommands()).map { "`\($0.0)` \($0.1)" }.joined(separator: "\n")); return
+                notice((Self.commands + customCommands()).map { "`\($0.0)` \($0.1)" }.joined(separator: "\n")
+                       + "\n\nSkills (type /name and what to do):\n" + Self.skillCommands().map { "`\($0.0)` \($0.1)" }.joined(separator: "\n")); return
             case "/plan":
                 record.mode = .plan
                 if arg.isEmpty { notice("Plan mode: describe the task and I'll explore and propose a plan before changing anything."); save(); return }
@@ -291,6 +336,10 @@ final class AgentSession: ObservableObject, Identifiable {
                 if let body = try? String(contentsOf: file, encoding: .utf8) {
                     return start(user: body.replacingOccurrences(of: "$ARGUMENTS", with: arg), display: text)
                 }
+                // "/skill-name what to do": the user picked a skill, so its instructions come with the request.
+                if let skill = CoworkSkills.skill(String(parts[0].dropFirst())) {
+                    return start(user: Self.skillRequest(skill, task: arg), display: text, images: images)
+                }
                 notice("Unknown command \(parts[0]). Type /help for the list."); return
             }
         }
@@ -299,6 +348,9 @@ final class AgentSession: ObservableObject, Identifiable {
 
     private func start(user: String, display: String, images: [String] = []) {
         redo = nil // a new message ends the chance to redo a rewind
+        suggestion = nil
+        // Design sessions: keep the design as it was before this pass, so the canvas can undo it.
+        if let d = design { DesignHistory.snapshot(d.design, prompt: display.isEmpty ? user : display) }
         var content = expandMentions(user)
         if !pendingNotes.isEmpty {
             content = pendingNotes.joined(separator: "\n") + "\n\n" + content
@@ -337,6 +389,7 @@ final class AgentSession: ObservableObject, Identifiable {
             await runLoop()
             if coworkRun { await runCoworkSteps() }
             if isCowork { onTaskFinished?() }
+            if !Task.isCancelled { turnEnded() }
         }
     }
 
@@ -383,6 +436,8 @@ final class AgentSession: ObservableObject, Identifiable {
         permissionContinuation?.resume(returning: .deny); permissionContinuation = nil
         pauseContinuation?.resume(returning: false); pauseContinuation = nil; pendingPause = nil
         planContinuation?.resume(returning: (false, "The user stopped the session.", nil)); planContinuation = nil
+        questionContinuation?.resume(returning: nil); questionContinuation = nil; pendingQuestion = nil
+        returnQueuedToDraft()
     }
 
     func answer(_ a: PermissionAnswer) {
@@ -491,10 +546,7 @@ final class AgentSession: ObservableObject, Identifiable {
         // The whole project is cloned before the task, out of the model's reach (Undo task / Undo session).
         if !continuing {
             guard await checkpointTask() else { notice("Stopped before starting: the project wasn't checkpointed."); return }
-            if settings.pinRequirements { await pinRequirements() }
         }
-        reminderTokens = record.promptTokens
-        batchesSinceReminder = 0
         var reviewRounds = 0
         var steps = 0
         outer: while true {
@@ -515,8 +567,11 @@ final class AgentSession: ObservableObject, Identifiable {
                 let result: LLMClient.TurnResult
                 // A step that answers the user (or a check's report) plans and gets the full thinking budget.
                 let firstStep = record.messages.last?.role != "tool"
+                // Tool errors and failed checks get the planning budget again; results that worked get a short one.
+                let recentTools = record.messages.suffix(8).reversed().prefix { $0.role == "tool" }
+                let afterError = recentTools.contains { $0.content.hasPrefix("Error") || $0.content.contains("[Quick check after these edits: failed]") }
                 stepBudget = forcedBudget ?? settings.thinkingLength.budget(effort: effortOverride?.rawValue ?? stepRunEffort ?? record.effort, firstStep: firstStep,
-                                                                            uncappedXHigh: !engine.autoEffort)
+                                                                            uncappedXHigh: !engine.autoEffort, afterError: afterError)
                 forcedBudget = nil
                 let stepEffort = stepEffortOverride ?? stepRunEffort ?? record.effort
                 let extra = stepExtra
@@ -653,15 +708,18 @@ final class AgentSession: ObservableObject, Identifiable {
                         record.messages[last].content += "\n\n[Quick check after these edits: failed]\n" + failure
                     }
                 }
-                // Pinned requirements back near the end of a long context. Appended for good (not resent each time),
-                // so everything before it stays byte-identical and the engine's prompt cache keeps hitting.
-                batchesSinceReminder += 1
-                if settings.pinRequirements, !record.pinned.isEmpty,
-                   record.promptTokens - reminderTokens >= 6_000 || batchesSinceReminder >= 8,
-                   let last = record.messages.lastIndex(where: { $0.role == "tool" }) {
-                    record.messages[last].content += Requirements.reminder(record.pinned)
-                    reminderTokens = record.promptTokens
-                    batchesSinceReminder = 0
+                // Keep the task list true to where the work is: after a few batches of other tools with no update,
+                // a one-line nudge rides on the batch's last result (appended for good, so the prompt cache holds).
+                if record.todos.contains(where: { $0.status != "completed" }), !calls.contains(where: { $0.name == "todo_write" }) {
+                    batchesSinceTodo += 1
+                    if batchesSinceTodo >= 3, let last = record.messages.lastIndex(where: { $0.role == "tool" }) {
+                        let done = record.todos.filter { $0.status == "completed" }.count
+                        let now = record.todos.firstIndex(where: { $0.status == "in_progress" })
+                        let nowText = now.map { " In progress: \($0 + 1). \(record.todos[$0].content)." } ?? ""
+                        record.messages[last].content += "\n\n[Tasks: \(done) of \(record.todos.count) done.\(nowText) If you finished it or moved on, "
+                            + "update the list now with todo_write (complete / start).]"
+                        batchesSinceTodo = 0
+                    }
                 }
                 if let cutNote { record.messages.append(APIMessage(role: "user", content: cutNote)) }
                 if !pendingImages.isEmpty {
@@ -758,22 +816,6 @@ final class AgentSession: ObservableObject, Identifiable {
                     """, images: shot.map { [$0] }))
                     continue outer
                 }
-            }
-            // Fresh review: a reviewer without this conversation checks each pinned requirement against the measured
-            // changes; the enforced kinds are checked by the harness itself. Failures come back as fix rounds.
-            if settings.freshReview, settings.pinRequirements, !record.pinned.isEmpty, editedThisRun, !checksFailing,
-               !reviewed, let cp = turnCheckpoint {
-                let failures = await freshReview(cp, round: reviewRounds + 1)
-                if !failures.isEmpty, reviewRounds < 2 {
-                    reviewRounds += 1
-                    record.messages.append(APIMessage(role: "user", content:
-                        "A reviewer who didn't see this conversation checked your work against the user's pinned requirements and found these not met:\n"
-                        + failures.joined(separator: "\n")
-                        + "\n\nFix exactly these, without changing unrelated code, then finish. If one can't be met, say why plainly."))
-                    continue outer
-                }
-                if !failures.isEmpty { notice("Still not met after \(reviewRounds) review round\(reviewRounds == 1 ? "" : "s"): " + failures.joined(separator: " · ")) }
-                reviewed = true // the fresh review replaces the self-review
             }
             // Final review: check the result against the request with evidence, once, before finishing.
             if settings.finalReview, editedThisRun, !reviewed, !checksFailing, record.effort != "low" {
@@ -908,96 +950,75 @@ final class AgentSession: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: Pinned requirements
 
-    /// Pulls the explicit requirements out of the latest message (thinking off) and updates the session's pins.
-    /// Best effort: an unreadable reply leaves the pins as they were and never stops the task.
-    private func pinRequirements() async {
-        let display = record.checkpoints.last?.prompt ?? ""
-        guard !display.isEmpty else { return }
-        // Commands like /init carry Asteral's own instructions, not the user's.
-        if display.hasPrefix("/init") || display.hasPrefix("/review") { return }
-        activity = .tool("pin_requirements")
-        let previous = record.pinned
-        guard let reply = try? await client.complete(system: Requirements.extractSystem,
-                                                     user: Requirements.extractPrompt(current: previous, message: display),
-                                                     effort: "none", maxTokens: 32_768),
-              let next = Requirements.parse(reply, previous: previous) else {
-            Journal.shared.log("pins.unreadable", session: id, [:])
-            return
-        }
-        Journal.shared.log("pins.update", session: id, ["count": next.count, "texts": next.map(\.text)])
-        guard next.map(\.text) != previous.map(\.text) || next.map(\.kind) != previous.map(\.kind) else { return }
-        record.pinned = next
-        guard !next.isEmpty else { return }
-        var item = TranscriptItem(kind: .pins, title: "Pinned requirements", status: .done)
-        item.pins = next
-        record.items.append(item)
-        save()
-    }
-
-    func removePin(_ pinID: Int) {
-        record.pinned.removeAll { $0.id == pinID }
-        Journal.shared.log("user.pin_remove", session: id, ["id": pinID])
-        save()
-    }
-
-    func addPin(_ text: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !record.pinned.contains(where: { $0.text == t }) else { return }
-        record.pinned.append(Requirement(id: (record.pinned.map(\.id).max() ?? 0) + 1, text: t))
-        pendingNotes.append("(Note: the user pinned a new requirement for this work: \(t))")
-        Journal.shared.log("user.pin_add", session: id, ["text": t])
-        save()
-    }
-
-    /// The fresh review. Returns one line per requirement not met (empty when all pass or it couldn't judge).
-    private func freshReview(_ cp: ProjectCheckpoint, round: Int) async -> [String] {
-        activity = .verifying
-        var item = TranscriptItem(kind: .verify, title: round > 1 ? "Fresh review (round \(round))" : "Fresh review",
-                                  detail: "A reviewer that didn't write the code checks your pinned requirements", status: .running)
-        record.items.append(item)
-        let idx = record.items.count - 1
-        let root = safetyRoot, pins = record.pinned
-        let (changes, mech) = await Task.detached { () -> (String, [Int: String]) in
-            let r = Checkpoints.report(since: cp, root: root)
-            return (Requirements.changes(report: r, checkpoint: cp, root: root), Requirements.mechanical(pins, report: r, checkpoint: cp, root: root))
-        }.value
-        var verdicts: [Int: (pass: Bool, why: String)] = [:]
-        for r in pins where r.enforced { verdicts[r.id] = mech[r.id].map { (false, $0) } ?? (true, "Checked by Asteral") }
-        var reviewerFailed = false
-        if pins.contains(where: { !$0.enforced }) {
-            let request = record.checkpoints.last?.prompt ?? ""
-            let reply = try? await client.complete(system: Requirements.reviewSystem,
-                                                   user: Requirements.reviewPrompt(request: request, pins: pins, mechanical: mech, changes: changes),
-                                                   effort: "medium", maxTokens: 32_768)
-            if let v = reply.flatMap(Requirements.parseReview) {
-                for x in v where pins.contains(where: { $0.id == x.id && !$0.enforced }) { verdicts[x.id] = (x.pass, x.why) }
-            } else {
-                reviewerFailed = true
+    /// apply_patch: every file's new text is worked out first, so a hunk that doesn't apply changes nothing. Then each
+    /// file is written like edit_file (backup, Changes tab, checkpoints) and deletions go to Asteral's trash.
+    private func applyPatch(_ text: String, idx: Int) async throws -> String {
+        let ws = workspace
+        let ops = try Patch.parse(text)
+        struct Plan { let url: URL; let target: SafeFS.Target; let old: String; let new: String; let exists: Bool }
+        var writes: [Plan] = []
+        var deletes: [String] = []
+        for op in ops {
+            let url = ws.resolve(op.path)
+            switch op {
+            case .add(let p, let content):
+                let target = try writeTarget(url, raw: p)
+                if FileManager.default.fileExists(atPath: target.path) {
+                    throw Patch.Failure(message: "\(ws.relative(url)) already exists: change it with *** Update File. Nothing was changed.")
+                }
+                writes.append(Plan(url: url, target: target, old: "", new: content, exists: false))
+            case .delete(let p):
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    throw Patch.Failure(message: "\(ws.relative(url)) doesn't exist, so it can't be deleted. Nothing was changed.")
+                }
+                deletes.append(p)
+            case .update(let p, let moveTo, let hunks):
+                let target = try writeTarget(url, raw: p)
+                guard let data = try? SafeFS.read(target.url, root: ws.root, insideOnly: false).data, let old = String(data: data, encoding: .utf8) else {
+                    throw Patch.Failure(message: "\(ws.relative(url)) doesn't exist or isn't UTF-8 text. Nothing was changed.")
+                }
+                if let stamp = readStamps[url.path], let now = modified(url), now > stamp.addingTimeInterval(0.5) {
+                    throw Patch.Failure(message: "\(ws.relative(url)) changed since you read it. Read it again, then retry. Nothing was changed.")
+                }
+                let new = try Patch.apply(hunks, to: old, path: ws.relative(url))
+                if let to = moveTo {
+                    let dest = ws.resolve(to)
+                    writes.append(Plan(url: dest, target: try writeTarget(dest, raw: to), old: "", new: new, exists: false))
+                    deletes.append(p)
+                } else {
+                    writes.append(Plan(url: url, target: target, old: old, new: new, exists: true))
+                }
             }
         }
-        for i in record.pinned.indices {
-            if let v = verdicts[record.pinned[i].id] {
-                record.pinned[i].status = v.pass ? "pass" : "fail"
-                record.pinned[i].note = v.why.isEmpty ? nil : v.why
-            } else {
-                record.pinned[i].status = nil
-                record.pinned[i].note = reviewerFailed ? "The reviewer's answer couldn't be read." : nil
-            }
+        var summary: [String] = []
+        var allDiff: [DiffLine] = []
+        var plus = 0, minus = 0
+        for w in writes {
+            if record.originals[w.url.path] == nil { record.originals[w.url.path] = w.exists ? .some(w.old) : .some(nil) }
+            noteBeforeChange(w.url.path)
+            let written = try SafeFS.write(Data(w.new.utf8), to: w.target, session: id, op: "apply_patch")
+            actions.append(.file(path: w.target.path, backup: written.backup, existed: written.existed))
+            readStamps[w.url.path] = modified(w.url)
+            batchEdited.insert(w.url.path)
+            lastWrite = w.url
+            let diff = LineDiff.diff(old: w.old, new: w.new, context: 2)
+            let c = LineDiff.counts(diff)
+            plus += c.0; minus += c.1
+            if allDiff.count < 400 { allDiff += diff.prefix(400 - allDiff.count) }
+            summary.append((w.exists ? "Edited " : "Created ") + ws.relative(w.url) + " (+\(c.0) −\(c.1))")
         }
-        let failing = record.pinned.filter { $0.status == "fail" }
-        Journal.shared.log("review.fresh", session: id, ["round": round, "fail": failing.map(\.id), "unreadable": reviewerFailed])
-        item = record.items[idx]
-        item.status = failing.isEmpty ? .done : .failed
-        item.title = failing.isEmpty ? (reviewerFailed ? "Fresh review: couldn't judge every requirement" : "Fresh review: all requirements met")
-            : "Fresh review: \(failing.count) requirement\(failing.count == 1 ? "" : "s") not met"
-        item.output = record.pinned.map { r in
-            (r.status == "pass" ? "✓ " : r.status == "fail" ? "✗ " : "? ") + r.text + (r.note.map { " (\($0))" } ?? "")
-        }.joined(separator: "\n")
-        record.items[idx] = item
-        save()
-        return failing.map { "- [\($0.id)] \($0.text): \($0.note ?? "not met")" }
+        for p in deletes {
+            _ = try await run("delete_file", ["path": p], item: idx)
+            summary.append("Deleted " + ws.relative(ws.resolve(p)))
+        }
+        changedThisRun = true
+        editedThisRun = true
+        filesVersion += 1
+        record.items[idx].diff = allDiff
+        record.items[idx].added = plus
+        record.items[idx].removed = minus
+        return "Applied the patch: " + summary.joined(separator: "; ") + "."
     }
 
     // MARK: Task safety
@@ -1107,12 +1128,12 @@ final class AgentSession: ObservableObject, Identifiable {
         let images = engine.canGenerateImages
         let web = record.cowork?.web ?? false
         // Chats have no tools: they only talk (attachments come in the message).
-        let tools: [[String: Any]] = isCowork ? (record.cowork?.staged == true ? CoworkTools.taskDefinitions(web: web, video: folderHasVideo) + (web ? mcp.definitions : [])
+        let tools: [[String: Any]] = isCowork ? (record.cowork?.staged == true ? CoworkTools.taskDefinitions(web: web, video: folderHasVideo) + (web ? AgentBrowser.definitions + mcp.definitions : [])
                                                  : record.cowork?.template == "chat" ? []
-                                                 : CoworkTools.definitions(web: web) + (web ? mcp.definitions : []))
+                                                 : CoworkTools.definitions(web: web) + (web ? AgentBrowser.definitions + mcp.definitions : []))
             : isDuo ? DuoPrompt.tools(images: images) + mcp.definitions
             : design != nil ? ToolCatalog.designDefinitions(canSee: canSee, images: images, motion: design?.design.kind == .motion)
-            : record.purpose == "design-system" ? ToolCatalog.systemBuilderDefinitions + mcp.definitions.filter { def in
+            : record.purpose == "design-system" ? ToolCatalog.systemBuilderDefinitions + (locked ? [] : ToolCatalog.figmaDefinitions) + mcp.definitions.filter { def in
                 // Figma's variables, when its MCP server is connected (read-only tools only).
                 let name = ((def["function"] as? [String: Any])?["name"] as? String ?? "").lowercased()
                 return name.contains("figma") && (name.contains("variable") || name.contains("metadata") || name.contains("design_context"))
@@ -1120,7 +1141,10 @@ final class AgentSession: ObservableObject, Identifiable {
             : ToolCatalog.definitions(mode: record.mode, images: images,
                                       ios: !locked && SimulatorModel.shared?.isReady == true && SimulatorModel.shared?.container != nil)
                 // Connectors too are listed in both modes; in plan mode the ones that may change things are refused.
-                + (locked ? [] : mcp.definitions)
+                + (locked ? [] : (mcp.isReady("figma") ? [] : ToolCatalog.figmaDefinitions) + [ToolCatalog.webFetch] + AgentBrowser.definitions + mcp.definitions)
+        for t in tools {
+            if let f = t["function"] as? [String: Any], let name = f["name"] as? String, let p = f["parameters"] as? [String: Any] { toolSchemas[name] = p }
+        }
         return (APIMessage(role: "system", content: systemText), tools)
     }
 
@@ -1472,8 +1496,7 @@ final class AgentSession: ObservableObject, Identifiable {
         do {
             let summary = try await client.complete(system: SystemPrompt.compactInstructions, user: transcript, effort: "low", maxTokens: 3000)
             let before = record.promptTokens
-            let pins = record.pinned.isEmpty ? "" : "\n\nThe user's pinned requirements (verbatim, still in force):\n" + record.pinned.map { "- " + $0.text }.joined(separator: "\n")
-            record.messages = [APIMessage(role: "user", content: "Summary of our session so far:\n\n\(summary)\(pins)\n\nContinue from here.")]
+            record.messages = [APIMessage(role: "user", content: "Summary of our session so far:\n\n\(summary)\n\nContinue from here.")]
             record.promptTokens = summary.count / 3
             notice("Context compacted (\(before.formatted()) → about \(record.promptTokens.formatted()) tokens).")
         } catch {
@@ -1489,18 +1512,24 @@ final class AgentSession: ObservableObject, Identifiable {
         (item.title, item.detail) = describe(call.name, args ?? [:])
         record.items.append(item)
         let idx = record.items.count - 1
-        guard let args else {
+        guard var args else {
             fail(idx, "Invalid arguments")
             return "Error: the arguments were not valid JSON. Call \(call.name) again with a JSON object matching its schema."
         }
+        // Check the arguments against the tool's schema: slips are fixed (numbers as text, arrays as JSON text), and
+        // what can't be fixed goes back as one line per problem.
+        if let schema = toolSchemas[call.name] {
+            let (fixed, problems) = ToolArgs.validate(args, schema: schema)
+            if !problems.isEmpty {
+                fail(idx, "Invalid arguments: " + problems.joined(separator: "; "))
+                return "Error: invalid arguments for \(call.name):\n" + problems.map { "- " + $0 }.joined(separator: "\n")
+                    + "\nCall \(call.name) again with these corrected."
+            }
+            args = fixed
+        }
 
         let need: Permission.Need
-        let changesPaths = ["edit_file", "edit_document", "write_file", "delete_file", "move_file", "make_folder", "write_document", "generate_image"].contains(call.name)
-        let pinHit: Requirement? = changesPaths ? ["path", "from", "to"].compactMap { args[$0] as? String }
-            .compactMap { Requirements.violates(workspace.resolve($0).path, pins: record.pinned, root: workspace.root) }.first : nil
-        if let pin = pinHit {
-            need = .deny("The user asked: \"\(pin.text)\" (pinned requirement \(pin.id)). Leave that path unchanged; if you think it must change, ask the user.")
-        } else if let root = writeRoot, ["edit_file", "write_file"].contains(call.name),
+        if let root = writeRoot, ["edit_file", "write_file"].contains(call.name),
            !Workspace(root: root).isInside(workspace.resolve(args["path"] as? String ?? "")) {
             need = .deny("You can only write inside \(root.path). Use paths in that folder.")
         } else if let root = writeRoot, ["edit_file", "write_file", "generate_image"].contains(call.name), root != workspace.root {
@@ -1576,6 +1605,12 @@ final class AgentSession: ObservableObject, Identifiable {
         case "edit_file", "write_file":
             let inside = workspace.isInside(workspace.resolve(args["path"] as? String ?? ""))
             return inside ? ("edits", "Allow all edits this session") : ("write-outside", "Allow writes outside the project")
+        case "apply_patch":
+            return ("edits", "Allow all edits this session")
+        case "web_fetch", "browser_open":
+            return ("web", "Allow web pages this session")
+        case "browser_act":
+            return ("browser", "Allow clicking and typing in Nova's browser this session")
         case "ios_build_run":
             return ("ios", "Allow building and running on the simulator this session")
         case "write_document", "edit_document", "move_file", "delete_file", "make_folder":
@@ -1616,6 +1651,14 @@ final class AgentSession: ObservableObject, Identifiable {
             let what = (a["text"] as? String).map { "\"\($0)\"" } ?? (a["name"] as? String) ?? "layout"
             return ("Find", what + (path.map { " in \($0)" } ?? ""))
         case "edit_file": return ("Edit", path)
+        case "apply_patch":
+            let files = Patch.paths(a["patch"] as? String ?? "")
+            return ("Patch", files.count == 1 ? files[0] : "\(files.count) files")
+        case "web_fetch": return ("Fetch", a["url"] as? String)
+        case "browser_open": return ("Browse", a["url"] as? String)
+        case "browser_read": return ("Read the page", (a["find"] as? String).map { "“\($0)”" })
+        case "browser_act": return ("Browser", [a["action"] as? String, (a["ref"] as? Int).map { "[\($0)]" }, (a["text"] as? String).map { "“\($0.prefix(40))”" }].compactMap { $0 }.joined(separator: " "))
+        case "browser_screenshot": return ("Look at the page", nil)
         case "write_file": return ("Write", path)
         case "list_dir": return ("List", path ?? ".")
         case "glob": return ("Find files", a["pattern"] as? String)
@@ -1629,6 +1672,10 @@ final class AgentSession: ObservableObject, Identifiable {
         case "job_output": return ("Read job output", (a["job_id"] as? Int).map { "job \($0)" })
         case "job_stop": return ("Stop job", (a["job_id"] as? Int).map { "job \($0)" })
         case "exit_plan_mode": return ("Plan", nil)
+        case "ask_user": return ("Question", a["question"] as? String)
+        case "figma_file": return ("Figma file", a["file"] as? String)
+        case "figma_node": return ("Figma layers", a["node_id"] as? String ?? a["file"] as? String)
+        case "figma_image": return ("Look at the Figma frame", a["node_id"] as? String)
         default:
             if let t = mcp.tool(named: tool) {
                 let first = a.values.first.map { "\($0)" }.map { String($0.prefix(80)) }
@@ -1663,6 +1710,36 @@ final class AgentSession: ObservableObject, Identifiable {
             lastReads[key] = (modified(url), results, false)
             record.items[idx].output = "\(out.lines) lines"
             return out.text
+
+        case "apply_patch":
+            return try await applyPatch(a["patch"] as? String ?? "", idx: idx)
+
+        case _ where AgentBrowser.names.contains(tool):
+            let model = agentBrowser()
+            if !isCowork { NotificationCenter.default.post(name: .asteralShowPreview, object: id) }
+            let r = try await AgentBrowser.run(tool, a, model: model, canSee: engine.supportsImages, session: id)
+            record.items[idx].output = r.output
+            if let img = r.image {
+                record.items[idx].images = [img]
+                if engine.supportsImages { pendingImages.append(img) }
+            }
+            return r.text
+
+        case "web_fetch":
+            guard let url = URL(string: a["url"] as? String ?? ""), ["http", "https"].contains(url.scheme ?? "") else {
+                throw NSError(domain: "tool", code: 66, userInfo: [NSLocalizedDescriptionKey: "Pass a full http or https address."])
+            }
+            Journal.shared.log("net.web_fetch", session: id, ["url": url.absoluteString])
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 30
+            request.setValue(PreviewModel.desktopAgent, forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let mime = (response as? HTTPURLResponse)?.mimeType ?? ""
+            let raw = String(decoding: data.prefix(3_000_000), as: UTF8.self)
+            let text = mime.contains("html") ? ((try? NSAttributedString(data: Data(raw.utf8), options: [.documentType: NSAttributedString.DocumentType.html,
+                .characterEncoding: String.Encoding.utf8.rawValue], documentAttributes: nil).string) ?? raw) : raw
+            record.items[idx].output = "\(text.count) characters"
+            return "Page: \(response.url?.absoluteString ?? url.absoluteString)\n\n" + text.trimmedMiddle(40_000)
 
         case "edit_file", "write_file":
             let rawPath = a["path"] as? String ?? ""
@@ -1797,6 +1874,12 @@ final class AgentSession: ObservableObject, Identifiable {
                 + (engine.supportsImages ? " The image follows in the next message; check it fits the brief." : "")
 
         case "create_artifact":
+            // Decks, documents, whiteboards and spreadsheets (ArtifactKinds.swift); HTML pages below.
+            if let made = try ArtifactKinds.handleTool(a, root: ws.root, locked: locked) {
+                record.items[idx].output = made.output
+                if let id = made.id { artifactMade = id }
+                return made.message
+            }
             let title = (a["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var html = a["html"] as? String ?? ""
             if html.isEmpty, let p = a["path"] as? String {
@@ -2122,7 +2205,16 @@ final class AgentSession: ObservableObject, Identifiable {
                 turnOutsideAttempts += 1
                 notes += "\n[Part of this was refused by the macOS sandbox (writes outside the project, credentials or Asteral's data). If it's truly needed, say why and ask the user, or request outside_sandbox.]"
             }
-            let output = (r.output + notes).trimmedMiddle(30_000)
+            var output = (r.output + notes)
+            if output.count > 30_000 {
+                // Kept whole in data/code/outputs: the model gets the start and the end, and the file to read or grep.
+                savedOutputs += 1
+                let folder = CodePaths.dir(CodePaths.data.appendingPathComponent("outputs", isDirectory: true))
+                let file = folder.appendingPathComponent("\(id)-\(savedOutputs).log")
+                try? r.output.write(to: file, atomically: true, encoding: .utf8)
+                let lines = r.output.components(separatedBy: "\n").count
+                output = String(output.prefix(4_000)) + "\n\n[… \(lines) lines in all; the middle is left out here. The whole output is in \(file.path): grep it or read_file it with offset and limit …]\n\n" + String(output.suffix(22_000))
+            }
             record.items[idx].output = output.isEmpty ? "(no output)" : output.trimmedMiddle(8000)
             if r.exitCode != 0 { record.items[idx].status = .failed }
             changedThisRun = changedThisRun || !Permission.isReadOnly(command)
@@ -2160,7 +2252,7 @@ final class AgentSession: ObservableObject, Identifiable {
         case "use_skill":
             let name = a["name"] as? String ?? ""
             guard let skill = CoworkSkills.skill(name) else {
-                return "There's no skill called \(name). Skills: " + CoworkSkills.all().map(\.name).joined(separator: ", ")
+                return "There's no skill called \(name). Skills: " + CoworkSkills.enabled().map(\.name).joined(separator: ", ")
             }
             record.items[idx].output = skill.description
             var out = "# Skill: \(skill.name)\n\n" + skill.body
@@ -2169,6 +2261,9 @@ final class AgentSession: ObservableObject, Identifiable {
             }
             return out
 
+        case "ask_user":
+            return await askUser(a, item: idx)
+
         case "note":
             let text = a["text"] as? String ?? ""
             CoworkNotes.append(id, text)
@@ -2176,11 +2271,26 @@ final class AgentSession: ObservableObject, Identifiable {
             return "Noted."
 
         case "todo_write":
-            let todos = (a["todos"] as? [[String: Any]] ?? []).compactMap { t -> TodoItem? in
+            var todos = (a["todos"] as? [[String: Any]] ?? []).compactMap { t -> TodoItem? in
                 guard let c = t["content"] as? String else { return nil }
                 return TodoItem(content: c, status: t["status"] as? String ?? "pending")
             }
+            // The short form: item numbers to complete and the one to start, on the current list.
+            if todos.isEmpty {
+                todos = record.todos
+                guard !todos.isEmpty else { return "Error: there is no task list yet. Send the full list in `todos` first." }
+                let complete = (a["complete"] as? [Any] ?? []).compactMap { ($0 as? Int) ?? Int("\($0)") }
+                for n in complete where todos.indices.contains(n - 1) { todos[n - 1].status = "completed" }
+                if let start = (a["start"] as? Int) ?? (a["start"] as? String).flatMap(Int.init), todos.indices.contains(start - 1) {
+                    for i in todos.indices where todos[i].status == "in_progress" && i != start - 1 { todos[i].status = "pending" }
+                    todos[start - 1].status = "in_progress"
+                } else if !complete.isEmpty, !todos.contains(where: { $0.status == "in_progress" }),
+                          let next = todos.firstIndex(where: { $0.status == "pending" }) {
+                    todos[next].status = "in_progress" // finishing an item moves on to the next one
+                }
+            }
             record.todos = todos
+            batchesSinceTodo = 0
             let done = todos.filter { $0.status == "completed" }.count
             record.items[idx].output = "\(done) of \(todos.count) done"
             return "Task list updated (\(done)/\(todos.count) completed)."
@@ -2217,10 +2327,40 @@ final class AgentSession: ObservableObject, Identifiable {
             record.items[idx].output = feedback
             return "The user did not approve the plan." + (feedback.isEmpty ? " Ask what they would like to change." : " Their feedback: \(feedback)\nRevise the plan and present it again with exit_plan_mode.")
 
+        case "figma_file":
+            let out = try await Figma.file(a["file"] as? String ?? "")
+            record.items[idx].output = out.trimmedMiddle(4000)
+            return out
+        case "figma_node":
+            let out = try await Figma.node(a["file"] as? String ?? "", id: a["node_id"] as? String, depth: a["depth"] as? Int ?? 6)
+            record.items[idx].output = out.trimmedMiddle(4000)
+            return out
+        case "figma_image":
+            let data = try await Figma.image(a["file"] as? String ?? "", id: a["node_id"] as? String, scale: a["scale"] as? Double ?? 1)
+            guard let img = NSImage(data: data), let saved = Attachments.save(img) else {
+                throw NSError(domain: "tool", code: 90, userInfo: [NSLocalizedDescriptionKey: "Figma's render couldn't be read as an image."])
+            }
+            record.items[idx].images = [saved]
+            record.items[idx].output = "1 image"
+            guard engine.supportsImages else {
+                return "The frame was rendered, but vision is off in Asteral, so you can't see it. Use figma_node for its exact specs."
+            }
+            pendingImages.append(saved)
+            return "The rendered frame follows in the next message."
         default:
             if tool.hasPrefix("mcp__") {
-                let output = try await mcp.call(tool, arguments: a).trimmedMiddle(30_000)
+                let (text, images) = try await mcp.callWithImages(tool, arguments: a)
+                let output = text.trimmedMiddle(30_000)
                 record.items[idx].output = output.trimmedMiddle(6000)
+                // Images an MCP tool returns (a rendered Figma frame, a screenshot) go to the model when vision is on.
+                let saved = images.prefix(4).compactMap { NSImage(data: $0).flatMap(Attachments.save) }
+                if !saved.isEmpty {
+                    record.items[idx].images = saved
+                    if engine.supportsImages {
+                        pendingImages.append(contentsOf: saved)
+                        return output + "\n(The image\(saved.count == 1 ? "" : "s") follow\(saved.count == 1 ? "s" : "") in the next message.)"
+                    }
+                }
                 return output
             }
             throw NSError(domain: "tool", code: 9, userInfo: [NSLocalizedDescriptionKey: "Unknown tool \(tool)."])
@@ -2503,6 +2643,131 @@ final class AgentSession: ObservableObject, Identifiable {
         redo = nil
         filesVersion += 1
         save()
+    }
+
+    // MARK: Rewind list, context, queue, next prompt, questions (Claude Code's composer)
+
+    /// Summarize from here: the messages from this prompt on become one summary; everything before it stays as it is.
+    func summarize(from cp: Checkpoint) {
+        guard !running, record.checkpoints.contains(cp) else { return }
+        let start = min(cp.messageCount, record.messages.count)
+        guard record.messages.count - start > 1 else { notice("Nothing to summarize after that message yet."); return }
+        running = true
+        task = Task { await summarizeMessages(from: start, prompt: cp.prompt) }
+    }
+
+    private func summarizeMessages(from start: Int, prompt: String) async {
+        running = true
+        activity = .compacting
+        defer { running = false; activity = .idle; save() }
+        let later = record.messages[start...]
+        let transcript = later.map { m -> String in
+            var s = "[\(m.role)] " + m.content.trimmedMiddle(4000)
+            for c in m.toolCalls ?? [] { s += "\n→ \(c.name)(\(c.arguments.trimmedMiddle(600)))" }
+            return s
+        }.joined(separator: "\n\n").trimmedMiddle(Int(Double(max(engine.context, 16_000)) * 2.2))
+        do {
+            let summary = try await client.complete(system: SystemPrompt.compactInstructions, user: transcript, effort: "low", maxTokens: 2500)
+            let count = later.count
+            record.messages = Array(record.messages.prefix(start)) + [
+                APIMessage(role: "user", content: "Summary of our conversation from my message \u{201C}\(prompt.prefix(160))\u{201D} on:\n\n\(summary)\n\nContinue from here."),
+                APIMessage(role: "assistant", content: "Understood. I'll continue from this summary."),
+            ]
+            // Later prompts' places in the conversation are inside the summary now.
+            for i in record.checkpoints.indices where record.checkpoints[i].messageCount > start { record.checkpoints[i].messageCount = start + 2 }
+            record.promptTokens = 0 // measured again with the next request
+            notice("Summarized \(count) messages from \u{201C}\(prompt.prefix(60))\u{201D} on. Earlier messages are unchanged.")
+        } catch {
+            notice("Couldn't summarize: \(error.localizedDescription)")
+        }
+    }
+
+    /// What fills the context now, by part: measured in total by the engine, split by estimate.
+    func contextBreakdown() -> ContextBreakdown {
+        let (system, tools) = requestSetup()
+        let memory = design == nil && record.purpose != "design-system" ? (ProjectMemory.initial(workspace.root)?.section.count ?? 0) : 0
+        let messages = Array(record.messages[min(contextStart, record.messages.count)...])
+        return ContextBreakdown.make(system: system.content, memoryChars: memory, tools: tools, messages: messages,
+                                     measured: record.promptTokens, window: engine.context)
+    }
+
+    /// A message typed while Nova works: it waits above the box and goes when the turn ends.
+    func enqueue(_ text: String, images: [String] = []) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty || !images.isEmpty else { return }
+        queued.append(QueuedMessage(text: t, images: images))
+    }
+
+    func unqueue(_ id: UUID) { queued.removeAll { $0.id == id } }
+
+    /// Stop puts queued messages back in the box, so nothing typed is lost or sent unasked.
+    private func returnQueuedToDraft() {
+        guard !queued.isEmpty else { return }
+        let texts = queued.map(\.text).filter { !$0.isEmpty } + (draft.isEmpty ? [] : [draft])
+        draft = texts.joined(separator: "\n\n")
+        attachments += queued.flatMap(\.images)
+        queued.removeAll()
+    }
+
+    /// After a turn: the next queued message goes, or a next prompt is offered in the empty box.
+    private func turnEnded() {
+        guard !running else { return }
+        if !queued.isEmpty {
+            let next = queued.removeFirst()
+            send(next.text, images: next.images)
+            return
+        }
+        if case .failed = activity { suggestion = nil; return }
+        guard design == nil, pendingPlan == nil,
+              let answer = record.items.last(where: { $0.kind == .assistant && !$0.text.isEmpty })?.text else { suggestion = nil; return }
+        let code = record.purpose == "code" && !isCowork && !isDuo
+        suggestion = NextPrompt.suggest(answer: answer, editedFiles: code && editedThisRun, hasTests: testCheck != nil,
+                                        testsRanAutomatically: settings.runTests,
+                                        isGitRepo: FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path))
+    }
+
+    /// ask_user: a question card with choices; the user's answer is the tool's result.
+    private func askUser(_ a: [String: Any], item idx: Int) async -> String {
+        let question = (a["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let options = (a["options"] as? [Any] ?? []).map { "\($0)".trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4)
+        record.items[idx].text = options.joined(separator: "\n")
+        if unattended {
+            record.items[idx].output = "Not asked: nobody is watching this run."
+            return "The user can't answer: this run is unattended. Pick the most reasonable choice yourself, carry on, and say which you picked in your report."
+        }
+        record.items[idx].status = .awaitingPermission
+        pendingQuestion = PendingQuestion(itemID: record.items[idx].id, question: question, options: Array(options))
+        activity = .waiting
+        NSApp.requestUserAttention(.informationalRequest)
+        save()
+        let answer = await withCheckedContinuation { self.questionContinuation = $0 }
+        pendingQuestion = nil
+        guard idx < record.items.count else { return "The user didn't answer." }
+        guard let answer, !answer.isEmpty else {
+            record.items[idx].status = .denied
+            record.items[idx].output = "Skipped"
+            return "The user skipped the question. Don't ask it again: go on with the safest reasonable choice and say which you picked, or stop if you can't."
+        }
+        record.items[idx].status = .done
+        record.items[idx].output = answer
+        activity = .tool("ask_user")
+        return "The user answered: \(answer)"
+    }
+
+    /// The answer from the question card (nil: skipped).
+    func answerQuestion(_ text: String?) {
+        guard pendingQuestion != nil else { return }
+        let t = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        questionContinuation?.resume(returning: t?.isEmpty == true ? nil : t)
+        questionContinuation = nil
+    }
+
+    /// The Changes view's line comments, as one message to Nova (queued if it's working).
+    func sendReviewComments() {
+        guard !reviewComments.isEmpty else { return }
+        let text = ReviewComment.message(reviewComments, relative: relative)
+        reviewComments.removeAll()
+        if running { enqueue(text) } else { send(text) }
     }
 
     // MARK: Undo (harness-side, from protected copies)

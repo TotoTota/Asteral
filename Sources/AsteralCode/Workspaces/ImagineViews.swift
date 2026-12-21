@@ -3,92 +3,477 @@ import AsteralBrand
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: Sidebar
+// Imagine, laid out like Duo: one screen at a time under a header with the open imagination (a switcher for the
+// others) and a tab pill, Imaginations · Chat · Images.
 
-struct ImagineSidebarContent: View {
+struct ImagineMain: View {
     @EnvironmentObject var app: CodeApp
+    /// Snapshots open the switcher.
+    nonisolated(unsafe) static var snapshotSwitcher = false
     var body: some View { Inner(model: app.imagine) }
 
     private struct Inner: View {
         @ObservedObject var model: ImagineModel
+        @State private var switcher = false
 
         var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                // The gallery sits on top, like the main sidebar's fixed rows; the imaginations follow.
-                SidebarPageRow(symbol: "photo.on.rectangle.angled", title: "Images", count: model.gallery.count, selected: model.showGallery,
-                               help: "Every image you generated") { model.showGallery = true }
-                    .padding(.horizontal, 10).padding(.bottom, 10)
-                SidebarSectionHeader(title: "Imaginations", addHelp: "New imagination") { model.newChat() }
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if model.chats.isEmpty {
-                            Text("Start one with +.").font(Typo.caption).foregroundStyle(Palette.ink3).padding(.horizontal, 10).padding(.vertical, 4)
+            VStack(spacing: 0) {
+                ImagineHeader(model: model, switcher: $switcher)
+                Group {
+                    switch model.tab {
+                    case .chats: ImagineChatsGrid(model: model)
+                    case .chat:
+                        if let c = model.chat(model.selected) {
+                            ImagineChatView(model: model, chatID: c.id).id(c.id)
+                        } else {
+                            ImagineStart(model: model)
                         }
-                        ForEach(model.chats) { c in
-                            SidebarListRow(title: c.title, subtitle: nil, trailing: shortAge(c.updated),
-                                           selected: model.selected == c.id && !model.showGallery,
-                                           busy: c.items.contains { $0.status == .generating },
-                                           action: { model.selected = c.id; model.showGallery = false }) {
-                                Group {
-                                    if let img = c.lastImage {
-                                        Thumbnail(path: ImagineStore.image(img).path, maxPixels: 80, fill: true)
-                                    } else {
-                                        Image(systemName: "sparkles").font(.system(size: 11)).foregroundStyle(Palette.ink2)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Palette.selection)
-                                    }
-                                }
-                                .frame(width: 26, height: 26)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .contextMenu { Button("Delete imagination", role: .destructive) { model.delete(c.id) } }
-                        }
+                    case .images: ImagineGallery(model: model)
                     }
-                    .padding(.horizontal, 10)
                 }
-                Spacer(minLength: 0)
-                NovaFooter(session: nil, status: model.generating > 0 ? "Drawing…" : nil, mood: model.generating > 0 ? .thinking : nil)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .onAppear { model.reload() }
+            .overlay(alignment: .topLeading) {
+                if switcher {
+                    Color.black.opacity(0.001).contentShape(Rectangle()).onTapGesture { switcher = false }
+                        .overlay(alignment: .topLeading) {
+                            ImagineSwitcherPanel(model: model, close: { switcher = false }).padding(.leading, 14).padding(.top, 50)
+                        }
+                }
+            }
+            .onAppear { model.reload(); if ImagineMain.snapshotSwitcher { switcher = true } }
         }
     }
 }
 
-// MARK: Main
+// MARK: Header
 
-struct ImagineMain: View {
-    @EnvironmentObject var app: CodeApp
-    var body: some View { Inner(model: app.imagine) }
+/// The open imagination on the left (click for the others), the tab pill in the middle, settings and New on the right.
+private struct ImagineHeader: View {
+    @ObservedObject var model: ImagineModel
+    @Binding var switcher: Bool
+    @State private var title = ""
+    @FocusState private var titleFocused: Bool
 
-    private struct Inner: View {
-        @ObservedObject var model: ImagineModel
-        var body: some View {
-            Group {
-                if model.showGallery {
-                    ImagineGallery(model: model)
-                } else if let c = model.chat(model.selected) {
-                    ImagineChatView(model: model, chatID: c.id).id(c.id)
-                } else {
-                    ImagineStart(model: model)
+    private var chat: ImagineChat? { model.chat(model.selected) }
+
+    var body: some View {
+        GeometryReader { geo in
+            // The two sides share what the pill leaves equally, so the pill stays centred and the title truncates.
+            HStack(spacing: 12) {
+                current.frame(maxWidth: .infinity, alignment: .leading)
+                ImagineTabPill(tab: $model.tab, compact: geo.size.width < 720, badge: badge).layoutPriority(1)
+                trailing.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .frame(height: geo.size.height)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 56)
+        .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+        .contentShape(Rectangle())
+        .gesture(WindowDragGesture())
+        .onChange(of: model.renaming) { _, id in
+            if let id, let c = model.chat(id) { title = c.title; titleFocused = true }
+        }
+    }
+
+    private func badge(_ t: ImagineTab) -> Int {
+        t == .images ? 0 : t == .chats ? model.chats.filter { c in c.items.contains { $0.status == .generating } && c.id != model.selected }.count : 0
+    }
+
+    @ViewBuilder private var current: some View {
+        if let chat, model.renaming == chat.id {
+            HStack(spacing: 8) {
+                ImagineCover(chat: chat, size: 30, radius: 8)
+                TextField("Title", text: $title)
+                    .textFieldStyle(.plain).font(Typo.label).foregroundStyle(Palette.ink)
+                    .focused($titleFocused)
+                    .onSubmit(commitTitle)
+                    .onExitCommand { model.renaming = nil }
+                    .padding(.horizontal, 8).frame(height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.lilacStrong))
+                    .frame(maxWidth: 260)
+                Button(action: commitTitle) { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)) }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Save title")
+            }
+            .padding(.leading, 4)
+        } else {
+            Button { switcher.toggle() } label: {
+                HStack(spacing: 8) {
+                    if let chat {
+                        ImagineCover(chat: chat, size: 30, radius: 8)
+                    } else {
+                        Image(systemName: "photo.badge.plus").font(.system(size: 13)).foregroundStyle(Palette.lilacStrong)
+                            .frame(width: 30, height: 30).background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.selection))
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(chat?.title ?? "Imagine").font(Typo.label).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.tail)
+                        Text(status).font(.system(size: 10.5)).foregroundStyle(busy ? Palette.lilacStrong : Palette.ink3).lineLimit(1)
+                    }
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Palette.ink3)
+                }
+                .padding(.leading, 4).padding(.trailing, 10).frame(height: 40)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(switcher ? Palette.selection : .clear))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Your imaginations")
+            .contextMenu {
+                if let chat {
+                    Button("Rename") { model.renaming = chat.id }
+                    Button("Delete imagination", role: .destructive) { model.delete(chat.id) }
                 }
             }
-            .onAppear { model.reload() }
+        }
+    }
+
+    private var busy: Bool { chat?.items.contains { $0.status == .generating } ?? false }
+
+    private var status: String {
+        guard let chat else { return model.chats.isEmpty ? "No imaginations yet" : "\(model.chats.count) imaginations" }
+        if busy { return "Drawing…" }
+        return imagineSummary(chat)
+    }
+
+    private var trailing: some View {
+        HStack(spacing: 2) {
+            if model.tab == .chat, chat != nil {
+                HeaderIconButton(symbol: "slider.horizontal.3", active: model.showParams, help: "Image settings: style, size, reference, PNG or GIF") {
+                    withAnimation(.snappy(duration: 0.2)) { model.showParams.toggle() }
+                }
+            }
+            HeaderIconButton(symbol: "square.and.pencil", help: "New imagination") { model.newChat() }
+        }
+    }
+
+    private func commitTitle() {
+        let t = title.trimmingCharacters(in: .whitespaces)
+        if let id = model.renaming, !t.isEmpty { model.update(id) { $0.title = t } }
+        model.renaming = nil
+    }
+}
+
+/// "3 images · 2h ago", "No images yet".
+func imagineSummary(_ c: ImagineChat) -> String {
+    let n = c.items.filter { $0.status == .done && $0.image != nil }.count
+    let count = n == 0 ? "No images yet" : n == 1 ? "1 image" : "\(n) images"
+    let age = shortAge(c.updated)
+    return count + " · " + (age == "now" ? "just now" : "\(age) ago")
+}
+
+/// Imaginations · Chat · Images, as a pill (the same look as Duo's tabs). Icons only when the header is narrow.
+private struct ImagineTabPill: View {
+    @Binding var tab: ImagineTab
+    var compact = false
+    var badge: (ImagineTab) -> Int = { _ in 0 }
+    @Namespace private var ns
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ImagineTab.allCases) { t in
+                let on = tab == t
+                Button { withAnimation(.snappy(duration: 0.2)) { tab = t } } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: t.symbol).font(.system(size: 11.5, weight: .medium))
+                        if !compact { Text(t.title).font(Typo.caption.weight(.medium)) }
+                        if badge(t) > 0 {
+                            ProgressView().controlSize(.mini).help("Drawing in another imagination")
+                        }
+                    }
+                    .foregroundStyle(on ? Palette.ink : Palette.ink2)
+                    .padding(.horizontal, compact ? 10 : 12).frame(height: 28)
+                    .background {
+                        if on {
+                            Capsule().fill(Palette.surface).shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                                .matchedGeometryEffect(id: "tab", in: ns)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(t.title)
+            }
+        }
+        .fixedSize()
+        .padding(3)
+        // The hairline is a filled capsule under an inset one: a stroked capsule renders flat ticks at its ends.
+        .background(Capsule().fill(Palette.sidebar).padding(1).background(Capsule().fill(Palette.hairline)))
+    }
+}
+
+/// The switcher's panel: recent imaginations, All imaginations, and New imagination. An Asteral panel, like Duo's.
+private struct ImagineSwitcherPanel: View {
+    @ObservedObject var model: ImagineModel
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if !model.chats.isEmpty {
+                Text("Recent").font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.ink3).padding(.horizontal, 10).padding(.vertical, 4)
+                ForEach(model.chats.prefix(7)) { c in
+                    SidebarListRow(title: c.title, subtitle: imagineSummary(c), selected: model.selected == c.id,
+                                   busy: c.items.contains { $0.status == .generating },
+                                   action: { model.open(c.id); close() }) {
+                        ImagineCover(chat: c, size: 28, radius: 7)
+                    }
+                    .contextMenu {
+                        Button("Rename") { model.selected = c.id; model.renaming = c.id; close() }
+                        Button("Delete imagination", role: .destructive) { model.delete(c.id) }
+                    }
+                }
+                Rectangle().fill(Palette.hairline).frame(height: 1).padding(.vertical, 4).padding(.horizontal, 6)
+                row(symbol: "square.grid.2x2", title: model.chats.count > 7 ? "All \(model.chats.count) imaginations" : "All imaginations") {
+                    model.tab = .chats; close()
+                }
+            }
+            row(symbol: "plus", title: "New imagination") { model.newChat(); close() }
+        }
+        .padding(5)
+        .frame(width: 290)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+        .shadow(color: Palette.onPastel.opacity(0.14), radius: 16, y: 6)
+    }
+
+    private func row(symbol: String, title: String, action: @escaping () -> Void) -> some View {
+        SidebarListRow(title: title, selected: false, action: action) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2).frame(width: 28, height: 28)
+        }
+    }
+}
+
+/// An imagination's latest image as a small rounded square, or sparkles before it has one.
+private struct ImagineCover: View {
+    let chat: ImagineChat
+    var size: CGFloat
+    var radius: CGFloat
+
+    var body: some View {
+        Group {
+            if let img = chat.lastImage {
+                Thumbnail(path: ImagineStore.image(img).path, maxPixels: Int(size * 3), fill: true)
+            } else {
+                Image(systemName: "sparkles").font(.system(size: size * 0.4)).foregroundStyle(Palette.lilacStrong)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Palette.selection)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Palette.hairline))
+    }
+}
+
+// MARK: Imaginations
+
+/// Every imagination as a card: its latest images, title and age. Search, and a tile to start a new one.
+private struct ImagineChatsGrid: View {
+    @ObservedObject var model: ImagineModel
+    @State private var query = ""
+
+    private var filtered: [ImagineChat] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return model.chats }
+        return model.chats.filter { c in c.title.localizedCaseInsensitiveContains(q) || c.items.contains { $0.prompt.localizedCaseInsensitiveContains(q) } }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ImaginePageTitle(title: "Imaginations", detail: detail) {
+                    if !model.chats.isEmpty { ImagineSearchField(text: $query, prompt: "Search imaginations") }
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 196), spacing: 14)], spacing: 14) {
+                    if query.isEmpty { ImagineNewTile { model.newChat() } }
+                    ForEach(filtered) { c in ImagineChatCard(model: model, chat: c) }
+                }
+                if filtered.isEmpty && !query.isEmpty {
+                    Text("No imagination matches “\(query)”.").font(Typo.body).foregroundStyle(Palette.ink3)
+                        .frame(maxWidth: .infinity).padding(.top, 30)
+                } else if model.chats.isEmpty {
+                    Text("Each imagination is a chat of images: describe one, then refine it with the next message.")
+                        .font(Typo.body).foregroundStyle(Palette.ink3)
+                }
+            }
+            .padding(.horizontal, 28).padding(.vertical, 22)
+            .frame(maxWidth: 1180)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var detail: String {
+        let images = model.gallery.count
+        let chats = model.chats.count
+        return "\(chats) imagination\(chats == 1 ? "" : "s") · \(images) image\(images == 1 ? "" : "s")"
+    }
+}
+
+/// A page's heading row: the title with a caption under it, and controls on the right.
+private struct ImaginePageTitle<Trailing: View>: View {
+    let title: String
+    let detail: String
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Typo.title).foregroundStyle(Palette.ink)
+                Text(detail).font(Typo.caption).foregroundStyle(Palette.ink3)
+            }
+            Spacer(minLength: 12)
+            trailing
+        }
+    }
+}
+
+private struct ImagineSearchField: View {
+    @Binding var text: String
+    let prompt: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Palette.ink3)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(Typo.body).foregroundStyle(Palette.ink)
+            if !text.isEmpty {
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)) }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink3).help("Clear")
+            }
+        }
+        .padding(.horizontal, 10).frame(width: 240, height: 30)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+    }
+}
+
+private enum CardMetrics {
+    static let cover: CGFloat = 148
+    static let caption: CGFloat = 54
+}
+
+private struct ImagineNewTile: View {
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 10) {
+                Image(systemName: "plus").font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.onPastel)
+                    .frame(width: 40, height: 40).background(Circle().fill(Palette.lilac))
+                VStack(spacing: 2) {
+                    Text("New imagination").font(Typo.label).foregroundStyle(Palette.ink)
+                    Text("Describe a picture to start").font(Typo.caption).foregroundStyle(Palette.ink3)
+                }
+            }
+            .frame(maxWidth: .infinity).frame(height: CardMetrics.cover + CardMetrics.caption)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hovered ? Palette.surface : Palette.surface.opacity(0.5)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(hovered ? Palette.lilacStrong : Palette.hairline, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct ImagineChatCard: View {
+    @ObservedObject var model: ImagineModel
+    let chat: ImagineChat
+    @State private var hovered = false
+
+    private var images: [ImagineItem] { chat.items.filter { $0.status == .done && $0.image != nil }.reversed() }
+    private var busy: Bool { chat.items.contains { $0.status == .generating } }
+    private var selected: Bool { model.selected == chat.id }
+
+    var body: some View {
+        Button { model.open(chat.id) } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                cover
+                    .frame(maxWidth: .infinity).frame(height: CardMetrics.cover)
+                    .clipped()
+                    .overlay(alignment: .topTrailing) { badges.padding(8) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(chat.title).font(Typo.label).foregroundStyle(Palette.ink).lineLimit(1)
+                    Text(busy ? "Drawing…" : imagineSummary(chat)).font(Typo.caption).foregroundStyle(busy ? Palette.lilacStrong : Palette.ink3).lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, alignment: .leading).frame(height: CardMetrics.caption)
+            }
+            .background(Palette.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(selected ? Palette.lilacStrong : Palette.hairline, lineWidth: selected ? 1.5 : 1))
+            .shadow(color: Palette.onPastel.opacity(hovered ? 0.12 : 0), radius: 10, y: 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovered = h } }
+        .help(chat.title)
+        .contextMenu {
+            Button("Open") { model.open(chat.id) }
+            Button("Rename") { model.selected = chat.id; model.renaming = chat.id }
+            Divider()
+            Button("Delete imagination", role: .destructive) { model.delete(chat.id) }
+        }
+    }
+
+    /// The latest image large, with the two before it stacked beside it when there are three or more.
+    @ViewBuilder private var cover: some View {
+        if images.count >= 3 {
+            HStack(spacing: 2) {
+                thumb(images[0])
+                VStack(spacing: 2) { thumb(images[1]); thumb(images[2]) }.frame(width: 70)
+            }
+        } else if let first = images.first {
+            thumb(first)
+        } else if busy {
+            ImagineLoadingView(size: CGSize(width: 640, height: CardMetrics.cover), label: nil, framed: false)
+        } else {
+            ZStack {
+                LinearGradient(colors: [Palette.selection, Palette.sidebar], startPoint: .topLeading, endPoint: .bottomTrailing)
+                VStack(spacing: 6) {
+                    Image(systemName: "sparkles").font(.system(size: 20)).foregroundStyle(Palette.lilacStrong)
+                    Text("No images yet").font(Typo.caption).foregroundStyle(Palette.ink3)
+                }
+            }
+        }
+    }
+
+    private func thumb(_ item: ImagineItem) -> some View {
+        Color.clear.overlay { Thumbnail(path: ImagineStore.image(item.image ?? "").path, maxPixels: 520, fill: true) }.clipped()
+    }
+
+    @ViewBuilder private var badges: some View {
+        HStack(spacing: 4) {
+            if busy {
+                HStack(spacing: 4) { ProgressView().controlSize(.mini); Text("Drawing").font(.system(size: 10, weight: .semibold)) }
+                    .foregroundStyle(Palette.ink)
+                    .padding(.horizontal, 7).frame(height: 20).background(Capsule().fill(Palette.surface.opacity(0.92)))
+            }
+            if images.first?.gif == true {
+                Text("GIF").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Palette.onPastel)
+                    .padding(.horizontal, 6).frame(height: 18).background(Capsule().fill(Palette.butter))
+            }
         }
     }
 }
 
 private struct ImagineStart: View {
     @ObservedObject var model: ImagineModel
-    @EnvironmentObject var engine: EngineConnection
     var body: some View {
         VStack(spacing: 14) {
             ImagineLoadingView(size: CGSize(width: 220, height: 150), label: nil)
             Text("Imagine anything").font(Typo.largeTitle).foregroundStyle(Palette.ink)
             Text("Describe a picture and Nova draws it with Qwen-Image-2.1-Turbo, on this Mac. Pick a style and size, start from a reference, make a GIF, and brush over a part to change just that.")
                 .font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 500)
-            Button("New imagination") { model.newChat() }.buttonStyle(PrimaryButtonStyle(height: 30))
+            HStack(spacing: 8) {
+                Button("New imagination") { model.newChat() }.buttonStyle(PrimaryButtonStyle(height: 30))
+                if !model.chats.isEmpty {
+                    Button("All imaginations") { model.tab = .chats }.buttonStyle(SecondaryButtonStyle(height: 30))
+                }
+            }
         }
+        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .top) { Color.clear.frame(height: 40).contentShape(Rectangle()).gesture(WindowDragGesture()) }
     }
 }
 
@@ -99,9 +484,6 @@ private struct ImagineChatView: View {
     let chatID: UUID
     @EnvironmentObject var engine: EngineConnection
     @State private var draft = ""
-    @State private var showParams = false
-    @State private var editingTitle = false
-    @State private var title = ""
     @State private var editing: ImagineItem?
     @FocusState private var focused: Bool
 
@@ -110,8 +492,9 @@ private struct ImagineChatView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                header
-                if !engine.canGenerateImages || engine.state != .ready { banner.padding(.horizontal, 20).padding(.top, 12) }
+                if !engine.canGenerateImages || engine.state != .ready {
+                    banner.frame(maxWidth: 760).padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 2)
+                }
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 16) {
@@ -126,12 +509,13 @@ private struct ImagineChatView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, 24).padding(.vertical, 18)
                     }
+                    .onAppear { proxy.scrollTo("end", anchor: .bottom) }
                     .onChange(of: chat?.items.count) { _, _ in withAnimation { proxy.scrollTo("end", anchor: .bottom) } }
                 }
                 composer
             }
-            .frame(minWidth: 420, maxWidth: .infinity)
-            if showParams, let chat {
+            .frame(minWidth: 380, maxWidth: .infinity)
+            if model.showParams, let chat {
                 Rectangle().fill(Palette.hairline).frame(width: 1)
                 ImagineParamsPanel(model: model, chat: chat).frame(width: 290).background(Palette.sidebar)
                     .transition(.move(edge: .trailing))
@@ -143,42 +527,6 @@ private struct ImagineChatView: View {
             }
         }
         .onAppear { focused = true }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "photo.badge.plus").font(.system(size: 15)).foregroundStyle(Palette.lilacStrong)
-            if editingTitle {
-                TextField("Title", text: $title)
-                    .textFieldStyle(.plain).font(Typo.title).foregroundStyle(Palette.ink)
-                    .onSubmit(commitTitle)
-                    .onExitCommand { editingTitle = false }
-            } else {
-                Text(chat?.title ?? "").font(Typo.title).foregroundStyle(Palette.ink).lineLimit(1)
-                    .onTapGesture(count: 2) { startTitle() }
-            }
-            Button { editingTitle ? commitTitle() : startTitle() } label: { Image(systemName: editingTitle ? "checkmark" : "pencil").font(.system(size: 12)) }
-                .buttonStyle(.plain).foregroundStyle(Palette.ink2).help(editingTitle ? "Save title" : "Rename")
-            Spacer(minLength: 8)
-            if let p = chat?.params {
-                Text("\(p.styleTitle) · \(p.pixels.0)×\(p.pixels.1) · \(p.type.uppercased())").font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
-            }
-            HeaderIconButton(symbol: "gearshape", active: showParams, help: "Image settings: style, size, reference, PNG or GIF") {
-                withAnimation(.snappy(duration: 0.2)) { showParams.toggle() }
-            }
-        }
-        .padding(.horizontal, 20)
-        .frame(height: 52)
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-        .contentShape(Rectangle())
-        .gesture(WindowDragGesture())
-    }
-
-    private func startTitle() { title = chat?.title ?? ""; editingTitle = true }
-    private func commitTitle() {
-        let t = title.trimmingCharacters(in: .whitespaces)
-        if !t.isEmpty { model.update(chatID) { $0.title = t } }
-        editingTitle = false
     }
 
     private var banner: some View {
@@ -219,23 +567,43 @@ private struct ImagineChatView: View {
     private var ready: Bool { engine.state == .ready && engine.canGenerateImages && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private var composer: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             TextField(chat?.params.type == "gif" ? "Describe an animation…" : "Describe an image…", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain).font(Typo.body).foregroundStyle(Palette.ink).lineLimit(1...6).focused($focused)
                 .onSubmit(send)
                 .shiftReturnAddsLine($draft)
-            Button(action: send) {
-                Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(ready ? Palette.onPastel : Palette.ink3)
-                    .frame(width: 30, height: 30).background(Circle().fill(ready ? Palette.lilac : Palette.sidebar))
+            HStack(spacing: 8) {
+                // The current settings, one click from the panel that changes them.
+                if let p = chat?.params {
+                    Button { withAnimation(.snappy(duration: 0.2)) { model.showParams.toggle() } } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "slider.horizontal.3").font(.system(size: 10.5))
+                            Text(verbatim: "\(p.styleTitle) · \(p.pixels.0)×\(p.pixels.1) · \(p.type.uppercased())").font(Typo.caption).lineLimit(1)
+                            if p.reference != nil { Image(systemName: "photo").font(.system(size: 10)).help("Starts from a reference image") }
+                        }
+                        .foregroundStyle(model.showParams ? Palette.onPastel : Palette.ink2)
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(Capsule().fill(model.showParams ? Palette.lilac : Palette.sidebar))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Image settings: style, size, reference, PNG or GIF")
+                }
+                Spacer(minLength: 8)
+                Button(action: send) {
+                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(ready ? Palette.onPastel : Palette.ink3)
+                        .frame(width: 30, height: 30).background(Circle().fill(ready ? Palette.lilac : Palette.sidebar))
+                }
+                .buttonStyle(.plain).disabled(!ready)
+                .help("Draw it. The text model pauses for about a minute while the image is drawn.")
             }
-            .buttonStyle(.plain).disabled(!ready)
-            .help("Draw it. The text model pauses for about a minute while the image is drawn.")
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
-        .padding(.horizontal, 20).padding(.bottom, 16).padding(.top, 6)
-        .frame(maxWidth: 800)
+        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Palette.hairline))
+        .frame(maxWidth: 760)
+        .padding(.horizontal, 24).padding(.bottom, 16).padding(.top, 6)
+        .frame(maxWidth: .infinity)
     }
 
     private func send() {
@@ -337,6 +705,8 @@ enum ImageSaving {
 struct ImagineLoadingView: View {
     let size: CGSize
     let label: String?
+    /// Rounded corners and a hairline; off where the container already clips (an imagination's card).
+    var framed = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start = Date()
 
@@ -370,8 +740,8 @@ struct ImagineLoadingView: View {
             }
         }
         .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+        .clipShape(RoundedRectangle(cornerRadius: framed ? 14 : 0, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(framed ? Palette.hairline : .clear))
         .overlay(alignment: .bottomLeading) {
             if let label {
                 HStack(spacing: 6) {
@@ -380,7 +750,7 @@ struct ImagineLoadingView: View {
                         Text("\(label) \(Elapsed.text(tl.date.timeIntervalSince(start)))").font(Typo.caption.weight(.medium)).monospacedDigit()
                     }
                 }
-                .foregroundStyle(Palette.onPastel)
+                .foregroundStyle(Palette.ink)
                 .padding(.horizontal, 10).frame(height: 26)
                 .background(Capsule().fill(Palette.surface.opacity(0.9)))
                 .padding(10)
@@ -510,39 +880,47 @@ private struct ImagineParamsPanel: View {
 
 // MARK: Gallery
 
+/// Every image from every imagination, newest first; click one to see it large.
 private struct ImagineGallery: View {
     @ObservedObject var model: ImagineModel
     @State private var open: ImagineItem?
 
     var body: some View {
         let items = model.gallery
-        VStack(spacing: 0) {
-            WorkspaceChatHeader(title: "Images", status: "\(items.count) generated in Imagine") {
-                Image(systemName: "photo.on.rectangle.angled").font(.system(size: 15)).foregroundStyle(Palette.lilacStrong)
-            } trailing: {
-                if open != nil { Button("All images") { open = nil }.buttonStyle(SecondaryButtonStyle(height: 26)) }
-            }
-            if let open, let name = open.image, let entry = items.first(where: { $0.item.id == open.id }) {
-                VStack(spacing: 12) {
-                    ImageFileView(url: ImagineStore.image(name)).frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    Text(open.prompt).font(Typo.body).foregroundStyle(Palette.ink).lineLimit(3).multilineTextAlignment(.center)
-                    HStack {
-                        ShareLink(item: ImagineStore.image(name)) { Label("Share", systemImage: "square.and.arrow.up") }.buttonStyle(SecondaryButtonStyle(height: 28))
-                        Button { ImageSaving.save(ImagineStore.image(name)) } label: { Label("Download", systemImage: "arrow.down.circle") }.buttonStyle(SecondaryButtonStyle(height: 28))
-                        Button { model.selected = entry.chat.id; model.showGallery = false } label: { Label("Open chat", systemImage: "bubble.left") }.buttonStyle(PrimaryButtonStyle(height: 28))
-                    }
+        if let open, let name = open.image, let entry = items.first(where: { $0.item.id == open.id }) {
+            VStack(spacing: 12) {
+                HStack {
+                    Button { self.open = nil } label: { Label("All images", systemImage: "chevron.left") }
+                        .buttonStyle(SecondaryButtonStyle(height: 26))
+                    Spacer()
+                    Text("\(entry.chat.title) · \(shortAge(open.date))").font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
                 }
-                .padding(20)
-            } else if items.isEmpty {
-                Text("Images you generate collect here.").font(Typo.body).foregroundStyle(Palette.ink2).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
+                ImageFileView(url: ImagineStore.image(name)).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Text(open.prompt).font(Typo.body).foregroundStyle(Palette.ink).lineLimit(3).multilineTextAlignment(.center)
+                HStack {
+                    ShareLink(item: ImagineStore.image(name)) { Label("Share", systemImage: "square.and.arrow.up") }.buttonStyle(SecondaryButtonStyle(height: 28))
+                    Button { ImageSaving.save(ImagineStore.image(name)) } label: { Label("Download", systemImage: "arrow.down.circle") }.buttonStyle(SecondaryButtonStyle(height: 28))
+                    Button { model.open(entry.chat.id) } label: { Label("Open chat", systemImage: "bubble.left") }.buttonStyle(PrimaryButtonStyle(height: 28))
+                }
+            }
+            .padding(20)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    ImaginePageTitle(title: "Images", detail: items.isEmpty ? "Nothing yet" : "\(items.count) generated in Imagine") { EmptyView() }
+                    if items.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "photo.on.rectangle.angled").font(.system(size: 26)).foregroundStyle(Palette.lilacStrong)
+                            Text("Images you generate collect here.").font(Typo.body).foregroundStyle(Palette.ink2)
+                        }
+                        .frame(maxWidth: .infinity).padding(.top, 80)
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
                         ForEach(items, id: \.item.id) { e in
                             Button { open = e.item } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Thumbnail(path: ImagineStore.image(e.item.image ?? "").path, maxPixels: 500, fill: true)
+                                    Color.clear.overlay { Thumbnail(path: ImagineStore.image(e.item.image ?? "").path, maxPixels: 500, fill: true) }
                                         .frame(height: 150).frame(maxWidth: .infinity)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         .overlay(alignment: .topTrailing) {
@@ -560,10 +938,13 @@ private struct ImagineGallery: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .contextMenu { Button("Open chat") { model.open(e.chat.id) } }
                         }
                     }
-                    .padding(18)
                 }
+                .padding(.horizontal, 28).padding(.vertical, 22)
+                .frame(maxWidth: 1180)
+                .frame(maxWidth: .infinity)
             }
         }
     }

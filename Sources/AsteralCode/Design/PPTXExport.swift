@@ -11,10 +11,19 @@ enum PPTXExport {
         var boxes: [[String: Any]]
     }
 
-    static func export(_ design: DesignProject, to dest: URL) async -> Bool {
-        let frames = await DesignRenderer().pptxFrames(design)
+    /// `screenshots`: each slide is one full-bleed picture of the frame (exactly as on the canvas, text not editable).
+    static func export(_ design: DesignProject, to dest: URL, screenshots: Bool = false) async -> Bool {
+        let frames = screenshots ? await screenshotFrames(design) : await DesignRenderer().pptxFrames(design)
         guard !frames.isEmpty else { return false }
         return write(frames, title: design.title, kind: design.kind, to: dest)
+    }
+
+    static func screenshotFrames(_ design: DesignProject) async -> [Frame] {
+        await DesignRenderer().images(design).compactMap { _, img in
+            guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else { return nil }
+            return Frame(png: png, size: img.size, boxes: [])
+        }
     }
 
     /// EMU per CSS pixel: slides and posts use PowerPoint's 13.33-inch widescreen scale; pages use real A4.

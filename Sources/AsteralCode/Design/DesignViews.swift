@@ -10,9 +10,10 @@ struct DesignRootView: View {
     /// The width while its edge is being dragged (saved to settings when the drag ends).
     @State private var dragWidth: CGFloat?
 
-    /// The chat's automatic width: about 38% of the main area, 320–440, so the canvas always keeps the rest.
+    /// The chat's automatic width: about a quarter of the main area, 280–380, so the canvas gets most of the
+    /// window (chat on the left, canvas as the main surface).
     static func chatWidth(total: CGFloat) -> CGFloat {
-        max(320, min(440, total * 0.38))
+        max(280, min(380, total * 0.24))
     }
 
     /// How narrow or wide the chat may be dragged: the canvas always keeps at least 360 points.
@@ -33,16 +34,22 @@ struct DesignRootView: View {
         HStack(spacing: 0) {
             if let session = app.designSession {
                 ConversationView(session: session).id(session.id).frame(width: chatWidth).background(Palette.canvas).clipped()
-                PaneResizeHandle(width: chatWidth, range: range, paneOnLeft: true,
-                                 onDrag: { dragWidth = $0 },
-                                 onEnd: { app.settings.designChatWidth = Double($0); dragWidth = nil },
-                                 onReset: { app.settings.designChatWidth = 0; dragWidth = nil })
+                // The divider starts under the top bar, so the chat's title and the canvas toolbar read as one bar.
+                VStack(spacing: 0) {
+                    Palette.canvas.frame(width: 1, height: 51)
+                    Palette.hairline.frame(width: 1, height: 1)
+                    PaneResizeHandle(width: chatWidth, range: range, paneOnLeft: true,
+                                     onDrag: { dragWidth = $0 },
+                                     onEnd: { app.settings.designChatWidth = Double($0); dragWidth = nil },
+                                     onReset: { app.settings.designChatWidth = 0; dragWidth = nil })
+                }
+                .zIndex(1)
             }
             Group {
                 if let d = app.openDesign, let session = app.designSession {
                     DesignCanvas(design: d, session: session).id(d.id)
                 } else if let s = app.openSystem {
-                    SystemCanvas(system: s, session: app.designSession)
+                    DesignSystemPage(system: s, session: app.designSession).id(s.id)
                 } else {
                     DesignWelcome()
                 }
@@ -54,55 +61,25 @@ struct DesignRootView: View {
     }
 }
 
+/// No design open: the Design home (DesignHome.swift).
 private struct DesignWelcome: View {
-    @EnvironmentObject var app: CodeApp
-    var body: some View {
-        VStack(spacing: 14) {
-            PetView(mood: .ready, size: 110)
-            Text("Design with Nova").font(Typo.largeTitle).foregroundStyle(Palette.ink)
-            Text("Describe a prototype, deck, one-pager, landing page, wireframe or social post. Nova builds it on a live canvas, checks how it looks, and refines it with you.")
-                .font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 460)
-            HStack {
-                Button("New design") { app.showNewDesign = true }.buttonStyle(PrimaryButtonStyle(height: 30))
-                Button("New design system") { app.showNewSystem = true }.buttonStyle(SecondaryButtonStyle(height: 30))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
+    var body: some View { DesignHomeView() }
 }
 
-/// Suggestions in an empty design or design-system chat.
+/// An empty design or design-system chat: one calm line about what happens next.
 struct DesignEmptyChat: View {
     @ObservedObject var session: AgentSession
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(session.record.purpose == "design-system" ? "Building the design system…" : "What should we design?")
-                .font(Typo.title).foregroundStyle(Palette.ink)
-            if let kind = session.design?.design.kind {
-                ForEach(Self.ideas(kind), id: \.self) { idea in
-                    Button { session.send(idea) } label: {
-                        Text(idea).font(Typo.body).foregroundStyle(Palette.ink).multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Palette.surface))
-                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.hairline))
-                    }
-                    .buttonStyle(.plain)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            if session.record.purpose == "design-system" {
+                Text("Building the design system…").font(Typo.title).foregroundStyle(Palette.ink)
+            } else if let kind = session.design?.design.kind {
+                Text("What should we make?").font(Typo.title).foregroundStyle(Palette.ink)
+                Text("Describe the \(kind.title.lowercased()) below, or attach a mockup, a document or a site to match. Nova builds it on the canvas and refines it with you.")
+                    .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.top, 30)
-    }
-
-    static func ideas(_ kind: DesignKind) -> [String] {
-        switch kind {
-        case .slides: return ["A 10-slide pitch deck for a local-first AI coding app", "A quarterly business review: results, wins, risks and next quarter's goals"]
-        case .prototype: return ["A mobile onboarding flow with 4 screens and a progress indicator", "A settings screen for a note-taking app with account, sync and appearance tabs"]
-        case .onepager: return ["A one-page product brief for a new feature, with problem, solution, metrics and timeline", "A case study one-pager with a customer quote and three key results"]
-        case .landing: return ["A landing page for a privacy-focused calendar app", "A launch page for a developer tool with pricing and FAQ"]
-        case .wireframe: return ["Wireframe a dashboard for tracking support tickets", "Wireframe a checkout flow: cart, shipping, payment, confirmation"]
-        case .social: return ["Three launch announcement posts in a consistent style", "A quote card and a stats card for LinkedIn"]
-        case .motion: return ["A 12-second launch video for a privacy-first notes app: hook, three features, logo", "A kinetic-typography quote animation with a calm, elegant feel"]
-        }
+        .padding(.top, 24)
     }
 }
 
@@ -114,6 +91,8 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
     enum Mode: String { case view, comment, edit }
 
     let webView: WKWebView
+    /// Draw on the design (pins, pen, boxes, notes) and send the marked-up picture to Nova, like Preview's Annotate.
+    let annotator = PageAnnotator()
     @Published var errors: [String] = []
     var mode: Mode = .view
     var pins: [DesignComment] = []
@@ -122,7 +101,17 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
     /// cache is being cleared); the page re-applies mode, pins and tweaks itself when it's ready.
     @Published private(set) var loaded = false
     var onSelect: ((Int, String, String) -> Void)?
+    /// Where the last element picked for a comment sits in the web view, in points (for the floating comment card).
+    private(set) var selectedRect: CGRect = .zero
+    /// Frame layouts (slides, pages, posts, video): the zoom of the frames, nil to fit the width.
+    private(set) var frameZoom: Double?
+    /// The page the canvas shows (prototypes can link to other pages of the folder) and its history.
+    @Published private(set) var pageName = "index.html"
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward = false
     var onText: ((Int, String, String, String, String, Int) -> Void)?
+    /// The Edit tool's messages from the page (pick, deselect, editing, ready), for the CanvasEditor.
+    var onEditMessage: (([String: Any]) -> Void)?
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -136,6 +125,7 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
         config.userContentController.addScriptMessageHandler(DesignAIBridge(), contentWorld: .page, name: "asteralAI")
         // Live updates while Nova edits: patch the page in place instead of reloading it.
         config.userContentController.addUserScript(WKUserScript(source: LivePreview.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        annotator.attach(to: config.userContentController, webView: webView)
         webView.navigationDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
         // Designs render as authored, not in the Mac's dark mode, so the canvas matches exports.
@@ -156,6 +146,37 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
     }
 
     func setMode(_ m: Mode) { mode = m; js("window.__asteralCanvas && __asteralCanvas.setMode('\(m.rawValue)')") }
+
+    /// Zooms the frames of a frame layout (nil fits them to the width); scrolling pages zoom the whole page.
+    func setZoom(_ z: Double?, frames: Bool) {
+        if frames {
+            frameZoom = z
+            webView.pageZoom = 1
+            js("window.__asteralCanvas && __asteralCanvas.setZoom(\(z.map { String($0) } ?? "null"))")
+        } else {
+            pageUserZoom = z ?? 1
+            webView.pageZoom = pageUserZoom * pageFit
+        }
+    }
+
+    /// A page previewed at a device width wider than the canvas (Desktop · 1440 in a narrow window) is laid out at
+    /// that width and scaled down to fit, so the frame and the floating cards stay inside the window.
+    private var pageUserZoom: Double = 1
+    private var pageFit: Double = 1
+    func setPageFit(_ f: Double) {
+        guard abs(f - pageFit) > 0.001 else { return }
+        pageFit = f
+        webView.pageZoom = pageUserZoom * pageFit
+    }
+
+    func goBack() { webView.goBack() }
+    func goForward() { webView.goForward() }
+
+    private func updateHistory() {
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+        pageName = webView.url?.lastPathComponent ?? "index.html"
+    }
 
     /// Shown while a file is still being written (the canvas renders its last complete state).
     @Published private(set) var updating = false
@@ -250,13 +271,16 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
         js("window.__asteralCanvas ? __asteralCanvas.setVar('\(n)', '\(v)') : document.documentElement.style.setProperty('\(n)', '\(v)')")
     }
 
+    /// Runs a script in the loaded page (skipped before the first load finishes).
+    func run(_ code: String) { js(code) }
+
     private func js(_ code: String) {
         guard loaded else { return }
         webView.evaluateJavaScript(code, completionHandler: nil)
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor in self.loaded = true }
+        Task { @MainActor in self.loaded = true; self.updateHistory(); self.annotator.pageDidLoad() }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -269,9 +293,16 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
         case "ready":
             // Re-apply state after every reload.
             setMode(mode)
+            if frameZoom != nil { js("__asteralCanvas.setZoom(\(frameZoom!))") }
             showPins(pins)
             for (k, v) in liveVars { setVar(k, v) }
+            onEditMessage?(body)
+        case "pick", "deselect", "editing":
+            onEditMessage?(body)
         case "select":
+            let z = webView.pageZoom
+            selectedRect = CGRect(x: (body["x"] as? Double ?? 0) * z, y: (body["y"] as? Double ?? 0) * z,
+                                  width: (body["w"] as? Double ?? 0) * z, height: (body["h"] as? Double ?? 0) * z)
             onSelect?(body["frame"] as? Int ?? 0, body["path"] as? String ?? "", body["label"] as? String ?? "")
         case "text":
             onText?(body["frame"] as? Int ?? 0, body["path"] as? String ?? "", body["label"] as? String ?? "",
@@ -288,6 +319,11 @@ struct DesignCanvas: View {
     @EnvironmentObject var engine: EngineConnection
     @StateObject private var canvas = CanvasModel()
     @State private var width: CGFloat? = nil
+    /// The canvas zoom: nil fits frames to the width (scrolling pages: actual size).
+    @State private var zoom: Double? = nil
+    @State private var stageSize: CGSize = .zero
+    /// How much a page wider than the canvas is scaled down (1 when it fits).
+    @State private var pageFit: Double = 1
     @State private var exporting = false
     @State private var exportNote: String?
     @State private var exportProgress: String?
@@ -298,65 +334,81 @@ struct DesignCanvas: View {
     @State private var panel: Panel? = nil
     @State private var comments: [DesignComment] = []
     @State private var draft: DesignComment?
+    @State private var draftRect: CGRect = .zero
     @State private var tweaks: [DesignTweak] = []
     @State private var tweaksDirty = false
+    @State private var tweakRequest = ""
     @State private var showHandoff = false
-    /// The side panel's width while its edge is being dragged.
-    @State private var panelDrag: CGFloat?
-    private var panelWidth: CGFloat {
-        (panelDrag ?? CGFloat(app.settings.designPanelWidth)).clamped(to: PaneResizeHandle.sidePanelRange)
-    }
+    @State private var shareAnchor = ViewRef()
+    /// The Edit tool (selection, edits.css) and the saved versions of Nova's edit passes.
+    @StateObject private var editor = CanvasEditor()
+    @State private var history = DesignHistory.Manifest()
+    /// Open comments left out of the next "Send to Nova".
+    @State private var unchecked: Set<UUID> = []
 
     enum Panel { case comments, tweaks, tokens }
     @State private var tokenIssues: [TokenLint.Issue] = []
     private var system: DesignSystem? { app.systems.first { $0.id == design.systemID } }
+
+    /// Draw → Send: the marked-up picture (when the model can see) and a description of each mark go into the box.
+    private func sendDrawing() {
+        let page = design.title
+        Task {
+            guard let r = await canvas.annotator.collect(page: page) else { return }
+            if let img = r.image, engine.supportsImages { session.attachments.append(img) }
+            session.draft = r.text + session.draft
+            canvas.annotator.stop()
+        }
+    }
 
     private func refreshTokens() {
         guard let system, let tokens = DesignTokens.sync(system.folder) else { tokenIssues = []; return }
         tokenIssues = TokenLint.scan(folder: design.folder, tokens: tokens)
     }
 
-    /// Snapshots can open a panel directly.
+    /// Snapshots can open a panel, a tool mode and a comment draft directly.
     static var initialPanel: Panel?
+    static var initialMode: CanvasModel.Mode = .view
+    static var initialDraft: (DesignComment, CGRect)?
+    static var initialPick: CanvasPick?
+    /// Snapshots can open a page at a device width (Desktop 1440, Tablet 834, Mobile 390).
+    static var initialWidth: CGFloat?
+
+    private var isFrames: Bool { !design.kind.isScrollingPage }
 
     var body: some View {
         VStack(spacing: 0) {
             toolbar
-            if let note = exportNote { Banner(text: note, kind: .ready, dismiss: { exportNote = nil }).padding(10) }
             if !engine.supportsImages && engine.state == .ready {
                 Banner(text: "Vision is off in Asteral, so Nova checks layout by inspection only. Turn on Vision input in Asteral's settings for screenshot reviews.", dismiss: nil)
                     .padding(.horizontal, 10).padding(.top, 8)
             }
-            HStack(spacing: 0) {
-                ZStack(alignment: .top) {
-                    Palette.sidebar
-                    CanvasWebView(webView: canvas.webView)
-                        .frame(width: width)
-                        .frame(maxWidth: .infinity)
-                        .background(width == nil ? Color.clear : Palette.surface)
-                        .shadow(color: width == nil ? .clear : .black.opacity(0.1), radius: 12)
-                        .padding(width == nil ? 0 : 16)
-                    if mode != .view {
-                        Text(mode == .comment ? "Click an element to comment on it" : "Click text to edit it · ⏎ to save · esc to cancel")
-                            .font(Typo.caption.weight(.medium)).foregroundStyle(Palette.onPastel)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(Capsule().fill(Palette.lilac)).padding(.top, 10)
-                    }
+            pageBar
+            ZStack(alignment: .topTrailing) {
+                stage
+                if mode == .edit, let pick = editor.pick {
+                    // The inspector sits on the side away from the element, so it never covers it.
+                    EditInspector(editor: editor, pick: pick)
+                        .frame(maxHeight: max(200, stageSize.height - 24), alignment: .top)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: pick.rect.midX > stageSize.width * 0.55 ? .topLeading : .topTrailing)
+                        .transition(.opacity)
+                } else if let panel {
+                    floatingPanel(panel)
+                        .frame(maxHeight: max(160, stageSize.height - 24), alignment: .top)
+                        .padding(12)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                if let panel {
-                    PaneResizeHandle(width: panelWidth, range: PaneResizeHandle.sidePanelRange, paneOnLeft: false,
-                                     onDrag: { panelDrag = $0 },
-                                     onEnd: { app.settings.designPanelWidth = Double($0); panelDrag = nil },
-                                     onReset: { app.settings.designPanelWidth = 280; panelDrag = nil })
-                    Group {
-                        switch panel {
-                        case .comments: commentsPanel
-                        case .tweaks: tweaksPanel
-                        case .tokens: CanvasTokensPanel(design: design, issues: tokenIssues, session: session)
-                        }
-                    }
-                    .frame(width: panelWidth).background(Palette.surface)
+            }
+            .background(Palette.sidebar)
+            .animation(.easeOut(duration: 0.16), value: panel)
+            .animation(.easeOut(duration: 0.12), value: editor.pick == nil)
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    if (mode == .edit && editor.pick == nil) || (mode == .comment && panel != .comments && draft == nil) { modeHint }
+                    if let note = exportNote { toast(note) }
                 }
+                .padding(.bottom, 14)
             }
             if !canvas.errors.isEmpty {
                 HStack(spacing: 8) {
@@ -370,14 +422,32 @@ struct DesignCanvas: View {
                 .padding(.horizontal, 14).frame(height: 32).background(Palette.rose.opacity(0.35))
             }
         }
+        .onChange(of: mode) { _, m in canvas.setMode(m); if m != .edit { editor.pick = nil }; if m != .view { canvas.annotator.stop() } }
+        .onChange(of: editor.pick) { _, p in if p != nil { panel = nil } }
+        .onChange(of: panel) { _, p in if p != nil, editor.pick != nil { editor.deselect() } }
+        .modifier(CanvasUndoKeys(webView: canvas.webView, isTyping: { editor.textEditing },
+                                 undo: { if mode == .edit, editor.pick != nil, editor.canUndo { editor.undo() } else { restoreVersion(forward: false) } },
+                                 redo: { restoreVersion(forward: true) }))
         .onAppear {
             if let p = Self.initialPanel { panel = p }
+            if let w = Self.initialWidth { width = w }
+            mode = Self.initialMode
+            canvas.setMode(mode)
+            if let initial = Self.initialDraft { draft = initial.0; draftRect = initial.1 }
+            editor.attach(canvas: canvas, design: design, session: session)
+            editor.pick = Self.initialPick
+            canvas.onEditMessage = { [weak editor] body in
+                // Snapshots keep their initial selection when the page reports it's ready.
+                if Self.initialPick != nil, body["type"] as? String == "ready" { return }
+                editor?.handle(body)
+            }
+            history = DesignHistory.manifest(design)
             comments = DesignEditing.loadComments(design)
             tweaks = DesignEditing.loadTweaks(design)
             canvas.pins = comments
             canvas.onSelect = { frame, path, label in
+                draftRect = canvas.selectedRect
                 draft = DesignComment(frame: frame, path: path, label: label, text: "")
-                panel = .comments
             }
             canvas.onText = { frame, path, label, old, new, occurrence in applyText(frame: frame, path: path, label: label, old: old, new: new, occurrence: occurrence) }
             canvas.load(design)
@@ -394,35 +464,172 @@ struct DesignCanvas: View {
             if !tweaksDirty { tweaks = DesignEditing.loadTweaks(design); canvas.liveVars = [:] }
             // Each successful write or edit updates the canvas in place, right away.
             reload?.cancel()
-            if let file = session.lastWrite, file.path.hasPrefix(design.folder.path) { canvas.apply(file, design: design) }
+            if let file = session.lastWrite, file.lastPathComponent == "edits.css", file.path.hasPrefix(design.folder.path) { editor.reload() }
+            else if let file = session.lastWrite, file.path.hasPrefix(design.folder.path) { canvas.apply(file, design: design) }
             else { reload = Task { try? await Task.sleep(nanoseconds: 250_000_000); if !Task.isCancelled { canvas.load(design) } } }
         }
         .sheet(isPresented: $showHandoff) { HandoffSheet(design: design) }
         .onChange(of: session.running) { _, running in
+            history = DesignHistory.manifest(design)
             // Comments that were sent are resolved once Nova finishes the turn.
             if !running, comments.contains(where: { $0.status == .sent }) { updateComments { c in if c.status == .sent { c.status = .resolved } } }
         }
     }
 
+    /// The design itself. The floating comment card sits in the web view's own coordinates, beside the element.
+    private var stage: some View {
+        GeometryReader { geo in
+            // Never wider than the canvas: a wider device width is scaled down (see CanvasModel.setPageFit).
+            let shown = width.map { min($0, max(200, geo.size.width - 32)) }
+            CanvasWebView(webView: canvas.webView)
+                .overlay { draftLayer }
+                .frame(width: shown)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) { DrawBar(annotator: canvas.annotator, onSend: sendDrawing).padding(.bottom, 18) }
+                .background(width == nil ? Color.clear : Palette.surface)
+                .shadow(color: width == nil ? .clear : .black.opacity(0.1), radius: 12)
+                .padding(width == nil ? 0 : 16)
+                .onChange(of: shown, initial: true) { _, s in
+                    let f: Double = if let w = width, let s { Double(s / w) } else { 1 }
+                    pageFit = f
+                    canvas.setPageFit(f)
+                }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { stageSize = $0 }
+    }
+
+    private var modeHint: some View {
+        HStack(spacing: 6) {
+            Image(systemName: mode == .comment ? "text.bubble" : "slider.horizontal.below.square.and.square.filled")
+            Text(mode == .comment ? "Click an element to comment on it" : "Click an element to style it · double-click text to edit it")
+            Button { mode = .view } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                .buttonStyle(.plain).help("Done")
+        }
+        .font(Typo.caption.weight(.medium)).foregroundStyle(Palette.canvas)
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(Capsule().fill(Palette.ink.opacity(0.88))).shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+    }
+
+    private func toast(_ note: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle").foregroundStyle(Palette.aquaInk)
+            Text(note).font(Typo.caption).foregroundStyle(Palette.ink).lineLimit(2)
+            Button { exportNote = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                .buttonStyle(.plain).foregroundStyle(Palette.ink3)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .background(Capsule().fill(Palette.surface)).overlay(Capsule().strokeBorder(Palette.hairline))
+        .shadow(color: .black.opacity(0.1), radius: 10, y: 3)
+        .frame(maxWidth: 560)
+    }
+
     // MARK: Toolbar
 
-    /// Three levels so the toolbar always fits the canvas: full, icons only, and a minimal row with a "⋯" menu.
+    /// The canvas half of the workspace's one top bar (the title sits over the chat): Tweaks and the Comment and
+    /// Edit tools on the left; zoom, Present, Share and Export (the one dark button) on the right. Three levels so it
+    /// always fits: labelled, icons, and a minimal row whose "⋯" menu holds the rest.
     private var toolbar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: design.kind.symbol).foregroundStyle(Palette.ink2)
-            // The title keeps about 120 points; the controls compact before it disappears.
-            Text(design.title).font(Typo.title).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.tail)
-                .frame(minWidth: 60, idealWidth: 120, alignment: .leading).layoutPriority(1)
-            Spacer(minLength: 8)
-            ViewThatFits(in: .horizontal) {
-                controls(level: 0)
-                controls(level: 1)
-                controls(level: 2)
-            }
+        ViewThatFits(in: .horizontal) {
+            toolbarRow(0)
+            toolbarRow(1)
+            toolbarRow(2)
         }
-        .padding(.horizontal, 16).frame(height: 52)
+        .padding(.horizontal, 12).frame(height: 52)
+        .background(Palette.canvas)
         .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
         .contentShape(Rectangle()).gesture(WindowDragGesture())
+    }
+
+    private func toolbarRow(_ level: Int) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                TweaksSwitch(on: Binding(get: { panel == .tweaks }, set: { panel = $0 ? .tweaks : nil }))
+                ToolbarDivider()
+                ModePill(title: "Comment", symbol: "text.bubble", on: mode == .comment,
+                         badge: comments.filter { $0.status == .open }.count, showTitle: level == 0) {
+                    if mode == .comment { mode = .view; if panel == .comments { panel = nil } } else { mode = .comment; panel = .comments }
+                }
+                .help("Comment: click an element to pin feedback for Nova")
+                ModePill(title: "Edit", symbol: "slider.horizontal.below.square.and.square.filled", on: mode == .edit, badge: 0, showTitle: level == 0) {
+                    mode = mode == .edit ? .view : .edit
+                    if mode == .edit, panel == .comments { panel = nil }
+                }
+                .help("Edit: click an element to change its color, type, spacing or position; double-click text to edit it")
+                DrawPill(annotator: canvas.annotator, showTitle: level == 0) {
+                    if !canvas.annotator.active { mode = .view; if panel == .comments { panel = nil } }
+                    canvas.annotator.toggle()
+                }
+            }
+            .fixedSize()
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                if level < 2 {
+                    Menu { zoomItems } label: {
+                        HStack(spacing: 4) {
+                            Text("\(zoomPercent)%").font(Typo.caption.weight(.medium)).monospacedDigit()
+                            Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold))
+                        }
+                        .foregroundStyle(Palette.ink2).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("Zoom")
+                    if isFrames { presentMenu }
+                }
+                moreMenu(level: level)
+                ToolbarDivider()
+                Button { share() } label: {
+                    if level == 0 { Label("Share", systemImage: "square.and.arrow.up") } else { Image(systemName: "square.and.arrow.up") }
+                }
+                .buttonStyle(QuietToolbarButtonStyle()).fixedSize()
+                .background(ViewGrabber(ref: shareAnchor))
+                .help("Share a self-contained HTML copy (AirDrop, Mail, Messages…)")
+                Menu { exportItems } label: {
+                    Text(exporting ? (exportProgress ?? "Exporting…") : "Export")
+                }
+                .menuStyle(.button).buttonStyle(InkButtonStyle()).menuIndicator(.hidden).fixedSize().disabled(exporting)
+                .help("Export: ZIP, PDF, PowerPoint, HTML, images or video, or hand off to Asteral Code")
+            }
+            .fixedSize()
+        }
+    }
+
+    /// Slides, pages and posts can be presented with speaker notes; motion plays on its own.
+    private var hasSpeakerNotes: Bool { isFrames && design.kind != .motion }
+
+    @ViewBuilder private var presentMenu: some View {
+        let icon = Image(systemName: "play.rectangle").font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Palette.ink2).frame(width: 28, height: 28).contentShape(Rectangle())
+        if hasSpeakerNotes {
+            Menu {
+                Button("Present") { Presenter.present(design) }
+                Button("Present with speaker notes") { Presenter.present(design, notes: true) }
+            } label: { icon }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .help("Present full screen, or with speaker notes in a second window (esc to leave)")
+        } else {
+            Button { Presenter.present(design) } label: { icon }
+                .buttonStyle(.plain).help("Present full screen (esc to leave)")
+        }
+    }
+
+    /// Undo (or redo) a whole edit pass by Nova: restores the design folder saved before that message.
+    private func restoreVersion(forward: Bool) {
+        guard !session.running else { showNote("Wait for Nova to finish, then undo."); return }
+        guard let note = forward ? DesignHistory.redo(design) : DesignHistory.undo(design) else { return }
+        history = DesignHistory.manifest(design)
+        tweaks = DesignEditing.loadTweaks(design); tweaksDirty = false; canvas.liveVars = [:]
+        editor.pick = nil
+        editor.reload()
+        canvas.load(design)
+        refreshTokens()
+        session.attachContext("(Note: the user restored the design's files: \(note). Read the files again before editing them.)")
+        showNote(note)
+    }
+
+    /// A short note at the bottom of the canvas that goes away by itself.
+    private func showNote(_ note: String) {
+        exportNote = note
+        Task { try? await Task.sleep(nanoseconds: 4_000_000_000); if exportNote == note { exportNote = nil } }
     }
 
     private var lookAndFixPrompt: String {
@@ -432,167 +639,274 @@ struct DesignCanvas: View {
         return engine.supportsImages ? "Look at the design and fix anything that's off." : "Inspect the design and fix any layout issues."
     }
 
-    @ViewBuilder private func controls(level: Int) -> some View {
-        HStack(spacing: level == 0 ? 10 : 8) {
-            Picker("", selection: $mode) {
-                Image(systemName: "cursorarrow").tag(CanvasModel.Mode.view).help("Interact")
-                Image(systemName: "text.bubble").tag(CanvasModel.Mode.comment).help("Comment on elements")
-                Image(systemName: "character.cursor.ibeam").tag(CanvasModel.Mode.edit).help("Edit text directly")
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: level == 0 ? 120 : 100)
-            .onChange(of: mode) { _, m in canvas.setMode(m) }
-            panelButton(.comments, "text.bubble", comments.filter { $0.status == .open }.count)
-            panelButton(.tweaks, "slider.horizontal.3", tweaks.count)
-            if system?.structuredTokens != nil { panelButton(.tokens, "swatchpalette", tokenIssues.count) }
-            if level < 2 {
-                if design.kind.isScrollingPage {
-                    if level == 0 {
-                        Picker("", selection: $width) {
-                            Text("Fit").tag(CGFloat?.none)
-                            Image(systemName: "desktopcomputer").tag(CGFloat?.some(1440))
-                            Image(systemName: "ipad").tag(CGFloat?.some(834))
-                            Image(systemName: "iphone").tag(CGFloat?.some(390))
-                        }
-                        .pickerStyle(.segmented).labelsHidden().frame(width: 170)
-                    } else {
-                        Menu { widthItems } label: { Image(systemName: widthSymbol) }
-                            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(Palette.ink2).fixedSize()
-                            .help("Preview width")
-                    }
-                }
-                Button { canvas.load(design) } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Reload")
-                if !design.kind.isScrollingPage {
-                    Button { Presenter.present(design) } label: { Image(systemName: "play.rectangle") }.buttonStyle(SecondaryButtonStyle(height: 28)).help("Present")
-                }
-                Button { session.send(lookAndFixPrompt) } label: {
-                    if level == 0 { Label("Look & fix", systemImage: "eye") } else { Image(systemName: "eye") }
-                }
-                .buttonStyle(SecondaryButtonStyle(height: 28)).fixedSize().disabled(session.running || engine.state != .ready)
-                .help(engine.supportsImages ? "Look & fix: Nova renders the design, looks at it and fixes what's off" : "Look & fix (turn on Vision input in Asteral so Nova can see screenshots)")
-                Menu { exportItems } label: {
-                    if level == 0 { Label(exporting ? (exportProgress ?? "Exporting…") : "Export", systemImage: "square.and.arrow.up") } else { Image(systemName: "square.and.arrow.up") }
-                }
-                .menuStyle(.button).buttonStyle(PrimaryButtonStyle(height: 28)).fixedSize().disabled(exporting).help("Export")
-            } else {
-                Menu {
-                    if design.kind.isScrollingPage { Section("Preview width") { widthItems } }
-                    Button("Reload") { canvas.load(design) }
-                    if !design.kind.isScrollingPage { Button("Present") { Presenter.present(design) } }
-                    Button("Look & fix") { session.send(lookAndFixPrompt) }.disabled(session.running || engine.state != .ready)
-                    Divider()
-                    Menu("Export") { exportItems }
-                } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(Palette.ink2).fixedSize()
-                    .help("More")
-            }
+    private var zoomPercent: Int {
+        if design.kind.isScrollingPage { return Int(((zoom ?? 1) * pageFit * 100).rounded()) }
+        if let z = zoom { return Int((z * 100).rounded()) }
+        let avail = max(200, stageSize.width - 48)
+        return Int((min(1, avail / CGFloat(design.kind.frameSize.0)) * 100).rounded())
+    }
+
+    @ViewBuilder private var zoomItems: some View {
+        Button(isFrames ? "Fit to width" : "Actual size") { setZoom(nil) }
+        Divider()
+        ForEach([0.5, 0.75, 1.0, 1.5, 2.0], id: \.self) { z in
+            Button("\(Int(z * 100))%") { setZoom(z) }
         }
-        .fixedSize()
+    }
+
+    private func setZoom(_ z: Double?) {
+        zoom = z
+        canvas.setZoom(z, frames: isFrames)
+    }
+
+    private func moreMenu(level: Int) -> some View {
+        Menu {
+            Button(history.undoPrompt.map { "Undo ‘\(DesignHistory.short($0))’" } ?? "Undo Nova's last edit") { restoreVersion(forward: false) }
+                .disabled(!history.canUndo || session.running)
+            Button("Redo") { restoreVersion(forward: true) }.disabled(!history.canRedo || session.running)
+            Divider()
+            Button("Look & fix") { session.send(lookAndFixPrompt) }.disabled(session.running || engine.state != .ready)
+            if isFrames {
+                Button("Present") { Presenter.present(design) }
+                if hasSpeakerNotes { Button("Present with speaker notes") { Presenter.present(design, notes: true) } }
+            }
+            if level == 2 { Section("Zoom") { zoomItems } }
+            if design.kind.isScrollingPage { Section("Preview width") { widthItems } }
+            Divider()
+            Button(panel == .comments ? "Hide comments" : "Show comments" + (comments.isEmpty ? "" : " (\(comments.count))")) {
+                panel = panel == .comments ? nil : .comments
+            }
+            if system?.structuredTokens != nil {
+                Button(panel == .tokens ? "Hide design tokens" : "Design tokens" + (tokenIssues.isEmpty ? "" : " (\(tokenIssues.count) to fix)")) {
+                    panel = panel == .tokens ? nil : .tokens
+                }
+            }
+            Divider()
+            Button("Reload canvas") { canvas.load(design) }
+            Button("Open in browser") { NSWorkspace.shared.open(design.entry) }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([design.entry]) }
+            Divider()
+            Button("Duplicate") { app.duplicate(design: design, open: true) }
+            Button("Duplicate as template") { app.saveAsTemplate(design) }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink2)
+                .frame(width: 28, height: 28).contentShape(Rectangle())
+                .overlay(alignment: .topTrailing) {
+                    // Token values that bypass the design system: a quiet dot, the list is in the menu.
+                    if !tokenIssues.isEmpty { Circle().fill(Palette.lilacStrong).frame(width: 6, height: 6).padding(5) }
+                }
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help("More: undo and redo Nova's edits (⌘Z, ⇧⌘Z), Look & fix, preview width, comments, tokens, reload, open")
     }
 
     @ViewBuilder private var widthItems: some View {
         Button("Fit") { width = nil }
         Button("Desktop (1440)") { width = 1440 }
         Button("Tablet (834)") { width = 834 }
-        Button("Phone (390)") { width = 390 }
-    }
-
-    private var widthSymbol: String {
-        switch width { case 1440?: return "desktopcomputer"; case 834?: return "ipad"; case 390?: return "iphone"; default: return "arrow.left.and.right" }
+        Button("Mobile (390)") { width = 390 }
     }
 
     @ViewBuilder private var exportItems: some View {
-        Button("Build in code…") { showHandoff = true }
-        Divider()
+        Button("Download project as .zip…") { export(.zip) }
+        if design.kind != .motion {
+            Button("Export as PDF…") { export(.pdf) }
+            if design.kind.frameSelector != nil {
+                Button("Export as PPTX (editable)…") { export(.pptx) }
+                    .help("Each slide's design as a picture, with every piece of text as a real, editable text box")
+                Button("Export as PPTX (screenshots)…") { export(.pptxImages) }
+                    .help("Each slide as one full-bleed picture: looks exactly like the canvas, text isn't editable")
+            }
+        }
+        Button("Export as standalone HTML…") { export(.html) }
         if design.kind == .motion {
             Section("Video") {
                 ForEach(MotionExport.Codec.allCases) { c in Button(c.title + "…") { exportVideo(c) } }
-                Toggle("Motion blur (about 5× slower)", isOn: $motionBlur)
+                Toggle("Motion blur (about 5× slower; keep off for pixel art)", isOn: $motionBlur)
             }
-            Divider()
-            Button("Save as motion reference") {
-                exportNote = MotionLibrary.save(design) != nil
-                    ? "Saved to your motion library. Nova uses saved pieces as a reference for timing and motion language."
-                    : "Nothing to save yet."
-            }
-            Divider()
             Button("Poster frame (PNG)…") { export(.png) }
         } else {
-        Button("PDF…") { export(.pdf) }
-        if design.kind.frameSelector != nil { Button("PowerPoint (.pptx)…") { export(.pptx) } }
-        Button("PNG images…") { export(.png) }
+            Button("Export as PNG images…") { export(.png) }
         }
-        Button("Standalone HTML…") { export(.html) }
-        Button("ZIP of the folder…") { export(.zip) }
         Divider()
-        Button("Open in browser") { NSWorkspace.shared.open(design.entry) }
-        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([design.entry]) }
+        Button("Hand off to Asteral Code…") { showHandoff = true }
     }
 
-    private func panelButton(_ p: Panel, _ symbol: String, _ count: Int) -> some View {
-        Button { panel = panel == p ? nil : p } label: {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                if count > 0 { Text("\(count)").font(Typo.caption.weight(.semibold)).monospacedDigit() }
+    /// Shares a self-contained HTML copy of the design through the macOS share menu.
+    private func share() {
+        let dir = CodePaths.dir(CodePaths.data.appendingPathComponent("share", isDirectory: true))
+        let url = dir.appendingPathComponent(design.title.safeFileName + ".html")
+        guard (try? DesignRenderer.standaloneHTML(design).write(to: url, atomically: true, encoding: .utf8)) != nil,
+              let view = shareAnchor.view ?? NSApp.keyWindow?.contentView else { exportNote = "Couldn't prepare a copy to share."; return }
+        NSSharingServicePicker(items: [url]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+    }
+
+    // MARK: Page bar
+
+    /// A thin bar over the canvas: history for prototypes that link between pages, the page shown, and its size.
+    private var pageBar: some View {
+        HStack(spacing: 2) {
+            navButton("chevron.left", enabled: canvas.canGoBack, help: "Back") { canvas.goBack() }
+            navButton("chevron.right", enabled: canvas.canGoForward, help: "Forward") { canvas.goForward() }
+            navButton("arrow.clockwise", enabled: true, help: "Reload") {
+                if canvas.pageName == design.entry.lastPathComponent { canvas.load(design) } else { canvas.webView.reload() }
             }
-            .foregroundStyle(panel == p ? Palette.onPastel : Palette.ink2)
-            .padding(.horizontal, 8).frame(height: 26)
-            .background(RoundedRectangle(cornerRadius: 7).fill(panel == p ? Palette.lilac : .clear))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.hairline))
+            HStack(spacing: 5) {
+                Image(systemName: "doc.text").font(.system(size: 10))
+                Text(canvas.pageName).font(Typo.caption.weight(.medium)).lineLimit(1)
+            }
+            .foregroundStyle(Palette.ink2)
+            .padding(.horizontal, 10).frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.hairline))
+            .padding(.leading, 6)
+            if canvas.updating {
+                ProgressView().controlSize(.mini).padding(.leading, 8)
+                Text("Nova is updating…").font(Typo.caption).foregroundStyle(Palette.ink3)
+            }
+            Spacer(minLength: 8)
+            Text(sizeCaption).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
         }
-        .buttonStyle(.plain).help(p == .comments ? "Comments" : p == .tweaks ? "Tweaks" : "Tokens: values that bypass the design system")
+        .padding(.horizontal, 10).frame(height: 34)
+        .background(Palette.sidebar)
+    }
+
+    private var sizeCaption: String {
+        if isFrames { let (w, h) = design.kind.frameSize; return "\(design.kind.title) · \(w) × \(h)" }
+        switch width {
+        case 1440?: return "Desktop · 1440"
+        case 834?: return "Tablet · 834"
+        case 390?: return "Mobile · 390"
+        default: return "\(design.kind.title) · fit"
+        }
+    }
+
+    private func navButton(_ symbol: String, enabled: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
+                .frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(enabled ? Palette.ink2 : Palette.ink3.opacity(0.5)).disabled(!enabled).help(help)
+    }
+
+    // MARK: Floating cards
+
+    @ViewBuilder private func floatingPanel(_ p: Panel) -> some View {
+        switch p {
+        case .comments: commentsCard
+        case .tweaks: if tweaks.isEmpty { askTweaksCard } else { tweaksCard }
+        case .tokens:
+            CanvasTokensPanel(design: design, issues: tokenIssues, session: session, onClose: { panel = nil })
+                .frame(width: 300).frame(height: min(480, max(200, stageSize.height - 24)))
+                .floatingCard()
+        }
+    }
+
+    private func cardHeader<Actions: View>(_ title: String, close: @escaping () -> Void, @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+            Spacer(minLength: 4)
+            actions()
+            Button(action: close) { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18).contentShape(Rectangle()) }
+                .buttonStyle(.plain).foregroundStyle(Palette.ink3).help("Close")
+        }
+        .padding(.leading, 14).padding(.trailing, 10).frame(height: 42)
+    }
+
+    /// Content that grows with what it holds and scrolls only when it would pass the card's height.
+    private func fitScroll<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        let c = content()
+        return ViewThatFits(in: .vertical) {
+            c
+            ScrollView { c }
+        }
     }
 
     // MARK: Comments
 
-    private var commentsPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Comments").font(Typo.title).foregroundStyle(Palette.ink)
-                Spacer()
-                let open = comments.filter { $0.status == .open }
+    private var commentsCard: some View {
+        let open = comments.filter { $0.status == .open }
+        let picked = open.filter { !unchecked.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 0) {
+            cardHeader("Comments", close: { panel = nil; if mode == .comment { mode = .view } }) {
                 if !open.isEmpty {
-                    Button("Send \(open.count)") { send(open) }.buttonStyle(PrimaryButtonStyle(height: 24)).disabled(session.running)
+                    Button("Send \(picked.count) to Nova") { send(picked) }.buttonStyle(PrimaryButtonStyle(height: 22))
+                        .disabled(session.running || picked.isEmpty)
+                        .help("Send the checked comments to Nova together")
                 }
             }
-            .padding(14)
             Divider().overlay(Palette.hairline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let d = draft { draftCard(d) }
-                    if comments.isEmpty && draft == nil {
-                        Text("Switch to comment mode (the speech bubble above), click any element and describe the change. Collect several, then send them to Nova together.")
-                            .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+            if comments.isEmpty {
+                Text("Click any element on the canvas to leave a comment. Collect a few, then send them to Nova together.")
+                    .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+                    .padding(14)
+            } else {
+                fitScroll {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(Array(comments.enumerated()), id: \.element.id) { i, c in commentRow(i + 1, c) }
                     }
-                    ForEach(Array(comments.enumerated()), id: \.element.id) { i, c in commentRow(i + 1, c) }
+                    .padding(14)
                 }
-                .padding(14)
+            }
+        }
+        .frame(width: 300)
+        .floatingCard()
+    }
+
+    /// The comment being written floats beside the element it's about (or at the top left when that's unknown).
+    @ViewBuilder private var draftLayer: some View {
+        if let d = draft {
+            GeometryReader { geo in
+                let size = geo.size
+                let w = min(290, max(200, size.width - 16))
+                let r = draftRect
+                let x: CGFloat = r.maxX + 12 + w <= size.width - 8 ? r.maxX + 12
+                    : r.minX - 12 - w >= 8 ? r.minX - 12 - w : max(8, size.width - w - 8)
+                let y: CGFloat = min(max(8, r.minY), max(8, size.height - 230))
+                draftCard(d).frame(width: w).offset(x: x, y: y)
             }
         }
     }
 
     private func draftCard(_ d: DesignComment) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(d.label).font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(2)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Comment").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+                Spacer(minLength: 4)
+                Button { draft = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink3).help("Cancel").keyboardShortcut(.cancelAction)
+            }
+            Text(d.label).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
             TextField("What should change?", text: Binding(get: { draft?.text ?? "" }, set: { draft?.text = $0 }), axis: .vertical)
-                .textFieldStyle(.plain).font(Typo.body).lineLimit(2...6).padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Palette.canvas))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.lilacStrong))
+                .textFieldStyle(.plain).font(Typo.body).lineLimit(3...6).padding(9)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.canvas))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
                 .onSubmit { addDraft(send: false) }
-            Toggle("Apply to all similar elements", isOn: Binding(get: { draft?.everywhere ?? false }, set: { draft?.everywhere = $0 }))
-                .toggleStyle(.checkbox).font(Typo.caption)
-            HStack {
-                Button("Cancel") { draft = nil }.buttonStyle(PlainLinkStyle())
-                Spacer()
+            HStack(spacing: 8) {
+                Toggle("All similar", isOn: Binding(get: { draft?.everywhere ?? false }, set: { draft?.everywhere = $0 }))
+                    .toggleStyle(.checkbox).font(Typo.caption).foregroundStyle(Palette.ink2)
+                    .help("Apply the change to every element like this one")
+                Spacer(minLength: 4)
                 Button("Add") { addDraft(send: false) }.buttonStyle(SecondaryButtonStyle(height: 24))
-                Button("Send now") { addDraft(send: true) }.buttonStyle(PrimaryButtonStyle(height: 24)).disabled(session.running)
+                    .help("Keep it with the other comments, to send together")
+                Button("Send") { addDraft(send: true) }.buttonStyle(PrimaryButtonStyle(height: 24)).disabled(session.running)
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Palette.selection.opacity(0.5)))
+        .padding(14)
+        .floatingCard()
     }
 
     private func commentRow(_ n: Int, _ c: DesignComment) -> some View {
         HStack(alignment: .top, spacing: 8) {
+            // Open comments: checked ones go with the next "Send to Nova".
+            if c.status == .open {
+                Toggle("", isOn: Binding(get: { !unchecked.contains(c.id) },
+                                         set: { if $0 { unchecked.remove(c.id) } else { unchecked.insert(c.id) } }))
+                    .toggleStyle(.checkbox).labelsHidden().padding(.top, 2)
+                    .help("Send to Nova with the others")
+            } else {
+                Color.clear.frame(width: 14, height: 14)
+            }
             Text("\(n)").font(.system(size: 11, weight: .semibold)).frame(width: 20, height: 20)
                 .background(Circle().fill(c.status == .open ? Palette.lilac : c.status == .sent ? Palette.aqua : Palette.sidebar))
                 .foregroundStyle(Palette.onPastel)
@@ -600,13 +914,19 @@ struct DesignCanvas: View {
                 Text(c.text).font(Typo.body).foregroundStyle(c.status == .resolved ? Palette.ink3 : Palette.ink)
                     .strikethrough(c.status == .resolved, color: Palette.ink3).fixedSize(horizontal: false, vertical: true)
                 Text(c.label + (c.everywhere ? " · everywhere" : "")).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
-                Text(c.status == .open ? "Not sent" : c.status == .sent ? "With Nova" : "Done").font(Typo.caption).foregroundStyle(Palette.ink3)
+                HStack(spacing: 8) {
+                    Text(c.status == .open ? "Not sent" : c.status == .sent ? "With Nova" : "Done").font(Typo.caption).foregroundStyle(Palette.ink3)
+                    if c.status == .open {
+                        Button("Send now") { send([c]) }.buttonStyle(PlainLinkStyle()).font(Typo.caption.weight(.medium))
+                            .disabled(session.running).help("Send only this comment to Nova")
+                    }
+                }
             }
             Spacer(minLength: 0)
             Menu {
                 if c.status == .open { Button("Send to Nova") { send([c]) }.disabled(session.running) }
                 if c.status != .resolved { Button("Mark done") { updateComments { if $0.id == c.id { $0.status = .resolved } } } }
-                Button("Delete", role: .destructive) { comments.removeAll { $0.id == c.id }; persistComments() }
+                Button("Delete", role: .destructive) { comments.removeAll { $0.id == c.id }; unchecked.remove(c.id); persistComments() }
             } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(Palette.ink3).fixedSize()
         }
@@ -654,60 +974,161 @@ struct DesignCanvas: View {
 
     // MARK: Tweaks
 
-    private var tweaksPanel: some View {
+    /// No tweaks yet: ask Nova for them in your own words, or let it suggest a few.
+    private var askTweaksCard: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Tweaks").font(Typo.title).foregroundStyle(Palette.ink)
-                Spacer()
-                if tweaksDirty {
-                    Button("Revert") { tweaks = DesignEditing.loadTweaks(design); tweaksDirty = false; canvas.liveVars = [:]; canvas.load(design) }
-                        .buttonStyle(PlainLinkStyle())
-                    Button("Save") { saveTweaks() }.buttonStyle(PrimaryButtonStyle(height: 24))
+            cardHeader("Tweaks", close: { tweakRequest = ""; panel = nil }) {}
+            Divider().overlay(Palette.hairline)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("This design has no tweakable controls yet").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Tweaks are live sliders and options for colors, type and spacing. Say which you want, or ask Nova for ideas.")
+                    .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+                TextField("Accent color, title size, card spacing…", text: $tweakRequest, axis: .vertical)
+                    .textFieldStyle(.plain).font(Typo.body).lineLimit(2...4).padding(9)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.canvas))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+                    .onSubmit(requestTweaks)
+                HStack(spacing: 8) {
+                    Button { requestTweakIdeas() } label: { Label("Ideas", systemImage: "lightbulb") }
+                        .buttonStyle(SecondaryButtonStyle(height: 24))
+                        .disabled(session.running || engine.state != .ready)
+                        .help("Nova proposes 3–6 tweaks that suit this design and adds them")
+                    Spacer()
+                    Button("Send", action: requestTweaks).buttonStyle(PrimaryButtonStyle(height: 24))
+                        .disabled(session.running || engine.state != .ready || tweakRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .padding(14)
+        }
+        .frame(width: 300)
+        .floatingCard()
+    }
+
+    private func requestTweakIdeas() {
+        guard !session.running, engine.state == .ready else { return }
+        session.send("Propose 3–6 tweak ideas for this design: the parameters a designer would most want to try here (colors, type sizes, spacing, radius, layout variants). "
+                     + "Add them as controls in tweaks.json, use them in styles.css, then list them with one short line each.")
+        tweakRequest = ""
+        panel = nil
+    }
+
+    private func requestTweaks() {
+        guard !session.running, engine.state == .ready else { return }
+        let what = tweakRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !what.isEmpty else { return }
+        session.send("/make-tweakable Add tweak controls in tweaks.json for: \(what). Use them in styles.css.")
+        tweakRequest = ""
+        panel = nil
+    }
+
+    private var tweaksCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            cardHeader("Tweaks", close: { panel = nil }) {
+                if tweaksDirty {
+                    Button("Revert") { tweaks = DesignEditing.loadTweaks(design); tweaksDirty = false; canvas.liveVars = [:]; canvas.load(design) }
+                        .buttonStyle(PlainLinkStyle())
+                    Button("Save") { saveTweaks() }.buttonStyle(PrimaryButtonStyle(height: 22))
+                }
+            }
             Divider().overlay(Palette.hairline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if tweaks.isEmpty {
-                        Text("No tweak controls yet. Nova adds sliders for a design's key parameters, like accent color, type size and spacing.")
-                            .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
-                        Button("Ask Nova for tweaks") {
-                            session.send("Add tweak controls in tweaks.json for this design's key parameters (3–8: colors, type sizes, spacing, radius, layout variants) and use them in styles.css.")
+            fitScroll {
+                VStack(alignment: .leading, spacing: 18) {
+                    if design.kind.isScrollingPage {
+                        tweakSection("Device preview") {
+                            Picker("", selection: Binding(get: { width ?? 0 }, set: { width = $0 == 0 ? nil : $0 })) {
+                                Text("Fit").tag(CGFloat(0))
+                                Text("Desktop").tag(CGFloat(1440))
+                                Text("Tablet").tag(CGFloat(834))
+                                Text("Mobile").tag(CGFloat(390))
+                            }
+                            .pickerStyle(.segmented).labelsHidden().controlSize(.small)
                         }
-                        .buttonStyle(SecondaryButtonStyle(height: 26)).disabled(session.running || engine.state != .ready)
                     }
-                    ForEach(tweaks.indices, id: \.self) { i in tweakControl(i) }
+                    if let i = darkModeIndex {
+                        HStack {
+                            Text("Dark mode").font(Typo.label).foregroundStyle(Palette.ink)
+                            Spacer()
+                            Toggle("", isOn: Binding(get: { tweaks[i].value.lowercased().contains("dark") },
+                                                     set: { on in setTweak(i, (tweaks[i].options ?? []).first { $0.lowercased().contains(on ? "dark" : "light") } ?? tweaks[i].value) }))
+                                .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                        }
+                    }
+                    ForEach(["Theme", "Typography", "Layout", "Options"], id: \.self) { group in
+                        let items = tweaks.indices.filter { $0 != darkModeIndex && tweakGroup(tweaks[$0]) == group }
+                        if !items.isEmpty {
+                            tweakSection(group) {
+                                VStack(alignment: .leading, spacing: group == "Theme" ? 8 : 12) {
+                                    ForEach(items, id: \.self) { i in tweakControl(i) }
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(14)
             }
         }
+        .frame(width: 290)
+        .floatingCard()
+    }
+
+    private func tweakSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(title.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.7).foregroundStyle(Palette.ink3)
+            content()
+        }
+    }
+
+    /// A light/dark choice among the tweaks, shown as one switch.
+    private var darkModeIndex: Int? {
+        tweaks.indices.first { i in
+            let opts = (tweaks[i].options ?? []).map { $0.lowercased() }
+            return tweaks[i].type == "select" && opts.count == 2 && opts.contains { $0.contains("dark") } && opts.contains { $0.contains("light") }
+        }
+    }
+
+    private func tweakGroup(_ t: DesignTweak) -> String {
+        if t.type == "color" { return "Theme" }
+        if t.type == "select" { return "Options" }
+        let key = (t.name + " " + t.title).lowercased()
+        return ["font", "type", "text", "title", "heading", "size", "line", "letter", "leading", "tracking", "weight"].contains { key.contains($0) }
+            ? "Typography" : "Layout"
     }
 
     @ViewBuilder private func tweakControl(_ i: Int) -> some View {
         let t = tweaks[i]
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        switch t.type {
+        case "color":
+            HStack(spacing: 8) {
                 Text(t.title).font(Typo.label).foregroundStyle(Palette.ink)
-                Spacer()
-                Text(t.cssValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
-            }
-            switch t.type {
-            case "color":
+                Spacer(minLength: 4)
+                Text(t.cssValue.uppercased()).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
                 ColorPicker("", selection: Binding(get: { Color(hexString: tweaks[i].value) ?? .gray },
                                                    set: { setTweak(i, $0.hexString) }), supportsOpacity: false)
-                    .labelsHidden()
-            case "select":
+                    .labelsHidden().controlSize(.small)
+            }
+        case "select":
+            HStack(spacing: 8) {
+                Text(t.title).font(Typo.label).foregroundStyle(Palette.ink)
+                Spacer(minLength: 4)
                 Picker("", selection: Binding(get: { tweaks[i].value }, set: { setTweak(i, $0) })) {
                     ForEach(t.options ?? [], id: \.self) { Text($0).tag($0) }
                 }
-                .labelsHidden()
-            default:
+                .labelsHidden().controlSize(.small).fixedSize()
+            }
+        default:
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(t.title).font(Typo.label).foregroundStyle(Palette.ink)
+                    Spacer()
+                    Text(t.cssValue).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink3)
+                }
                 Slider(value: Binding(get: { tweaks[i].number }, set: { v in
                     let step = tweaks[i].step ?? 1
                     let rounded = (v / step).rounded() * step
                     setTweak(i, step < 1 ? String(format: "%.2f", rounded) : String(Int(rounded)))
                 }), in: (t.min ?? 0)...(max(t.max ?? 100, (t.min ?? 0) + 1)))
+                .controlSize(.small)
             }
         }
     }
@@ -727,7 +1148,7 @@ struct DesignCanvas: View {
 
     // MARK: Export
 
-    private enum Format { case pdf, pptx, png, html, zip }
+    private enum Format { case pdf, pptx, pptxImages, png, html, zip }
 
     /// Renders the motion design frame by frame and encodes it with AVFoundation.
     private func exportVideo(_ codec: MotionExport.Codec) {
@@ -767,8 +1188,9 @@ struct DesignCanvas: View {
             return
         }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = base + (f == .pdf ? ".pdf" : f == .html ? ".html" : f == .pptx ? ".pptx" : ".zip")
-        panel.allowedContentTypes = [f == .pdf ? .pdf : f == .html ? .html : f == .pptx ? (UTType(filenameExtension: "pptx") ?? .data) : .zip]
+        let pptx = f == .pptx || f == .pptxImages
+        panel.nameFieldStringValue = base + (f == .pdf ? ".pdf" : f == .html ? ".html" : pptx ? ".pptx" : ".zip")
+        panel.allowedContentTypes = [f == .pdf ? .pdf : f == .html ? .html : pptx ? (UTType(filenameExtension: "pptx") ?? .data) : .zip]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         exporting = true
         Task {
@@ -782,11 +1204,115 @@ struct DesignCanvas: View {
                 ok = DesignRenderer.zip(design, to: url)
             case .pptx:
                 ok = await PPTXExport.export(design, to: url)
+            case .pptxImages:
+                ok = await PPTXExport.export(design, to: url, screenshots: true)
             case .png: break
             }
             exporting = false
             exportNote = ok ? "Exported to \(url.path)." : "The export failed."
         }
+    }
+}
+
+/// "Tweaks" with a switch: shows or hides the floating tweaks card.
+private struct TweaksSwitch: View {
+    @Binding var on: Bool
+    var body: some View {
+        HStack(spacing: 7) {
+            Text("Tweaks").font(Typo.label).foregroundStyle(Palette.ink)
+            Toggle("", isOn: $on).toggleStyle(.switch).controlSize(.mini).labelsHidden().tint(Palette.lilacStrong)
+        }
+        .padding(.leading, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { on.toggle() }
+        .help("Tweaks: live sliders and options for this design")
+    }
+}
+
+/// A canvas tool as a labelled pill; the active one is filled with the accent.
+private struct ModePill: View {
+    let title: String
+    let symbol: String
+    let on: Bool
+    let badge: Int
+    let showTitle: Bool
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                if showTitle { Text(title).font(Typo.label) }
+                if badge > 0 {
+                    Text("\(badge)").font(.system(size: 10, weight: .semibold)).monospacedDigit()
+                        .padding(.horizontal, 5).frame(minWidth: 16, minHeight: 15)
+                        .background(Capsule().fill(on ? Palette.surface.opacity(0.7) : Palette.lilac))
+                        .foregroundStyle(Palette.onPastel)
+                }
+            }
+            .foregroundStyle(on ? Palette.onPastel : Palette.ink)
+            .padding(.horizontal, showTitle ? 11 : 9).frame(height: 28)
+            .background(Capsule().fill(on ? Palette.lilac : hover ? Palette.sidebar : Palette.surface))
+            .overlay(Capsule().strokeBorder(on ? Palette.lilacStrong.opacity(0.5) : Palette.hairline))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .accessibilityLabel(title).accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// A secondary toolbar action: text and icon, no box until hovered.
+private struct QuietToolbarButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hover = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Typo.label)
+            .labelStyle(.titleAndIcon)
+            .foregroundStyle(enabled ? Palette.ink : Palette.ink3)
+            .padding(.horizontal, 9).frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(configuration.isPressed ? Palette.selection : hover && enabled ? Palette.sidebar : .clear))
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+    }
+}
+
+/// The workspace's one strong action (Export): our darkest ink, so the accent stays for selection.
+private struct InkButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Typo.label.weight(.semibold))
+            .foregroundStyle(Palette.canvas)
+            .padding(.horizontal, 14).frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Palette.ink.opacity(!enabled ? 0.45 : configuration.isPressed ? 0.8 : 1)))
+            .contentShape(Rectangle())
+    }
+}
+
+private struct ToolbarDivider: View {
+    var body: some View { Rectangle().fill(Palette.hairline).frame(width: 1, height: 18).padding(.horizontal, 2) }
+}
+
+/// Holds the AppKit view under a SwiftUI control, to anchor AppKit popups (the share menu) on it.
+final class ViewRef { weak var view: NSView? }
+
+struct ViewGrabber: NSViewRepresentable {
+    let ref: ViewRef
+    func makeNSView(context: Context) -> NSView { let v = NSView(); ref.view = v; return v }
+    func updateNSView(_ nsView: NSView, context: Context) { ref.view = nsView }
+}
+
+extension View {
+    /// A card floating over the canvas: rounded, hairline, soft shadow.
+    func floatingCard() -> some View {
+        background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Palette.surface))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+            .shadow(color: .black.opacity(0.12), radius: 18, y: 6)
     }
 }
 
@@ -810,78 +1336,24 @@ struct CanvasWebView: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 }
 
-/// Shows a design system's style guide, refreshing while the builder writes it.
-private struct SystemCanvas: View {
-    let system: DesignSystem
-    let session: AgentSession?
-    @EnvironmentObject var app: CodeApp
-    @StateObject private var canvas = CanvasModel()
-    @State private var editorDrag: CGFloat?
-    private var editorWidth: CGFloat {
-        (editorDrag ?? CGFloat(app.settings.designPanelWidth)).clamped(to: PaneResizeHandle.sidePanelRange)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "swatchpalette").foregroundStyle(Palette.ink2)
-                Text(system.name).font(Typo.title).foregroundStyle(Palette.ink)
-                StatusPill(text: system.builtIn ? "Built in" : "Design system", kind: .neutral)
-                Spacer()
-                Button("Show files") { NSWorkspace.shared.activateFileViewerSelecting([system.folder.appendingPathComponent("system.md")]) }
-                    .buttonStyle(SecondaryButtonStyle(height: 28))
-            }
-            .padding(.horizontal, 16).frame(height: 52)
-            .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-            .contentShape(Rectangle()).gesture(WindowDragGesture())
-            if FileManager.default.fileExists(atPath: system.preview.path) {
-                HStack(spacing: 0) {
-                    CanvasWebView(webView: canvas.webView)
-                    if system.structuredTokens != nil {
-                        PaneResizeHandle(width: editorWidth, range: PaneResizeHandle.sidePanelRange, paneOnLeft: false,
-                                         onDrag: { editorDrag = $0 },
-                                         onEnd: { app.settings.designPanelWidth = Double($0); editorDrag = nil },
-                                         onReset: { app.settings.designPanelWidth = 280; editorDrag = nil })
-                        SystemTokenEditor(system: system).frame(width: editorWidth).background(Palette.surface)
-                    }
-                }
-            } else {
-                VStack(spacing: 8) {
-                    ProgressView()
-                    Text("Nova is reading the source and writing the system…").font(Typo.body).foregroundStyle(Palette.ink2)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .onAppear(perform: load)
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-            if session?.running == true { load() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .asteralTokensChanged)) { note in
-            if note.object as? String == system.id { canvas.refreshStylesheets() }
-        }
-    }
-
-    private func load() {
-        DesignTokens.sync(system.folder) // the builder writes tokens.json; tokens.css follows it
-        guard FileManager.default.fileExists(atPath: system.preview.path) else { return }
-        canvas.webView.loadFileURL(system.preview, allowingReadAccessTo: system.folder)
-    }
-}
-
 // MARK: Present
 
 /// Presents a design full screen. Leaving full screen in any way (Escape, the green button, Mission Control) ends
-/// the presentation and closes its window, so no half-closed window is left behind.
+/// the presentation and closes its window, so no half-closed window is left behind. With speaker notes, a second
+/// window shows the current and next slide, the notes and a timer (PresenterNotes); both move together.
 @MainActor
 enum Presenter {
     private static var window: NSWindow?
     private static var handler: PresentHandler?
     private static var delegate: WindowWatcher?
     private static var closing = false
+    private static var index = 0
+    private static var count = 0
 
-    static func present(_ design: DesignProject) {
+    static func present(_ design: DesignProject, notes: Bool = false) {
         if window != nil { finish() }
+        index = 0
+        count = 0
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let h = PresentHandler()
@@ -901,11 +1373,37 @@ enum Presenter {
         delegate = watcher
         w.delegate = watcher
         w.center()
+        if notes {
+            // With a second display, the slides go there and the notes stay on this one.
+            if NSScreen.screens.count > 1, let other = NSScreen.screens.first(where: { $0 != NSScreen.main }) {
+                w.setFrame(other.visibleFrame.insetBy(dx: 40, dy: 40), display: false)
+            }
+            PresenterNotes.open(design, onGo: { go($0) }, onExit: { close() })
+        }
         closing = false
         window = w
         w.makeKeyAndOrderFront(nil)
         web.loadFileURL(URL(string: design.entry.absoluteString + "#present")!, allowingReadAccessTo: design.folder)
         w.toggleFullScreen(nil)
+    }
+
+    /// Shows slide `i` in the presentation and the notes window.
+    static func go(_ i: Int) {
+        let target = count > 0 ? min(max(0, i), count - 1) : max(0, i)
+        index = target
+        PresenterNotes.show(target)
+        (window?.contentView as? WKWebView)?.evaluateJavaScript("window.__asteralPresent && __asteralPresent.go(\(target))", completionHandler: nil)
+    }
+
+    fileprivate static func message(_ body: Any) {
+        guard let m = body as? [String: Any] else { return close() }
+        switch m["type"] as? String {
+        case "go": go(m["index"] as? Int ?? index)
+        case "ready":
+            count = m["count"] as? Int ?? 0
+            PresenterNotes.ready(count: count, notes: m["notes"] as? [String] ?? [])
+        default: close()
+        }
     }
 
     /// Ends the presentation: leaves full screen first (the window closes when that finishes), or closes now.
@@ -916,6 +1414,7 @@ enum Presenter {
     }
 
     fileprivate static func finish() {
+        PresenterNotes.close()
         guard let w = window else { return }
         window = nil
         closing = false
@@ -943,157 +1442,49 @@ enum Presenter {
 
     private final class PresentHandler: NSObject, WKScriptMessageHandler {
         func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-            MainActor.assumeIsolated { Presenter.close() }
+            MainActor.assumeIsolated { Presenter.message(m.body) }
         }
     }
 }
 
 // MARK: Sheets
 
+/// The new-design panel (DesignHome.swift): ⌘N in Design, the home's New design and its prompt options.
 struct NewDesignSheet: View {
-    @EnvironmentObject var app: CodeApp
-    @Environment(\.dismiss) private var dismiss
-    @State private var kind: DesignKind = .prototype
-    @State private var systemID = "builtin-nebula"
-    @State private var title = ""
-    @State private var prompt = ""
-    @State private var files: [URL] = []
-    @State private var site = ""
+    private let prompt: String
+    private let files: [URL]
+    private let site: String
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("New design").font(Typo.title).foregroundStyle(Palette.ink)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-                ForEach(DesignKind.allCases) { k in
-                    Button { kind = k } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Image(systemName: k.symbol).font(.system(size: 18)).foregroundStyle(kind == k ? Palette.onPastel : Palette.ink2)
-                            Text(k.title).font(Typo.label).foregroundStyle(kind == k ? Palette.onPastel : Palette.ink)
-                            Text(k.blurb).font(Typo.caption).foregroundStyle(kind == k ? Palette.onPastel.opacity(0.8) : Palette.ink3).lineLimit(2)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(kind == k ? Palette.lilac : Palette.surface))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(kind == k ? Palette.lilacStrong : Palette.hairline))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            HStack {
-                TextField("Title (optional)", text: $title).textFieldStyle(.roundedBorder)
-                Picker("Design system", selection: $systemID) {
-                    ForEach(app.systems) { Text($0.name).tag($0.id) }
-                }
-                .frame(width: 260)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Describe it").font(Typo.label).foregroundStyle(Palette.ink)
-                TextEditor(text: $prompt)
-                    .font(Typo.body).scrollContentBackground(.hidden).padding(8).frame(height: 120)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline))
-                Text("Who it's for, what it must achieve, the content you have. Nova fills in the rest and asks if something important is missing.")
-                    .font(Typo.caption).foregroundStyle(Palette.ink3)
-            }
-            HStack(spacing: 10) {
-                Button {
-                    let p = NSOpenPanel(); p.allowsMultipleSelection = true; p.allowedContentTypes = DesignInputs.allowedTypes
-                    if p.runModal() == .OK { files += p.urls }
-                } label: { Label("Attach files…", systemImage: "paperclip") }
-                    .buttonStyle(SecondaryButtonStyle(height: 26)).fixedSize()
-                    .help("Mockups, screenshots, logos, Word, PowerPoint, Excel, PDF or text")
-                TextField("Website to match (optional), e.g. linear.app", text: $site).textFieldStyle(.roundedBorder)
-            }
-            if !files.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(files, id: \.self) { url in
-                            HStack(spacing: 4) {
-                                Text(url.lastPathComponent).font(Typo.caption).lineLimit(1)
-                                Button { files.removeAll { $0 == url } } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
-                            }
-                            .foregroundStyle(Palette.ink2).padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Capsule().fill(Palette.surface)).overlay(Capsule().strokeBorder(Palette.hairline))
-                        }
-                    }
-                }
-            }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(SecondaryButtonStyle(height: 28)).keyboardShortcut(.cancelAction)
-                Button("Create") {
-                    guard let system = app.systems.first(where: { $0.id == systemID }) ?? app.systems.first else { return }
-                    app.newDesign(title: title, kind: kind, system: system, prompt: prompt, files: files, site: site)
-                    dismiss()
-                }
-                .buttonStyle(PrimaryButtonStyle(height: 28)).keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(22)
-        .frame(width: 640)
-        .background(Palette.canvas)
-        .onAppear { if app.systems.isEmpty { app.systems = DesignStore.loadSystems() } }
+    init(prompt: String = "", files: [URL] = [], site: String = "") {
+        self.prompt = prompt
+        self.files = files
+        self.site = site
     }
+
+    static func withOptions() -> NewDesignSheet {
+        NewDesignSheet(prompt: "A 10-slide pitch deck for a local-first AI coding app")
+    }
+
+    var body: some View { NewDesignPanel(prompt: prompt, files: files, site: site) }
 }
 
-struct NewSystemSheet: View {
-    @EnvironmentObject var app: CodeApp
-    @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
-    @State private var source: URL?
-    @State private var notes = ""
-    @State private var site = ""
-
+/// A small square icon button, as in the prompt boxes.
+struct SquareIconButton: View {
+    let symbol: String
+    let help: String
+    let action: () -> Void
+    @State private var hover = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("New design system").font(Typo.title).foregroundStyle(Palette.ink)
-            TextField("Name, e.g. Acme product", text: $name).textFieldStyle(.roundedBorder)
-            HStack {
-                Image(systemName: "folder").foregroundStyle(Palette.ink2)
-                Text(source?.path ?? "No source: Nova designs a system from your notes")
-                    .font(Typo.caption).foregroundStyle(source == nil ? Palette.ink3 : Palette.ink).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Button(source == nil ? "Choose codebase…" : "Change…") {
-                    let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false
-                    p.directoryURL = app.project
-                    if p.runModal() == .OK { source = p.url }
-                }
-                .buttonStyle(SecondaryButtonStyle(height: 26))
-                if source != nil { Button("Clear") { source = nil }.buttonStyle(PlainLinkStyle()) }
-            }
-            .padding(10).background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
-            HStack {
-                Image(systemName: "globe").foregroundStyle(Palette.ink2)
-                TextField("Website to take the look from (optional), e.g. vercel.com", text: $site).textFieldStyle(.plain).font(Typo.body)
-            }
-            .padding(10).background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Notes").font(Typo.label).foregroundStyle(Palette.ink)
-                TextEditor(text: $notes)
-                    .font(Typo.body).scrollContentBackground(.hidden).padding(8).frame(height: 90)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Palette.surface))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline))
-                Text("Brand personality, colors or fonts to use, things to avoid. With a codebase, Nova reads its theme, tokens and components and only reads, never changes it. With a website, Asteral measures its real colors, fonts and components.")
-                    .font(Typo.caption).foregroundStyle(Palette.ink3)
-            }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(SecondaryButtonStyle(height: 28)).keyboardShortcut(.cancelAction)
-                Button("Build system") {
-                    let host = SiteCapture.normalize(site)?.host?.replacingOccurrences(of: "www.", with: "")
-                    app.newSystem(name: name.isEmpty ? (source?.lastPathComponent ?? host ?? "My system") : name, source: source, notes: notes,
-                                  site: site.trimmingCharacters(in: .whitespaces).isEmpty ? nil : site)
-                    dismiss()
-                }
-                .buttonStyle(PrimaryButtonStyle(height: 28)).keyboardShortcut(.defaultAction)
-            }
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                .frame(width: 28, height: 28)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hover ? Palette.sidebar : .clear))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+                .contentShape(Rectangle())
         }
-        .padding(22)
-        .frame(width: 560)
-        .background(Palette.canvas)
-        .onAppear { source = app.project }
+        .buttonStyle(.plain).onHover { hover = $0 }.help(help)
     }
 }
-
 
 /// The hairline between two panes, with a wider grab area: drag it to resize the pane beside it, double-click it to
 /// go back to the default width. The pane's width comes in and goes out as values, so the caller decides where the
@@ -1157,4 +1548,24 @@ struct PaneResizeHandle: View {
 
 extension Comparable {
     func clamped(to range: ClosedRange<Self>) -> Self { min(max(self, range.lowerBound), range.upperBound) }
+}
+
+/// The canvas toolbar's Draw toggle (follows the annotator, so it lights up while drawing).
+private struct DrawPill: View {
+    @ObservedObject var annotator: PageAnnotator
+    let showTitle: Bool
+    let action: () -> Void
+    var body: some View {
+        ModePill(title: "Draw", symbol: "pencil.and.scribble", on: annotator.active, badge: annotator.marks, showTitle: showTitle, action: action)
+            .help("Draw: pin, sketch, box or note on the design, then send the picture to Nova")
+    }
+}
+
+/// The drawing tools, floating at the bottom of the canvas while Draw is on.
+private struct DrawBar: View {
+    @ObservedObject var annotator: PageAnnotator
+    let onSend: () -> Void
+    var body: some View {
+        if annotator.active { AnnotateBar(annotator: annotator, sendTitle: "Send to Nova", onSend: onSend) }
+    }
 }

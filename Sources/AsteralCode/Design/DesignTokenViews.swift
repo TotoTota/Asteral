@@ -8,18 +8,23 @@ struct CanvasTokensPanel: View {
     let design: DesignProject
     let issues: [TokenLint.Issue]
     @ObservedObject var session: AgentSession
+    var onClose: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Tokens").font(Typo.label).foregroundStyle(Palette.ink)
+            HStack(spacing: 8) {
+                Text("Tokens").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
                 Spacer()
                 if issues.contains(where: { $0.suggestion != nil }) {
                     Button("Swap all") { swap(issues.filter { $0.suggestion != nil }) }.buttonStyle(SecondaryButtonStyle(height: 22))
                         .help("Replace every value with its closest token")
                 }
+                if let onClose {
+                    Button(action: onClose) { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18) }
+                        .buttonStyle(.plain).foregroundStyle(Palette.ink3).help("Close")
+                }
             }
-            .padding(12)
+            .padding(.leading, 14).padding(.trailing, 10).frame(height: 44)
             Divider().overlay(Palette.hairline)
             if issues.isEmpty {
                 VStack(spacing: 6) {

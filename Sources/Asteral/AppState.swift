@@ -51,6 +51,13 @@ final class AppState: ObservableObject {
     @Published var measuring = false
     /// The running engine's plan when it streams experts from the SSD (nil = everything in memory).
     @Published var streamingNow: MemoryPlan?
+    /// The plan the running engine was started with (what the memory card reports while it runs; the settings'
+    /// plan can differ until the next start).
+    @Published var runningPlan: MemoryPlan?
+
+    /// Memory available for planning: nil while the engine runs, since what it already holds would count against
+    /// itself (a re-measure then saw no room and moved every layer off the GPU on paper). The GPU limit still applies.
+    var planningAvailable: Double? { engine.isRunning ? nil : Hardware.availableMemoryBytes() }
     @Published var measureError: String?
     private var measuredSignature = ""
     private var measureTask: Task<MemoryPlan?, Never>?
@@ -169,7 +176,7 @@ final class AppState: ObservableObject {
 
     // MARK: Derived
 
-    var engineKind: EngineKind { .llama }
+    var engineKind: EngineKind { settings.engineChoice.resolve(for: Catalog.model) }
 
     var budgetBytes: Double {
         min(settings.memoryCeilingGB * MemoryPlanner.gib, Double(hardware.gpuBudgetBytes))
@@ -191,13 +198,14 @@ final class AppState: ObservableObject {
     }
 
     /// The launch options for a context and batch size (shared by the start and the measurer).
-    func launchOptions(kind: EngineKind, context: Int, ubatch: Int?, streamedLayers: Int = 0) -> EngineController.LaunchOptions {
+    func launchOptions(kind: EngineKind, context: Int, ubatch: Int?, streamedLayers: Int = 0,
+                       draft: Bool = true) -> EngineController.LaunchOptions {
         EngineController.LaunchOptions(
             kind: kind, port: settings.enginePort, context: context,
             memoryCeilingGB: min(settings.memoryCeilingGB, Double(hardware.gpuBudgetBytes) / MemoryPlanner.gib),
             effort: settings.effort, vision: settings.vision, keepWarm: settings.keepWarm,
             kvFolder: settings.kvDiskCache ? KVStore.folder(kind) : nil, kvCapGB: settings.kvCacheCapGB,
-            ubatch: ubatch, streamedLayers: streamedLayers)
+            ubatch: ubatch, streamedLayers: streamedLayers, draft: draft)
     }
 
     /// Batch sizes the measurer tries, largest first: the compute buffer grows with the batch, so a smaller one can
@@ -242,8 +250,8 @@ final class AppState: ObservableObject {
             measuredBase = chosen
             // Too big even at the smallest batch, or for the memory available now: stream experts from the SSD (at the
             // largest batch, since streaming already frees far more than a smaller batch would).
-            if let base = largest, Self.overBytes(chosen, available: Hardware.availableMemoryBytes()) > 0,
-               let streamed = await fitStreaming(base: base, available: Hardware.availableMemoryBytes()) {
+            if let base = largest, Self.overBytes(chosen, available: planningAvailable) > 0,
+               let streamed = await fitStreaming(base: base, available: planningAvailable) {
                 guard sig == measureSignature else { return nil }
                 if streamed.fits || !chosen.fits { chosen = streamed }
             }
@@ -262,7 +270,7 @@ final class AppState: ObservableObject {
     // MARK: Expert streaming (MoE models: Inkling, Qwen 4)
 
     /// Whether the model's experts may be streamed from the SSD when it doesn't fit (Settings → Engine).
-    var streamingAllowed: Bool { settings.streamExperts && settings.modelChoice.spec.moeLayers > 0 }
+    var streamingAllowed: Bool { settings.streamExperts && settings.modelChoice.spec.streamLayers > 0 }
 
     /// How far a plan is over: the GPU limit and, given the memory available now, the free-memory checks
     /// (`MemoryPlanner.freeMemoryShortfall`). ≤ 0 = it can start.
@@ -280,31 +288,93 @@ final class AppState: ObservableObject {
     /// it can in RAM and reads the rest from the SSD, and the CPU runs them (on Apple Silicon a GPU cache of hot
     /// experts only duplicated them and was slower). Returns the plan with every layer streamed when even that is
     /// too big, and nil when streaming doesn't apply or `base` already fits.
-    func fitStreaming(base: MemoryPlan, available: Double?) async -> MemoryPlan? {
-        let layers = settings.modelChoice.spec.moeLayers
-        guard streamingAllowed, base.streamedLayers == 0, Self.overBytes(base, available: available) > 0,
+    func fitStreaming(base: MemoryPlan, available: Double?, draft: Bool = true, context: Int? = nil) async -> MemoryPlan? {
+        let context = context ?? settings.contextTokens
+        let layers = settings.modelChoice.spec.streamLayers
+        // A dense model's layers on the CPU move from GPU memory to RAM (CPU_REPACK): only the GPU limit improves, so
+        // only it is aimed at (the free-memory check comes after; aiming at it moved every layer and still failed).
+        let dense = settings.modelChoice.spec.streamsDenseFFN
+        func over(_ p: MemoryPlan) -> Double { dense ? p.usedBytes - p.budgetBytes : Self.overBytes(p, available: available) }
+        guard streamingAllowed, base.streamedLayers == 0, over(base) > 0,
               let tool = EngineMeasure.tool(), let ub = base.ubatch else { return nil }
         let sig = measureSignature
         if streamSignature != sig { streamMeasures = [:]; streamSignature = sig }
+        let key = draft ? 0 : 10_000 // measurements without the draft are cached apart
+        let cached = context == settings.contextTokens // other contexts (Auto context) aren't cached
         func measure(_ n: Int) async throws -> MemoryPlan {
-            if let p = streamMeasures[n] { return p }
-            let args = EngineController.llamaArguments(launchOptions(kind: .llama, context: settings.contextTokens, ubatch: ub, streamedLayers: n))
+            if cached, let p = streamMeasures[key + n] { return p }
+            let args = EngineController.llamaArguments(launchOptions(kind: .llama, context: context, ubatch: ub,
+                                                                     streamedLayers: n, draft: draft))
             let r = try await EngineMeasure.run(tool, arguments: args)
-            var p = EngineMeasure.plan(r, context: settings.contextTokens, budgetBytes: budgetBytes, ubatch: ub,
+            var p = EngineMeasure.plan(r, context: context, budgetBytes: budgetBytes, ubatch: ub,
                                        smallestUbatch: Self.measuredUbatches.last!)
             p.streamedLayers = n
+            p.draftDropped = !draft
             p.streamedBytes = max(0, p.mappedBytes - base.mappedBytes)
-            if streamSignature == sig { streamMeasures[n] = p }
+            // A dense model's FFN weights on the CPU are copied into RAM (CPU_REPACK, already in hostBytes): what moved
+            // is what left the GPU.
+            if Catalog.model.streamsDenseFFN { p.streamedBytes = max(0, base.weightsBytes - p.weightsBytes) }
+            if cached, streamSignature == sig { streamMeasures[key + n] = p }
             return p
         }
         do {
-            return try await EngineMeasure.fewestStreamed(base: base, layers: layers, measure: measure) {
-                Self.overBytes($0, available: available)
-            }
+            return try await EngineMeasure.fewestStreamed(base: base, layers: layers, measure: measure) { over($0) }
         } catch {
             measureError = error.localizedDescription
             return nil
         }
+    }
+
+    /// The measured plan without the model's draft (moving layers to the CPU if it still doesn't fit), when that one
+    /// can start now; nil when there's no draft to leave out or it doesn't help.
+    func planWithoutDraft(ubatch: Int?) async -> MemoryPlan? {
+        guard Catalog.activeLlamaDraft != nil, let tool = EngineMeasure.tool() else { return nil }
+        let ub = ubatch ?? Self.measuredUbatches[0]
+        let args = EngineController.llamaArguments(launchOptions(kind: .llama, context: settings.contextTokens, ubatch: ub, draft: false))
+        guard let r = try? await EngineMeasure.run(tool, arguments: args) else { return nil }
+        var p = EngineMeasure.plan(r, context: settings.contextTokens, budgetBytes: budgetBytes, ubatch: ub,
+                                   smallestUbatch: Self.measuredUbatches.last!)
+        p.draftDropped = true
+        let available = Hardware.availableMemoryBytes()
+        if Self.overBytes(p, available: available) > 0,
+           let s = await fitStreaming(base: p, available: available, draft: false) { p = s }
+        return p.fits && freeMemoryBlocker(for: p) == nil ? p : nil
+    }
+
+    /// The measured plan for a context (moving layers off the GPU when it's over the limit and streaming is on).
+    func measurePlan(context: Int, ubatch: Int?, draft: Bool) async -> MemoryPlan? {
+        guard let tool = EngineMeasure.tool() else { return nil }
+        let ub = ubatch ?? Self.measuredUbatches[0]
+        let args = EngineController.llamaArguments(launchOptions(kind: .llama, context: context, ubatch: ub, draft: draft))
+        guard let r = try? await EngineMeasure.run(tool, arguments: args) else { return nil }
+        var p = EngineMeasure.plan(r, context: context, budgetBytes: budgetBytes, ubatch: ub,
+                                   smallestUbatch: Self.measuredUbatches.last!)
+        p.draftDropped = !draft && Catalog.activeLlamaDraft != nil
+        let available = Hardware.availableMemoryBytes()
+        if Self.overBytes(p, available: available) > 0,
+           let s = await fitStreaming(base: p, available: available, draft: draft, context: context), s.fits || !p.fits { p = s }
+        return p
+    }
+
+    /// Auto context: the largest context up to `target` (in 4K steps, at least 16K) whose measured plan fits the GPU
+    /// limit and the memory free now, without the draft (the context comes first). Starts from the measurement's own
+    /// estimate and confirms it with the engine's measurer, stepping down until one fits. nil when even 16K doesn't.
+    func fitContext(upTo target: Int, ubatch: Int?) async -> MemoryPlan? {
+        let draft = false
+        guard let full = await measurePlan(context: target, ubatch: ubatch, draft: draft) else { return nil }
+        if full.fits && freeMemoryBlocker(for: full) == nil { return full }
+        var estimate = full.maxContext
+        if let available = Hardware.availableMemoryBytes() {
+            estimate = min(estimate, MemoryPlanner.freeMemoryPlan(full, availableBytes: available, vision: settings.vision).maxContext)
+        }
+        var context = min(target, estimate) / 4096 * 4096
+        for _ in 0..<8 {
+            guard context >= 16_384 else { return nil }
+            guard let p = await measurePlan(context: context, ubatch: ubatch, draft: draft) else { return nil }
+            if p.fits && freeMemoryBlocker(for: p) == nil { return p }
+            context = Int(Double(context) * 0.9) / 4096 * 4096
+        }
+        return nil
     }
 
     /// Re-measures shortly after the settings stop changing (the slider sends many changes).
@@ -364,7 +434,7 @@ final class AppState: ObservableObject {
     }
 
     private var launchSignature: String {
-        "\(settings.modelChoice.rawValue)|\(engineKind.rawValue)|\(settings.contextTokens)|\(settings.memoryCeilingGB)|\(settings.vision)|\(settings.keepWarm)|\(settings.draftDecoding)|\(settings.streamExperts)"
+        "\(settings.modelChoice.rawValue)|\(engineKind.rawValue)|\(settings.contextTokens)|\(settings.memoryCeilingGB)|\(settings.vision)|\(settings.keepWarm)|\(settings.draftDecoding)|\(settings.streamExperts)|\(settings.autoContext)"
     }
 
     var needsRestart: Bool { isReady && runningSignature != nil && runningSignature != launchSignature }
@@ -445,6 +515,10 @@ final class AppState: ObservableObject {
         add("\(Catalog.displayName) \(Catalog.variant)", Catalog.target, Paths.targetFile)
         if settings.vision { add("Vision projector", Catalog.projector, Paths.projectorFile) }
         if kind == .llama, let draft = Catalog.activeLlamaDraft { add("DSpark draft", draft, Paths.llamaDraftFile(draft)) }
+        if kind == .splash {
+            if Catalog.draftEnabled { for f in SplashEngine.draftFiles { add("DFlash2 draft", f, Paths.modelFile(f)) } }
+            for extra in Catalog.model.llamaFiles { add(extra.label, extra.file, Paths.modelFile(extra.file)) }
+        }
         if kind == .llama {
             for extra in Catalog.model.llamaFiles { add(extra.label, extra.file, Paths.modelFile(extra.file)) }
             if let loop = Catalog.model.llamaLoop { add("Loop file", loop, Paths.modelFile(loop)) }
@@ -488,6 +562,15 @@ final class AppState: ObservableObject {
             }
         }
         try await verifyIfNeeded(Paths.targetFile, sha: Catalog.target.sha256, label: "Verifying model")
+        if kind == .splash {
+            for extra in Catalog.model.llamaFiles {
+                try await verifyIfNeeded(Paths.modelFile(extra.file), sha: extra.file.sha256, label: "Verifying \(extra.label.lowercased())")
+            }
+            if let draft = SplashEngine.draftFiles.first, Catalog.draftEnabled {
+                try await verifyIfNeeded(Paths.modelFile(draft), sha: draft.sha256, label: "Verifying DFlash2 draft")
+            }
+            Paths.linkModelFiles() // the n-gram table as the GGUF's last part, as Splash loads it
+        }
         if kind == .llama {
             for extra in Catalog.model.llamaFiles {
                 try await verifyIfNeeded(Paths.modelFile(extra.file), sha: extra.file.sha256, label: "Verifying \(extra.label.lowercased())")
@@ -522,13 +605,13 @@ final class AppState: ObservableObject {
         let measured = measuresMemory
         // The context is never shrunk on its own: the user lowers the slider until it fits in memory.
         // (A measured engine is checked after the downloads, with its exact numbers.)
-        if !measured, !plan.fits {
+        if !measured, kind != .splash, !plan.fits {
             notice = "\(MemoryPlanner.formatTokens(settings.contextTokens)) of context doesn't fit in memory with \(Catalog.displayName) under this Mac's GPU limit. Lower the context to \(MemoryPlanner.formatTokens(plan.maxContext)) or less\(settings.vision ? " (or turn off Vision input)" : "") and start again."
             return
         }
         // Never start an engine bigger than the memory that's free now: its GPU memory can't be compressed or
         // swapped, and taking it from other apps can freeze the screen until macOS restarts. The context isn't shrunk.
-        if !measured, let blocker = freeMemoryBlocker() {
+        if !measured, kind != .splash, let blocker = freeMemoryBlocker() {
             notice = blocker
             return
         }
@@ -562,8 +645,19 @@ final class AppState: ObservableObject {
                         m = s
                     }
                 }
+                // The draft only speeds answers up: when it alone keeps the model from starting, start without it.
+                if !m.fits || freeMemoryBlocker(for: m) != nil, let lean = await planWithoutDraft(ubatch: m.ubatch) {
+                    m = lean
+                }
+                // Auto context: still too big, so start with the largest context that fits now.
+                if settings.autoContext, !m.fits || freeMemoryBlocker(for: m) != nil {
+                    activity = .transfer(label: "Finding the largest context that fits", received: 0, total: 0, rate: 0)
+                    let smaller = await fitContext(upTo: settings.contextTokens, ubatch: m.ubatch)
+                    activity = .idle
+                    if let smaller { m = smaller }
+                }
                 guard m.fits else {
-                    let lower = m.maxContext >= 16_384 ? " Lower the context to \(MemoryPlanner.formatTokens(m.maxContext)) or less\(settings.vision ? " (or turn off Vision input)" : "") and start again." : " Turn off Vision input or the DSpark draft, or lower the context, and start again."
+                    let lower = m.maxContext >= 16_384 ? " Lower the context to \(MemoryPlanner.formatTokens(m.maxContext)) or less\(settings.vision ? " (or turn off Vision input)" : "") and start again." : " Turn off Vision input or the \(Catalog.model.draftLabel), or lower the context, and start again."
                     let raise = needsGPULimitRaise ? " Or press Raise GPU limit on the Overview page: it fits your \(Int(settings.memoryCeilingGB)) GB ceiling." : ""
                     let streamed = m.streamedLayers > 0 ? " even with every expert streamed from the SSD" : ""
                     notice = "\(MemoryPlanner.formatTokens(settings.contextTokens)) with \(Catalog.displayName) needs \(MemoryPlanner.formatGiB(m.usedBytes)) of GPU memory (measured)\(streamed), more than this Mac's \(MemoryPlanner.formatGiB(m.budgetBytes)) limit." + lower + raise
@@ -573,15 +667,38 @@ final class AppState: ObservableObject {
                     notice = blocker
                     return
                 }
-                context = settings.contextTokens
+                context = m.contextTokens
                 launchPlan = m
+            } else if kind == .splash {
+                // Splash sizes its own memory within --max-memory, streaming the experts and the n-gram table
+                // through what its floors leave. Its budget is the ceiling, or less when that much isn't free now.
+                let available = Hardware.availableMemoryBytes() ?? budgetBytes
+                let budget = min(budgetBytes, available - MemoryPlanner.startHeadroomBytes)
+                var p = MemoryPlanner.splashPlan(context: settings.contextTokens, budgetBytes: budget, vision: settings.vision)
+                if !p.fits, settings.autoContext, p.maxContext >= 16_384 {
+                    p = MemoryPlanner.splashPlan(context: p.maxContext / 4096 * 4096, budgetBytes: budget, vision: settings.vision)
+                }
+                guard p.fits else {
+                    notice = "Splash needs at least \(MemoryPlanner.formatGiB(p.usedBytes)) for \(MemoryPlanner.formatTokens(p.contextTokens)) of context; \(MemoryPlanner.formatGiB(max(0, budget))) is free for it now. Close apps\(settings.vision ? ", turn off Vision input" : "") or lower the context, and start again."
+                    return
+                }
+                context = p.contextTokens
+                launchPlan = p
             } else {
                 // Without the measurer (it is built with the engine): the formula's plan, checked above.
                 context = settings.contextTokens
                 launchPlan = MemoryPlanner.plan(engine: kind, context: context, budgetBytes: budgetBytes, vision: settings.vision)
             }
-            let options = launchOptions(kind: kind, context: context, ubatch: launchPlan.ubatch, streamedLayers: launchPlan.streamedLayers)
+            var options = launchOptions(kind: kind, context: context, ubatch: launchPlan.ubatch,
+                                        streamedLayers: launchPlan.streamedLayers, draft: !launchPlan.draftDropped)
+            if kind == .splash { options.memoryCeilingGB = launchPlan.budgetBytes / MemoryPlanner.gib }
+            if context < settings.contextTokens {
+                notice = "Auto context: started with \(MemoryPlanner.formatTokens(context)) of context, the most that fits in the memory free now (\(MemoryPlanner.formatTokens(settings.contextTokens)) is set)\(launchPlan.draftDropped ? ", without the draft model" : ""). Close apps and restart the engine for more\(settings.vision ? ", or turn off Vision input" : "")."
+            } else if launchPlan.draftDropped {
+                notice = "\(Catalog.displayName) started without its draft model: with it, \(MemoryPlanner.formatTokens(context)) of context doesn't fit in the memory free now. Answers come without speculative decoding (slower); close apps or lower the context to get it back."
+            }
             streamingNow = launchPlan.streamedLayers > 0 ? launchPlan : nil
+            runningPlan = launchPlan
             runningEngine = kind
             runningSignature = launchSignature
             wiredBeforeStart = RAMStats.read()?.wired
@@ -689,6 +806,7 @@ final class AppState: ObservableObject {
             servedContext = nil
             runningSignature = nil
             streamingNow = nil
+            runningPlan = nil
         }
         logTail = Array(engine.recentLog.suffix(14))
     }

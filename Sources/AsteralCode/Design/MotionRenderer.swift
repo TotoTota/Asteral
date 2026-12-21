@@ -74,33 +74,22 @@ extension DesignRenderer {
     // MARK: Inspection
 
     /// Plays the piece frame by frame and returns the motion report for the model, with how many issues it found.
-    /// Blocks are ingredients: a script that only calls blocks (with new text) has no motion of its own.
-    static func blocksOnly(_ design: DesignProject) -> String? {
-        guard let js = try? String(contentsOf: design.folder.appendingPathComponent("script.js"), encoding: .utf8), js.contains("blocks") else { return nil }
-        let code = js.replacingOccurrences(of: #"//[^\n]*|/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
-        let own = ["tween(", "track(", "envelope(", "set(", "lerp(", "progress("].reduce(0) { $0 + code.components(separatedBy: $1).count - 1 }
-        let used = MotionBlocks.names.filter { code.range(of: #"\b\#($0)\s*\("#, options: .regularExpression) != nil }.count
-        guard used >= 2, own < 6 else { return nil }
-        return "- [custom] The piece is assembled from motion blocks (\(used) used) with almost no motion of your own (\(own) tween/track/set calls). Blocks are ingredients: write the hero moment, the scene transitions and the camera yourself with tween, track and set, specific to this concept."
-    }
-
     func motionInspect(_ design: DesignProject) async -> (report: String, issues: Int) {
         guard let info = await motionLoad(design) else {
-            var lines = ["The motion kit didn't load. index.html must keep its scripts in order: asteral-runtime.js, asteral-motion.js, script.js."]
+            var lines = ["The motion player didn't load. index.html must keep <script src=\"asteral-runtime.js\"> and <script src=\"asteral-motion.js\"> before the piece's own script, and define window.MOTION and window.renderAt(t)."]
             if !consoleErrors.isEmpty { lines.append("Console errors:\n" + consoleErrors.prefix(8).map { "- " + $0 }.joined(separator: "\n")) }
             return (lines.joined(separator: "\n"), 1)
         }
         var lines: [String] = []
         var count = 0
-        // The beat sheet: the plan inspect compares against.
+        // An optional beat sheet (older pieces): the plan inspect compares against.
         var beats: Any = []
         let beatsURL = design.folder.appendingPathComponent("beats.json")
         if let data = try? Data(contentsOf: beatsURL) {
             if let obj = try? JSONSerialization.jsonObject(with: data) {
                 beats = (obj as? [String: Any])?["beats"] ?? (obj as? [Any] ?? [])
-                if (beats as? [Any])?.isEmpty ?? true { lines.append("- beats.json has no beats: list every beat with at, target, move, ease and duration."); count += 1 }
             } else { lines.append("- beats.json isn't valid JSON."); count += 1 }
-        } else { lines.append("- beats.json is missing: write the beat sheet (concept, principles, scenes, beats) before animating."); count += 1 }
+        }
         let beatsJSON = (try? JSONSerialization.data(withJSONObject: beats)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
         let json = await eval("JSON.stringify(motion.__inspect(\(beatsJSON)))") as? String ?? ""
         let r = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
@@ -108,13 +97,21 @@ extension DesignRenderer {
         var head = "Played \(Self.fmt(info.duration))s at \(info.fps) fps, \(info.width)×\(info.height)"
         head += info.scenes.isEmpty ? ", no scenes declared" : ", \(info.scenes.count) scene\(info.scenes.count == 1 ? "" : "s") (\(scenes))"
         head += ", \(r["elements"] as? Int ?? 0) elements checked over \(r["samples"] as? Int ?? 0) frames."
-        if info.scenes.isEmpty { lines.append("- No scenes in motion.setup: list them ({ name, start, end }) so the timeline and checks can use them."); count += 1 }
+        if info.scenes.isEmpty { lines.append("- No scenes declared: list them in window.MOTION.scenes ({ name, start, end }) so the timeline and checks can use them."); count += 1 }
+        if !info.hasRender { lines.append("- Nothing draws the frames: define window.renderAt = t => { … } (a pure function of t)."); count += 1 }
         let errors = (r["errors"] as? [[String: Any]] ?? []).map { "at \($0["t"] ?? 0)s: \($0["message"] ?? "")" }
         if !errors.isEmpty { lines.append("Script errors in render(t):\n" + errors.prefix(6).map { "- " + $0 }.joined(separator: "\n")); count += errors.count }
         let console = consoleErrors.filter { !$0.contains("motion render(t) failed") }
         if !console.isEmpty { lines.append("Console errors:\n" + console.prefix(6).map { "- " + $0 }.joined(separator: "\n")); count += console.count }
-        if let note = Self.blocksOnly(design) { lines.append(note); count += 1 }
-        let issues = r["issues"] as? [[String: Any]] ?? []
+        // Canvas pieces (pixel art, dither) have few elements to measure: compare the rendered pixels instead.
+        let canvasPiece = (r["elements"] as? Int ?? 0) < 4
+        if canvasPiece {
+            let found = await pixelChecks(info)
+            lines += found
+            count += found.count
+        }
+        // The element measurements (moves, staggers, dead time) don't apply to a piece drawn on one canvas.
+        let issues = (r["issues"] as? [[String: Any]] ?? []).filter { !canvasPiece || ($0["kind"] as? String) == "scenes" }
         if !issues.isEmpty {
             lines.append("Issues, in time order:\n" + issues.prefix(30).map { i in
                 let t = (i["t"] as? NSNumber)?.doubleValue ?? 0
@@ -127,6 +124,56 @@ extension DesignRenderer {
     }
 
     nonisolated static func fmt(_ t: Double) -> String { String(format: "%.2f", t) }
+
+    /// Pixel-level checks for pieces drawn on a canvas: the same t gives the same pixels, something moves, no
+    /// blank frames, and a loop ends where it starts.
+    func pixelChecks(_ info: MotionInfo) async -> [String] {
+        let d = info.duration, step = 1 / Double(info.fps)
+        var out: [String] = []
+        let probe = d * 0.61
+        guard let a = await motionFrame(at: probe) else { return ["- [render] Frames didn't render."] }
+        _ = await motionFrame(at: d * 0.13)
+        if let b = await motionFrame(at: probe), Self.difference(Self.signature(a), Self.signature(b)) > 0.002 {
+            out.append("- \(Self.fmt(probe))s [nondeterministic] The same time gave different pixels: renderAt depends on real time, timers, Math.random or state from earlier frames. Compute every pixel from t (seeded random only).")
+        }
+        var sigs: [[UInt8]] = []
+        for k in 0..<8 {
+            let t = (Double(k) + 0.5) / 8 * d
+            guard let cg = await motionFrame(at: t) else { continue }
+            let sig = Self.signature(cg)
+            sigs.append(sig)
+            if let lo = sig.min(), let hi = sig.max(), Int(hi) - Int(lo) < 6 {
+                out.append("- \(Self.fmt(t))s [blank] The frame is a single flat color: check that the scene for this time draws something.")
+            }
+        }
+        if sigs.count > 1, Swift.zip(sigs, sigs.dropFirst()).allSatisfy({ Self.difference($0, $1) < 0.001 }) {
+            out.append("- [static] Nothing changes across the piece: renderAt draws the same frame at every t.")
+        }
+        if info.loop, let first = await motionFrame(at: 0), let last = await motionFrame(at: max(0, d - step)),
+           Self.difference(Self.signature(first), Self.signature(last)) > 0.08 {
+            out.append("- \(Self.fmt(d))s [loop] loop is on but the last frame doesn't lead back into the first: return to the opening state by the end.")
+        }
+        return out
+    }
+
+    /// A small grayscale thumbnail of a frame, for comparing frames.
+    nonisolated static func signature(_ cg: CGImage) -> [UInt8] {
+        let w = 64, h = 36
+        var px = [UInt8](repeating: 0, count: w * h)
+        px.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return px
+    }
+
+    /// Mean absolute difference of two signatures, 0…1.
+    nonisolated static func difference(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1 }
+        return Double(Swift.zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }) / Double(a.count * 255)
+    }
 
     // MARK: Pictures for the model
 
@@ -238,7 +285,7 @@ enum MotionExport {
                        progress: @escaping (Int, Int) -> Void = { _, _ in }) async -> String? {
         let renderer = given ?? DesignRenderer()
         guard let info = await renderer.motionLoad(design, transparent: codec == .prores) else {
-            return "The motion kit didn't load; check index.html's scripts."
+            return "The motion player didn't load; check that index.html loads asteral-motion.js and defines window.renderAt."
         }
         defer { renderer.webView.setValue(true, forKey: "drawsBackground") }
         let fps = override ?? info.fps

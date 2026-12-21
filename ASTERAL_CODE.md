@@ -1,6 +1,6 @@
 # Asteral Code: plan
 
-Asteral Code is a native Mac app for writing professional code with the local model served by Asteral (Qwen4-35B-A3B, Looped Qwen 4 or Inkling 2 Mini; Qwen3.8-27B until December 12, 2026).
+Asteral Code is a native Mac app for writing professional code with the local model served by Asteral (Qwen4-35B-A3B, Looped Qwen 4, Inkling 2 Mini or Muse Glimmer 1.5; Qwen3.8-27B until December 12, 2026).
 
 - **Interaction model:** conversation-first, like the Claude Code desktop app. You give a task, the agent works through it with tools, and you review the changes.
 - **Editor tools:** Cursor-style, beside the conversation: file tree, editor, inline edit, Tab autocomplete, diff review, terminal.
@@ -167,6 +167,15 @@ Be realistic about quality: Claude Design runs on Opus 4.7, while Asteral Design
   - [x] Two built-in systems: Asteral Nebula and Clean neutral.
   - [x] Build new ones from a codebase (read-only) or from notes. Each produces `tokens.css`, `system.md` and a style-guide page.
   - [x] Designs use the system's tokens and rules.
+  - [x] **Setup form** like Claude Design's ("Set up your design system"): name (required), blurb, GitHub link (cloned
+    shallowly, no hooks), a folder on this Mac, a Figma link, files (fonts, logos, images, documents), a website and
+    notes, then **Continue to generation →**.
+  - [x] **Generation checklist:** eight stages (sources, README, fonts and tokens, foundations, brand assets,
+    components, UI kit, caveats) tick as Nova works; a stopped run can continue.
+  - [x] **Review:** each style-guide section gets Looks good / Needs work (Needs work asks Nova to redo only that
+    section); the README's caveats are listed. A **missing brand fonts** banner offers Upload fonts….
+  - [x] **Draft / Published**, **Default for new designs** (one at a time), Remix, Download as .zip, Duplicate, Show
+    in Finder, Delete.
 - [x] **Self-check:**
   - [x] `inspect_design` and `look_at_design` tools.
   - [x] One automatic render-and-review pass after every change.
@@ -194,29 +203,41 @@ Be realistic about quality: Claude Design runs on Opus 4.7, while Asteral Design
 
 Not planned (cloud-only in Claude Design): Canva export, organization sharing links, group chats.
 
+### Claude Design parity (December 2026)
+- [x] **Home** (Design with no design open): a prompt card (attach, website look, design system, Send), a chip that
+  opens the new-design panel, and tabs **Recent · Your designs · Examples · Design systems** with thumbnails.
+  Right-click a design: Open, Duplicate, Duplicate as template, Delete….
+- [x] **New design panel:** Prototype (Wireframe or High fidelity) · Slide deck (Use speaker notes) · From template
+  (only your own templates, made with Duplicate as template) · Other (document, landing page, social, animated video).
+  Project name required; design system picker defaults to the system marked Default (drafts are labelled).
+- [x] **Design skills** (`Agent/DesignSkills.swift`): interactive-prototype, make-a-deck, make-tweakable,
+  frontend-design, wireframe, make-a-doc. The composer's + menu has "Skills and design systems" (switching the
+  system restyles from the next message).
+- [x] **Edit** (inspector): click an element for a card with type, colour, padding, radius, opacity, offset and
+  width; changes are live and saved to `edits.css` without a model call. Double-click edits text.
+- [x] **Draw:** pin elements, sketch, box areas and add notes on the design (⌥ measures gaps), then **Send to Nova**:
+  the marked-up picture (when the model can see) and a list of each mark go into the box.
+- [x] **Undo / Redo Nova's passes** (⌘Z, ⇧⌘Z, or the ⋯ menu): the design is kept before each message (last 20).
+- [x] **Present** or **Present with speaker notes** (`<aside class="notes">`): a notes window with current and next
+  slide, timer and clock; slides go to a second display when there is one.
+- [x] **Comments** have checkboxes ("Send N to Nova") and Send now. **Tweaks** with none yet offer **Ideas**.
+- [x] **Export:** PPTX editable or as screenshots; the handoff sheet has Asteral Code and Other coding agents (a
+  copy-ready prompt and Download .zip).
+- [x] A page at Desktop 1440 in a narrow window is scaled to fit, so the canvas and the Tweaks card stay inside the
+  window.
+
 ### Motion (a Design kind)
 
 Motion design for video, animated by the local model in plain HTML, CSS, SVG and JavaScript. No animation libraries or outside tools: Asteral's own small kit, WebKit and AVFoundation.
 
 - [x] **Motion kit** (`asteral-motion.js`, `MotionKit.swift`): `motion.render(t => …)` is a pure function of time, so playback, scrubbing and export show the same frame for the same t. CSS and Web Animations are synced to the same clock. Helpers: easing curves (including bezier and spring), `tween`, `track`, `envelope`, `set`, masked `split` (words, chars, lines), `drawPath`, seeded `random`.
-- [x] **The method in the prompt** (`MotionPrompt.swift`): concept, then the motion principles that matter for this piece, then `beats.json` (scenes and every beat timed before any code), then code one scene at a time, then checks. Craft rules use concrete numbers: easing, durations, stagger, overlap, reading time, title-safe area, settle.
+- [x] **`motion-design` skill** (December 2026, `MotionSkill.swift`): replaces the blocks library and the templates. Pixel-art or dithered motion in one self-contained `index.html` (vanilla HTML, CSS and JS) that defines `window.MOTION` and `window.renderAt(t)`; Asteral renders frame i at t = i / fps. It covers integer scaling, palettes, Bayer and error-diffusion dithering, a timeline helper, a 5×7 pixel font and a checklist. Inlined in Design motion projects; loadable with `use_skill` in Code and Cowork. Canvas pieces get pixel checks (same t gives the same frame, no blank frames, something moves, loops close).
 - [x] **`inspect_motion`**: plays the piece at 20 fps and measures it. Reports script errors, frames that depend on real time, starts with no stagger, too much moving at once, dead time, text on screen too briefly, linear moves, pops, clipped text, title-safe, overlaps, off-frame, slow exits, no settle at the end, and each beat in `beats.json` against when it really plays. Motion is measured relative to the parent, so a camera push doesn't hide what the children do.
 - [x] **`look_at_motion`** (Vision on): contact sheets labelled with time and scene, plus a motion-path picture (dots every 0.1 s). With `times`, larger single frames.
 - [x] **Automatic rounds**: after each change, the inspection runs (up to the fix-round setting, max 3), and only reports with issues go back to the model. In the first round, a fresh-eyes director review (a separate request without the conversation) looks at the pictures.
 - [x] **Canvas timeline**: play/pause, scrub, scene blocks, loop, space and arrow keys. Commenting pauses playback.
 - [x] **Export**: MP4 (H.264, HEVC) and ProRes 4444 MOV (keeps transparency), rendered frame by frame through AVFoundation, with optional motion blur (5 samples per frame, averaged with Accelerate). Also a poster frame as PNG.
-- [x] **Motion library**: "Save as motion reference" keeps a piece the user liked. The closest saved piece goes into later prompts. It only ever holds the model's own work.
 - [x] **Test**: `--motion-test [dir]` (headless, no model) checks the kit, the inspection on a good and a flawed piece, the pictures, frame-exactness, the canvas and all three exports.
-- [x] **Motion blocks** (`motion.blocks`, `MotionBlocks.swift`, shipped inside `asteral-motion.js`): 39 tested ingredients, written for Asteral from scratch. Effect ideas come from public galleries; no code was copied.
-  - **Text:** reveal, typewriter, scramble, rotate, flap, shine, gradient, outline, glitch, highlight, echo.
-  - **Data:** count, odometer, bars, chart, ring, dots.
-  - **Shapes:** draw, pop, burst, orbit, followPath.
-  - **Scenes and camera:** scene, transition (wipe, blinds, pixels, shutter, circle, slash), camera, parallax, cards, lowerThird, marquee, attention, glare.
-  - **Backgrounds:** aurora, particles, lines, floor, stars, grain, confetti. These draw on canvas.
-  - **Contract:** each block takes `at`, `dur`, `ease`, `stagger` and `out`, and returns a pure function of t with `.start` and `.end`.
-  - **In the prompt:** the catalogue (about 1.5K tokens) tells the model that blocks are ingredients. It must write the hero moment, transitions and camera itself. `inspect_motion` flags `[custom]` when a script is built only from blocks.
-  - **Inspection:** blocks that animate by changing content (typing, decoding, counting) mark their element with `data-mk-self`, so the movement checks skip it.
-  - **Test:** `--blocks-test [dir] [--quick]` plays a 36-second gallery that uses every block. It checks for script errors, frame-exactness (canvas included), the inspection and the `[custom]` check, then exports `gallery.mp4`.
 - [x] **Pacing** (`Pacing.swift`): a thinking budget per step, enforced by llama.cpp `thinking_budget_tokens` (Settings → Agent → Thinking length). If the model is cut off at the output limit, it continues automatically. Streamed text reaches the transcript about 8× a second. The working row shows a time estimate learned from finished turns (`data/code/turn-times.json`).
 
 ## Layout shell
@@ -416,34 +437,55 @@ captures and screenshots.
   left alone.
 - The agent's own `fetch_url` keeps no cookies at all.
 
+## Skills you choose
+
+Type `/` in any box: the commands, then every skill (built-in and your own). `/skill-name what to do` sends the request
+with that skill's instructions, so Nova follows it without deciding to load it. The book button in the box lists the
+skills too and has Manage skills… (Customize → Skills).
+
+Customize → Skills: each skill has an On/Off switch (a skill that is off is hidden from Nova, the / menu and the book
+button) and a ⋯ menu (use it in a new message, show in Finder, remove: your own skills go to the Trash). **Import…**
+takes a skill folder or a .zip. **New skill** offers *Create with Nova…* (a Cowork chat running the built-in
+`skill-creator` skill: a few questions, then it writes `<name>/SKILL.md`) or a blank SKILL.md.
+
+## Composer: rewind, context, queue and suggestions
+
+- **Rewind list:** `/rewind`, or Esc twice in an empty box, lists your past messages (newest first). Pick one, then
+  Restore code and conversation, Restore conversation, Restore code, **Summarize from here** (that message and what
+  follows become one summary, earlier messages stay), or Never mind. Arrow keys and ⏎ work.
+- **Context meter:** the ring and "NN% context" at the right of the box. Click for the breakdown (system prompt, memory,
+  tools, messages, tool results, files and images, free), scaled to the engine's measured count, with Compact and
+  Rewind. `/context` prints the same.
+- **Queue:** while Nova works, ⏎ queues the message above the box (Edit, Remove). Queued messages go one at a time as
+  each turn ends; Stop puts them back in the box. `/btw` still asks a side question without waiting.
+- **Suggested prompt:** after a turn, a gray suggestion in the empty box, taken from Nova's closing offer (or "Run the
+  tests" / "Commit these changes" after edits). Tab or → accepts it.
+- **Questions:** Nova can ask with the `ask_user` tool: a card with 2–4 choices, your own answer, or Skip. Unattended
+  runs don't wait: Nova picks the most reasonable choice and says so.
+- **Comments on a diff:** in the Changes view (unified), hover a line and press + to comment; "Send N comments to Nova"
+  (⇧⌘⏎) sends them as one message, queued if Nova is busy.
+
+## Where a code session works
+
+Under the box of a code session: the folder (click to switch or choose another), Local (it runs on this Mac), and the
+git branch.
+
 ## Instruction following
 
-Local models lose precise instructions in long contexts and compactions. Asteral Code keeps them in front of the model
-and checks them with evidence, without touching the model. Settings → Agent has both switches; both are on by default.
+Pinned requirements were removed in December 2026: the extra request after every message and the reminders cost
+time on a local model without enough benefit. What stays:
 
-**1. Pinned requirements**
-- After each message, a short request with thinking off pulls out what you explicitly asked for or forbade: names,
-  formats, files to leave alone, libraries to use or avoid. It updates the session's list: earlier items stay,
-  cancelled ones go.
-- The list appears as a card in the chat, where you can unpin an item or add one.
-- When the conversation has grown (6K tokens or 8 tool batches since), the list is appended to the latest tool result.
-  It's appended for good rather than resent, so the prompt cache keeps hitting.
-- `/compact` keeps the list word for word. A conversation rewind restores the list as it was.
+- **Task list kept current.** `todo_write` has a short form (`complete: [2], start: 3`) so updating costs a few
+  tokens. If three tool batches pass with unfinished tasks and no update, a one-line note on the last tool result
+  asks the agent to update the list (appended for good, so the prompt cache keeps hitting).
+- **Final review** against your request, at Medium and XHigh, with evidence from running the code.
 
-**2. Enforced, not just remembered**
-- "Don't change/touch X" makes X read-only: the file tools refuse it and the sandbox denies writes to it.
-- "No new dependencies" is checked against `package.json`, `requirements*.txt`, `pyproject.toml`, `Cargo.toml`,
-  `go.mod`, `Package.swift`, `Gemfile` and `Podfile`.
-- A forbidden literal text is looked for in added lines, and a required file is checked to exist.
+## Thinking less (Qwen)
 
-**3. Fresh review**
-- At the end of a task that changed files, a reviewer that never saw the conversation gets only:
-  - your request;
-  - the pinned list (with the harness's own verdicts for the enforced kinds);
-  - the changes measured from the task's checkpoint, as diffs.
-- It returns met or not met for each requirement, with the evidence.
-- Failures go back to the agent as up to two fix rounds. The card then shows Met or Not met with the reason.
-- When there are pinned requirements, this replaces the self-review.
+- XHigh steps that plan (the first step after your message, or after a tool error or a failed check) can think up to
+  16K tokens. Steps that carry on after tool results that worked get 6K (Settings → Thinking length scales both).
+- The system prompt tells the model to keep thinking decisive and never write code or the answer in its thinking,
+  where Qwen otherwise drafts everything twice.
 
 ## Reasoning loops
 
@@ -540,6 +582,13 @@ Tested with the real agent in Auto mode against a scripted model:
 
 ## Artifacts
 
+**Decks, documents, whiteboards and spreadsheets** (December 2026, `ArtifactKinds.swift`, `SheetFormula.swift`,
+`UI/ArtifactViewers.swift`): `create_artifact` takes `kind` deck, doc, whiteboard or sheet with a short source (deck
+and doc: Markdown; whiteboard: small JSON of nodes, arrows and notes, positions optional; sheet: CSV with `=` formulas).
+Each opens in a native viewer in the Artifacts library: slides with thumbnails, a readable page, a whiteboard you can
+pan, zoom and edit, a grid with a formula bar. Exports: PPTX/PDF, DOCX/PDF/Markdown, PNG/SVG, XLSX/CSV. Passing `id`
+without content gives the model the current source, including your edits. Available in Code, Cowork and Design.
+
 The agent's `create_artifact` tool makes a standalone page for things better seen than read: reports, dashboards,
 charts, diagrams, explainers and small tools.
 
@@ -547,6 +596,19 @@ charts, diagrams, explainers and small tools.
 - Passing the same `id` makes a new version, and earlier versions stay viewable.
 - The page can export HTML, open the page in your browser, show it in Finder, ask Nova to change it, or delete it.
 - Artifacts stay on this Mac in `data/code/artifacts`; nothing is published.
+
+**Editing artifacts** (`UI/ArtifactNova.swift`):
+- **Edit with Nova** in every viewer's header (a selection shows as a chip). The request goes to the session that made
+  the artifact; while Nova works the field shows progress with Show chat and Stop, and the viewer reloads after.
+- **Version history:** each version says You or Nova and when; Restore saves the old one as the newest.
+- **Docs:** Read / Edit. Edit is a Markdown editor with autosave; selected text has Edit with Nova and Ask Nova about
+  this….
+- **Decks:** Present (full screen; arrows, space, click; N shows speaker notes; Esc ends), drag thumbnails to reorder,
+  new / duplicate / delete slides, an Edit slide panel with title, text and speaker notes (`Notes:` lines).
+- **Sheets:** edit cells in place, select ranges; type `=` and a description, then **Write this formula** (Keep or
+  Discard); **Fix with Nova** on formula errors; cells Nova changed are outlined with Undo; Insert chart (bar or line)
+  from a range; right-click Ask Nova.
+- **Whiteboards:** drag an area, then Ask Nova about this or Turn into a doc or deck; shapes and colours menus.
 
 ## Images
 
@@ -574,6 +636,37 @@ message, copy it, show it (or the generated project file) in Finder, or jump to 
 - **Finished sites:** when a turn builds or serves a site, the local address from the answer, or the one a new
   background job printed, opens in the Preview.
 
+## Harness tools (December 2026)
+
+Ideas taken from DeepSeek Harness (deepseek-ai/deepseek-harness, MIT) and from Claude Code's public tool reference:
+
+- **apply_patch:** one call changes several files, or several places far apart in one file, in the
+  `*** Begin Patch` format. Every file's new text is worked out first, so a hunk that doesn't match changes
+  nothing. Hunks are found by their context (exact, then ignoring trailing spaces, then indentation) after the
+  `@@` line. Writes go through the same path as edit_file: backups, the Changes tab and checkpoints.
+- **Argument checks:** each call is checked against its tool's schema before it runs. Numbers, booleans and
+  arrays sent as text are fixed. Anything else comes back as one line per field (`edits[0].new_string is
+  missing`), so the model corrects exactly that.
+- **Long command output:** output over 30,000 characters is saved whole in `data/code/outputs`. The model gets
+  the start, the end and the file's path, and can grep it or read it in parts.
+- **web_fetch:** reads a documentation page or text file in coding sessions, after the user approves web access.
+- **Figma:** see below.
+- **MCP images:** images an MCP tool returns (a rendered frame, a screenshot) go to the model when vision is on.
+
+## Figma
+
+Settings → Figma takes a personal access token you create in Figma (Settings → Security → Personal access tokens,
+with File content read access). The agent then gets three read-only tools: `figma_file` (pages, frames, components,
+styles), `figma_node` (exact layer specs: size, auto layout, fills, radius, text styles) and `figma_image` (a
+rendered frame, which it can look at with vision on). This works on every Figma plan. Figma's MCP servers aren't
+used: the remote one accepts only the clients in Figma's MCP catalog (others get HTTP 403), and the desktop one
+needs a paid Dev or Full seat. The token stays in `data/code/figma-token` and is sent only to api.figma.com.
+
+The same tools also run as an MCP server: `AsteralCode --figma-mcp` (stdio, protocol 2025-06-18). Settings → MCP
+servers → Figma installs it (asking for the token, which it saves to the same file), and any other MCP client on
+this Mac can run the command. While it's installed, the built-in copies of the tools are left out so the model
+doesn't see them twice.
+
 ## MCP marketplace
 
 **Settings → MCP servers → Marketplace** installs ready-made servers into Asteral Code's own `data/code/mcp.json`:
@@ -600,6 +693,20 @@ message, copy it, show it (or the generated project file) in Finder, or jump to 
 - **Tested:** sign-in was tested against a mock OAuth server. The real services haven't been tried from here.
 
 ## Preview tab
+
+**Annotate** (the pencil-and-scribble button in the address bar, also in a Cowork task's browser), like Claude's
+browser: hover shows each element's selector; click picks it (a numbered pin); hold ⌥ over another element to measure
+the gap to the last picked one; the pen, box and note tools draw on the page; ⌫ removes the last mark, esc leaves.
+**Send** puts a screenshot with the marks (when the model can see images) and a list of what was marked (selectors,
+text, positions) into the chat box, where you add what to change.
+
+**Nova's browser** (`browser_open`, `browser_read`, `browser_act`, `browser_screenshot`): when a task needs a site,
+Nova opens it, reads its text and a numbered list of links, buttons and fields, clicks, types, chooses options,
+scrolls and goes back. In Code it uses this tab (it opens by itself); a Cowork task with web access gets its own
+browser in the task panel. You can scroll, click and type in it too. It stores nothing on disk, is separate from your
+own browser, never types into password fields or types card numbers (it asks you to do sign-ins and payments), asks
+before its first page and before clicking or typing unless the session allows it, and in plan mode only reads.
+`--browser-test <dir>` checks all of it against a local page.
 
 The web preview identifies as current Safari, so sites serve their modern, responsive pages, and fits fixed-width
 pages to the pane automatically. A zoom menu (fit, 50–150%) and a phone-width view (iPhone user agent, 390 px) are

@@ -56,15 +56,21 @@ struct CoworkTaskPanel: View {
         let changes = session.coworkChanges
         let pending = changes.filter { !$0.kept }
         ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
-                Color.clear.frame(height: 8)
+            // One quiet column, sections divided by hairlines (no stacked cards); empty sections stay out of the way.
+            VStack(alignment: .leading, spacing: 0) {
+                Color.clear.frame(height: 6)
                 section("progress", "Progress", systemImage: "list.bullet.circle", trailing: CoworkPhase.text(session)) { progress }
+                if let browser = session.browser {
+                    section("browser", "Browser", systemImage: "globe", trailing: browser.loading ? "loading…" : nil) { CoworkBrowserView(model: browser, annotator: browser.annotator, session: session) }
+                }
                 section("outputs", "Outputs", systemImage: "doc.richtext", trailing: session.coworkResults.isEmpty ? nil : "\(session.coworkResults.count)") { outputs }
-                section("context", "Context", systemImage: "folder", trailing: nil) { context }
-                section("changes", "Changes", systemImage: "arrow.triangle.2.circlepath",
-                        trailing: pending.isEmpty ? (changes.isEmpty ? nil : "all reviewed") : "\(pending.count) to review") { changeList(changes, pending) }
+                if !changes.isEmpty {
+                    section("changes", "Changes", systemImage: "arrow.triangle.2.circlepath",
+                            trailing: pending.isEmpty ? "all reviewed" : "\(pending.count) to review") { changeList(changes, pending) }
+                }
+                section("context", "Context", systemImage: "folder", trailing: nil, last: true) { context }
             }
-            .padding(.horizontal, 12).padding(.bottom, 16)
+            .padding(.horizontal, 8).padding(.bottom, 16)
         }
     }
 
@@ -158,6 +164,16 @@ struct CoworkTaskPanel: View {
         Label(session.record.cowork?.web == true ? "Web and connectors on" : "No web or connectors", systemImage: "globe")
             .font(Typo.caption).foregroundStyle(Palette.ink2)
         Label(engine.modelName, systemImage: "cpu").font(Typo.caption).foregroundStyle(Palette.ink2)
+        // What this task drew on: the skills it loaded and the connectors it called.
+        let tools = session.record.items.filter { $0.kind == .tool && $0.status == .done }
+        let skills = Array(Set(tools.filter { $0.toolName == "use_skill" }.compactMap(\.detail))).sorted()
+        let connectors = Array(Set(tools.compactMap { t in t.toolName.flatMap { session.mcp.tool(named: $0)?.server } })).sorted()
+        if !skills.isEmpty {
+            Label("Skills: " + skills.joined(separator: ", "), systemImage: "book.closed").font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(2)
+        }
+        if !connectors.isEmpty {
+            Label("Connectors used: " + connectors.joined(separator: ", "), systemImage: "puzzlepiece.extension").font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(2)
+        }
         ForEach(session.record.memoryFiles, id: \.self) { f in
             Label(session.relative(f), systemImage: "text.book.closed").font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(1)
         }
@@ -232,7 +248,7 @@ struct CoworkTaskPanel: View {
     }
 
     /// A section with a header that folds it; the folded ones are remembered.
-    private func section<C: View>(_ key: String, _ title: String, systemImage: String, trailing: String?, @ViewBuilder _ content: () -> C) -> some View {
+    private func section<C: View>(_ key: String, _ title: String, systemImage: String, trailing: String?, last: Bool = false, @ViewBuilder _ content: () -> C) -> some View {
         let open = !prefs.folded.contains(key)
         return VStack(alignment: .leading, spacing: 8) {
             Button {
@@ -249,12 +265,10 @@ struct CoworkTaskPanel: View {
                 .frame(height: 30).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if open { VStack(alignment: .leading, spacing: 6) { content() }.padding(.bottom, 8) }
+            if open { VStack(alignment: .leading, spacing: 6) { content() }.padding(.bottom, 12) }
         }
         .padding(.horizontal, 10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
-        .padding(.bottom, 6)
+        .overlay(alignment: .bottom) { if !last { Rectangle().fill(Palette.hairline).frame(height: 1).padding(.horizontal, 10) } }
     }
 }
 
@@ -324,5 +338,60 @@ enum CoworkSteps {
         if reads > 0 { parts.append("\(reads) look\(reads == 1 ? "" : "s")") }
         if changes > 0 { parts.append("\(changes) change\(changes == 1 ? "" : "s")") }
         return parts.joined(separator: " · ")
+    }
+}
+
+
+/// Nova's browser in the Cowork panel: the live page Nova is reading or filling in. It is a real browser: the user can
+/// scroll, click and type in it too (sign-ins and payments are theirs to do). Separate from the user's own browser;
+/// nothing it loads is kept on disk.
+struct CoworkBrowserView: View {
+    @ObservedObject var model: PreviewModel
+    @ObservedObject var annotator: PageAnnotator
+    @ObservedObject var session: AgentSession
+    @EnvironmentObject var engine: EngineConnection
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button { model.webView.goBack() } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).disabled(!model.webView.canGoBack).help("Back")
+                Button { model.reload() } label: { Image(systemName: model.loading ? "xmark" : "arrow.clockwise") }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Reload")
+                Text(model.address.isEmpty ? "about:blank" : model.address)
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink2).lineLimit(1).truncationMode(.middle)
+                    .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.canvas))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.hairline))
+                    .textSelection(.enabled)
+                Button { annotator.toggle() } label: {
+                    Image(systemName: "pencil.and.scribble").foregroundStyle(annotator.active ? Palette.lilacStrong : Palette.ink2)
+                }
+                .buttonStyle(.plain).disabled(model.webView.url == nil)
+                .help("Annotate: select elements, draw and add notes, then send them to Nova")
+                Button { if let u = model.webView.url { NSWorkspace.shared.open(u) } } label: { Image(systemName: "safari") }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).disabled(model.webView.url == nil).help("Open in your browser")
+            }
+            .font(.system(size: 11, weight: .medium))
+            PreviewWebView(webView: model.webView)
+                .frame(height: 340)
+                .overlay(alignment: .bottom) {
+                    if annotator.active {
+                        AnnotateBar(annotator: annotator) {
+                            let page = model.address
+                            Task {
+                                guard let r = await annotator.collect(page: page) else { return }
+                                if let img = r.image, engine.supportsImages { session.attachments.append(img) }
+                                session.draft = r.text + session.draft
+                            }
+                        }
+                        .scaleEffect(0.9)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+            Text("Nova's own browser, separate from yours; nothing is kept after the task. You can scroll, click and type in it — sign-ins and payments are yours to do.")
+                .font(.system(size: 10.5)).foregroundStyle(Palette.ink3).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

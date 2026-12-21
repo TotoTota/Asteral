@@ -47,10 +47,13 @@ struct MCPEntry: Identifiable {
 /// The servers offered in Settings → MCP servers. Commands and URLs are the publishers' own (checked November 2026).
 enum MCPCatalog {
     static let entries: [MCPEntry] = [
-        MCPEntry(id: "figma", name: "Figma", publisher: "Figma (official)", blurb: "Read frames, components, variables and code hints from the file open in Figma.",
-                 monogram: "F", tint: 0xA259FF, kind: .remote("http://127.0.0.1:3845/mcp", oauth: false),
-                 needs: "The Figma desktop app with its MCP server turned on: Figma menu → Preferences → Enable Dev Mode MCP Server (Dev or Full seat).",
-                 docs: "https://help.figma.com/hc/en-us/articles/32132100833559"),
+        // Asteral's own server on Figma's free REST API (any plan). Figma's MCP servers need a paid seat (desktop) or
+        // an allowlisted client (remote), so they aren't offered.
+        MCPEntry(id: "figma", name: "Figma", publisher: "Asteral · Figma REST API", blurb: "Read Figma files on any plan: pages and frames, exact layer specs (sizes, auto layout, colors, type) and rendered frames.",
+                 monogram: "F", tint: 0xA259FF, kind: .local(Bundle.main.executablePath ?? "AsteralCode", ["--figma-mcp"]),
+                 fields: [.init(key: "FIGMA_TOKEN", label: "Personal access token", placeholder: "figd_…  (leave empty if it's already in Settings → Figma)")],
+                 needs: "A Figma personal access token, free on every plan: Figma → Settings → Security → Personal access tokens, with File content set to read. It runs inside Asteral Code; nothing else to install.",
+                 docs: "https://help.figma.com/hc/en-us/articles/8085703771159-Manage-personal-access-tokens"),
         MCPEntry(id: "blender", name: "Blender", publisher: "mcp-for-blender (community)", blurb: "Build and edit 3D scenes, objects, materials and renders in a running Blender.",
                  monogram: "B", tint: 0xE87D0D, kind: .local("uvx", ["mcp-for-blender"]),
                  needs: "uv (brew install uv) and the Blender add-on: run `uvx mcp-for-blender setup` once, then keep Blender open.",
@@ -133,6 +136,12 @@ enum MCPCatalog {
 
     @MainActor
     static func install(_ e: MCPEntry, values: [String: String], option: Bool) {
+        var values = values
+        if e.id == "figma" {
+            // The Figma token goes to data/code/figma-token (owner-only), shared with Settings → Figma, not into mcp.json.
+            if let t = values["FIGMA_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { Figma.setToken(t) }
+            values["FIGMA_TOKEN"] = nil
+        }
         var j = readConfig()
         var servers = j["mcpServers"] as? [String: Any] ?? [:]
         servers[e.id] = config(e, values: values, option: option)

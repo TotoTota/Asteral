@@ -430,7 +430,10 @@ private struct ShellSidebar: View {
                 NavRow(symbol: "square.on.square", title: "Artifacts", selected: isArtifactsPage) {
                     app.page = .artifacts(app.mode == .cowork ? .documents : .pages)
                 }
-                NavRow(symbol: "paintpalette", title: "Design", selected: app.mode == .design && app.page == nil) { app.switchMode(.design) }
+                NavRow(symbol: "paintpalette", title: "Design", selected: app.mode == .design && app.page == nil) {
+                    // Already in Design: back to its home.
+                    if app.mode == .design && app.page == nil { app.showDesignHome() } else { app.switchMode(.design) }
+                }
                 NavRow(symbol: "ellipsis", title: "More", selected: popup == .more || isMorePage) { popup = .more }
                     .overlay(alignment: .trailing) { MoreBadge(duo: app.duo, imagine: app.imagine).padding(.trailing, 10).allowsHitTesting(false) }
                     .popupAnchor(.more)
@@ -1021,39 +1024,7 @@ private struct ShellPageView: View {
         case .dashboard: LibraryView(page: .dashboard)
         case .customize: CustomizePage()
         case .duo: DuoMain() // Duet-style: the agent switcher and the tabs are in its header
-        case .imagine: WithListColumn(title: "Imagine", symbol: "photo.badge.plus") { ImagineSidebarContent() } main: { ImagineMain() }
-        }
-    }
-}
-
-/// Duo and Imagine keep their own list (agents, imaginations) in a column beside their screen.
-private struct WithListColumn<Column: View, Main: View>: View {
-    let title: String
-    let symbol: String
-    @ViewBuilder var list: Column
-    @ViewBuilder var main: Main
-    var body: some View {
-        HStack(spacing: 0) {
-            // The list starts below the title-bar strip (which takes clicks for moving the window), level with the
-            // header line of the screen beside it.
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: symbol).font(.system(size: 14)).foregroundStyle(Palette.lilacStrong)
-                    Text(title).font(Typo.title).foregroundStyle(Palette.ink)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 52)
-                .contentShape(Rectangle()).gesture(WindowDragGesture())
-                .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                list.padding(.top, 10)
-            }
-                .frame(width: 236)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .background(Palette.sidebar.opacity(0.6))
-                .environment(\.novaFooterHidden, true)
-            Rectangle().fill(Palette.hairline).frame(width: 1)
-            main.frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .imagine: ImagineMain() // like Duo: the imagination switcher and the tabs are in its header
         }
     }
 }
@@ -1232,7 +1203,7 @@ private struct ArtifactsHub: View {
             HStack {
                 Picker("", selection: Binding(get: { kind }, set: { app.page = .artifacts($0) })) {
                     Text("Documents").tag(ShellPage.Artifacts.documents)
-                    Text("Pages").tag(ShellPage.Artifacts.pages)
+                    Text("Artifacts").tag(ShellPage.Artifacts.pages)
                     Text("Images").tag(ShellPage.Artifacts.images)
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 300)
@@ -1245,7 +1216,7 @@ private struct ArtifactsHub: View {
                 switch kind {
                 case .documents: CoworkArtifactsPage().onAppear { app.reloadCowork() }
                 case .pages, .images:
-                    if app.project == nil {
+                    if app.project == nil && kind == .images {
                         Text("Open a project in Code to see the pages and images made in it.")
                             .font(Typo.body).foregroundStyle(Palette.ink2).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
@@ -1262,7 +1233,6 @@ private struct ArtifactsHub: View {
 private struct CustomizePage: View {
     enum Tab { case skills, connectors, systems }
     @State private var tab = Tab.skills
-    @State private var skills: [CoworkSkill] = []
     @EnvironmentObject var app: CodeApp
 
     var body: some View {
@@ -1280,66 +1250,37 @@ private struct CustomizePage: View {
                 VStack(alignment: .leading, spacing: 14) {
                     switch tab {
                     case .skills:
-                        HStack {
-                            Text("How Nova does a kind of work in Cowork tasks. It loads a skill when a task needs it; edit one to change how that work is done.")
-                                .font(Typo.body).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
-                            Spacer()
-                            Button("New skill") {
-                                let file = CoworkSkills.create(named: "my-skill")
-                                skills = CoworkSkills.all()
-                                NSWorkspace.shared.open(file)
-                            }
-                            .buttonStyle(PrimaryButtonStyle(height: 28))
-                        }
-                        VStack(spacing: 0) {
-                            ForEach(skills) { k in
-                                HStack(spacing: 10) {
-                                    Image(systemName: k.builtIn ? "book.closed" : "book.closed.fill").foregroundStyle(Palette.ink2).frame(width: 18)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(k.name).font(Typo.label).foregroundStyle(Palette.ink)
-                                        Text(k.description).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(2)
-                                    }
-                                    Spacer(minLength: 8)
-                                    Text(k.builtIn ? "Built in" : "Yours").font(Typo.caption).foregroundStyle(Palette.ink3)
-                                    Button("Open") { NSWorkspace.shared.open(k.folder.appendingPathComponent("SKILL.md")) }
-                                        .buttonStyle(SecondaryButtonStyle(height: 24))
-                                    Button { NSWorkspace.shared.activateFileViewerSelecting([k.folder]) } label: { Image(systemName: "folder") }
-                                        .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Show in Finder")
-                                }
-                                .padding(.horizontal, 12).padding(.vertical, 8)
-                                .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                            }
-                        }
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.surface))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        Text("Skills are in data/code/cowork/skills. The deck theme (colors and font) is skills/pptx/theme.json.")
-                            .font(Typo.caption).foregroundStyle(Palette.ink3)
+                        SkillsSettings()
                     case .connectors:
                         Text("Tools Nova can use in your tasks: notes, calendars, mail, messages and more. Cowork tasks use them when Connectors is on.")
                             .font(Typo.body).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
                         MCPMarketplace(mcp: app.mcp)
                     case .systems:
                         HStack {
-                            Text("Design systems give your designs their colors, type and components.")
+                            Text("Design systems give your designs their colors, type and components. Published ones are offered for new designs; the default is preselected.")
                                 .font(Typo.body).foregroundStyle(Palette.ink2)
                             Spacer()
                             Button("New design system") { app.showNewSystem = true }.buttonStyle(PrimaryButtonStyle(height: 28))
                         }
                         VStack(spacing: 0) {
                             ForEach(app.systems) { s in
-                                Button {
-                                    app.switchMode(.design)
-                                    app.open(system: s)
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "swatchpalette").foregroundStyle(Palette.ink2).frame(width: 18)
-                                        Text(s.name).font(Typo.body).foregroundStyle(Palette.ink)
-                                        Spacer()
-                                        Text(s.builtIn ? "Built in" : "Custom").font(Typo.caption).foregroundStyle(Palette.ink3)
+                                HStack(spacing: 8) {
+                                    Button {
+                                        app.switchMode(.design)
+                                        app.open(system: s)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "swatchpalette").foregroundStyle(Palette.ink2).frame(width: 18)
+                                            Text(s.name).font(Typo.body).foregroundStyle(Palette.ink)
+                                            Spacer()
+                                            SystemStatusPills(system: s)
+                                        }
+                                        .frame(height: 38).contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, 12).frame(height: 38).contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    SystemActionsMenu(system: s, inList: true)
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, 12)
                                 .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
                                 .contextMenu { if !s.builtIn { Button("Delete design system", role: .destructive) { app.delete(system: s) } } }
                             }
@@ -1355,7 +1296,6 @@ private struct CustomizePage: View {
         }
         .onAppear {
             if app.systems.isEmpty { app.systems = DesignStore.loadSystems() }
-            skills = CoworkSkills.all()
         }
     }
 }
@@ -1595,6 +1535,10 @@ struct CoworkHome: View {
         row("arrow.triangle.2.circlepath", "Looped Qwen 4", detail: "3 passes", checked: engine.modelID == "qwen4loop") {
             menu = nil
             if engine.modelID != "qwen4loop" { Task { await engine.switchModel(to: "qwen4loop") } }
+        }
+        row("sparkle", "Muse Glimmer 1.5", detail: "30B dense", checked: engine.modelID == "glimmer") {
+            menu = nil
+            if engine.modelID != "glimmer" { Task { await engine.switchModel(to: "glimmer") } }
         }
         divider
         caption("Effort")

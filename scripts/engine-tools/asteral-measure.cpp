@@ -23,6 +23,9 @@ namespace {
 
 struct sizes {
     double model = 0, context = 0, compute = 0;
+    // Weights in a CPU buffer that is not plain host memory (CPU_REPACK: the copy llama.cpp makes of weights kept on
+    // the CPU, e.g. with --n-cpu-ffn, in the layout its kernels want). Ordinary RAM, not memory-mapped.
+    double repack = 0;
     double total() const { return model + context + compute; }
 };
 
@@ -34,6 +37,15 @@ struct part {
 part breakdown(const llama_context * ctx) {
     part p;
     for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        // CPU_REPACK says it isn't a host buffer (its layout isn't the tensor's), but it lives in RAM, not on the GPU.
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const bool on_cpu = dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        if (!ggml_backend_buft_is_host(buft) && on_cpu) {
+            p.host.repack += mb.model;
+            p.host.context += mb.context;
+            p.host.compute += mb.compute;
+            continue;
+        }
         sizes & s = ggml_backend_buft_is_host(buft) ? p.host : p.device;
         s.model += mb.model;
         s.context += mb.context;
@@ -43,8 +55,9 @@ part breakdown(const llama_context * ctx) {
 }
 
 std::string json(const sizes & s) {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "{\"model\":%.0f,\"context\":%.0f,\"compute\":%.0f}", s.model, s.context, s.compute);
+    char buf[200];
+    snprintf(buf, sizeof(buf), "{\"model\":%.0f,\"context\":%.0f,\"compute\":%.0f,\"repack\":%.0f}",
+             s.model, s.context, s.compute, s.repack);
     return buf;
 }
 

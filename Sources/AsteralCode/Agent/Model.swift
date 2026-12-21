@@ -142,7 +142,7 @@ struct SessionRecord: Codable, Identifiable {
     var cowork: CoworkOptions?
     /// Duo agents: who the agent is (its name and the brief the user wrote).
     var duo: DuoOptions?
-    /// What the user explicitly asked for or forbade, pinned across the session (see Requirements).
+    /// Old pinned requirements (feature removed; kept so saved sessions decode) (see Requirement).
     var pinned: [Requirement] = []
 
     init(id: UUID = UUID(), title: String = "New session", project: String) {

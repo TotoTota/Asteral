@@ -85,7 +85,9 @@ struct ImagineChat: Codable, Identifiable, Equatable {
 enum ImagineStore {
     static var folder: URL { CodePaths.dir(CodePaths.data.appendingPathComponent("imagine", isDirectory: true)) }
     static var chats: URL { CodePaths.dir(folder.appendingPathComponent("chats", isDirectory: true)) }
-    static var images: URL { CodePaths.dir(folder.appendingPathComponent("images", isDirectory: true)) }
+    static var images: URL { imagesOverride ?? CodePaths.dir(folder.appendingPathComponent("images", isDirectory: true)) }
+    /// Snapshots point this at their own folder of demo images, so nothing is written to the user's data.
+    nonisolated(unsafe) static var imagesOverride: URL?
     static func image(_ name: String) -> URL { images.appendingPathComponent(name) }
 
     static func loadAll() -> [ImagineChat] {
@@ -162,11 +164,36 @@ struct ImagineEdit {
     var instruction: String
 }
 
+/// Imagine's screens, switched from the pill in its header (like Duo's tabs): every imagination, the open one, and
+/// every image.
+enum ImagineTab: String, CaseIterable, Identifiable {
+    case chats, chat, images
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .chats: return "Imaginations"
+        case .chat: return "Chat"
+        case .images: return "Images"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .chats: return "square.grid.2x2"
+        case .chat: return "bubble.left"
+        case .images: return "photo.on.rectangle.angled"
+        }
+    }
+}
+
 @MainActor
 final class ImagineModel: ObservableObject {
     @Published var chats: [ImagineChat] = []
     @Published var selected: UUID?
-    @Published var showGallery = false
+    @Published var tab: ImagineTab = .chat
+    /// The image settings panel beside the open chat.
+    @Published var showParams = false
+    /// The chat whose title is being edited in the header.
+    @Published var renaming: UUID?
     /// Images being drawn right now (shown in the sidebar and on Nova).
     @Published var generating = 0
     /// Live progress per item ("Frame 2 of 6"), not saved.
@@ -190,6 +217,20 @@ final class ImagineModel: ObservableObject {
         if selected == nil { selected = chats.first?.id }
     }
 
+    /// Snapshots: shows these chats without reading or saving anything.
+    func useDemo(_ demo: [ImagineChat], tab: ImagineTab) {
+        loaded = true
+        chats = demo
+        selected = demo.first?.id
+        self.tab = tab
+    }
+
+    /// Opens a chat on the Chat tab.
+    func open(_ id: UUID) {
+        selected = id
+        tab = .chat
+    }
+
     func chat(_ id: UUID?) -> ImagineChat? { chats.first { $0.id == id } }
 
     func update(_ id: UUID, _ change: (inout ImagineChat) -> Void) {
@@ -205,7 +246,7 @@ final class ImagineModel: ObservableObject {
         chats.insert(c, at: 0)
         ImagineStore.save(c)
         selected = c.id
-        showGallery = false
+        tab = .chat
         return c
     }
 
@@ -214,6 +255,7 @@ final class ImagineModel: ObservableObject {
         ImagineStore.delete(c)
         chats.removeAll { $0.id == id }
         if selected == id { selected = chats.first?.id }
+        if renaming == id { renaming = nil }
     }
 
     /// Sets the reference image from a file the user picked or dropped (copied into Imagine's folder).

@@ -27,6 +27,9 @@ enum DesignRuntime {
     .asteral-pin.sent { background: #B9E4E8; color: #1B4A50; }
     html.asteral-mode-comment *, html.asteral-mode-edit * { cursor: crosshair !important; }
     [contenteditable="true"].asteral-editing { outline: 2px solid #A88FE6 !important; outline-offset: 2px; cursor: text !important; }
+    .asteral-outline.asteral-selected { box-shadow: 0 0 0 4px rgba(168,143,230,.25); }
+    /* Speaker notes live inside each slide and only show in the presenter view. */
+    aside.notes { display: none !important; }
     """
 
     static let js = #"""
@@ -41,10 +44,14 @@ enum DesignRuntime {
         return s.length === 2 && s[0] > 0 ? s : [spec[1], spec[2]];
       };
       const hash = location.hash;
+      // Each frame carries its number, so edits.css selectors work on the canvas, in captures and in exports alike.
+      const stamp = () => frames().forEach((el, i) => { const n = String(i + 1); if (el.getAttribute('data-asteral-frame') !== n) el.setAttribute('data-asteral-frame', n); });
+      stamp();
 
       function canvas() {
         document.documentElement.classList.add('asteral-canvas');
         const layout = () => {
+          stamp();
           const avail = Math.max(200, window.innerWidth - 48);
           frames().forEach((el, i) => {
             let wrap = el.parentElement;
@@ -60,13 +67,15 @@ enum DesignRuntime {
             }
             const [w, h] = sizeOf(el);
             el.style.width = w + 'px'; el.style.height = h + 'px';
-            const s = Math.min(1, avail / w);
+            // The canvas zoom (null = fit the width).
+            const s = window.__asteralZoom || Math.min(1, avail / w);
             el.style.transform = 'scale(' + s + ')';
             wrap.style.width = (w * s) + 'px'; wrap.style.height = (h * s) + 'px';
             wrap.style.overflow = 'visible';
           });
         };
         layout();
+        window.__asteralLayout = layout;
         window.addEventListener('resize', layout);
         new MutationObserver(() => requestAnimationFrame(layout)).observe(document.body, { childList: true });
       }
@@ -81,6 +90,9 @@ enum DesignRuntime {
         document.documentElement.classList.add('asteral-present');
         let i = 0;
         const all = frames();
+        // Inside Asteral the app moves the slides (so a presenter-notes window follows); in a browser, the page does.
+        const host = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.asteralPresent;
+        const send = m => { try { host.postMessage(m); } catch (_) {} };
         const show = () => all.forEach((el, k) => {
           el.style.display = k === i ? '' : 'none';
           el.classList.toggle('asteral-present-frame', k === i);
@@ -89,15 +101,28 @@ enum DesignRuntime {
           el.style.width = w + 'px'; el.style.height = h + 'px';
           el.style.transform = 'translate(-50%, -50%) scale(' + s + ')';
         });
+        const go = k => { i = Math.max(0, Math.min(all.length - 1, k)); show(); return i; };
+        const move = k => { if (host) send({ type: 'go', index: Math.max(0, Math.min(all.length - 1, k)) }); else go(k); };
         Array.from(document.body.children).forEach(c => { if (!all.includes(c) && c.tagName !== 'SCRIPT' && !all.some(f => c.contains(f))) c.style.display = 'none'; });
         window.addEventListener('keydown', e => {
-          if (['ArrowRight', 'ArrowDown', ' ', 'PageDown'].includes(e.key)) { i = Math.min(all.length - 1, i + 1); show(); }
-          if (['ArrowLeft', 'ArrowUp', 'PageUp'].includes(e.key)) { i = Math.max(0, i - 1); show(); }
-          if (e.key === 'Escape') { try { window.webkit.messageHandlers.asteralPresent.postMessage('exit'); } catch (_) {} }
+          if (['ArrowRight', 'ArrowDown', ' ', 'PageDown'].includes(e.key)) { e.preventDefault(); move(i + 1); }
+          if (['ArrowLeft', 'ArrowUp', 'PageUp'].includes(e.key)) { e.preventDefault(); move(i - 1); }
+          if (e.key === 'Home') move(0);
+          if (e.key === 'End') move(all.length - 1);
+          if (e.key === 'Escape') send('exit');
         });
-        window.addEventListener('click', () => { i = (i + 1) % all.length; show(); });
+        window.addEventListener('click', () => move(host ? i + 1 : (i + 1) % all.length));
         window.addEventListener('resize', show);
         show();
+        // Speaker notes: <aside class="notes"> inside each slide.
+        const notes = () => all.map(f => {
+          const n = f.querySelector('aside.notes');
+          if (!n) return '';
+          const parts = Array.from(n.querySelectorAll('p, li')).map(p => p.textContent.trim().replace(/\s+/g, ' ')).filter(Boolean);
+          return parts.length ? parts.join('\n\n') : (n.textContent || '').trim().replace(/[ \t]+/g, ' ');
+        });
+        window.__asteralPresent = { go, get index() { return i; }, count: all.length, notes };
+        if (host) send({ type: 'ready', count: all.length, notes: notes() });
       }
 
       if (spec) {
@@ -110,6 +135,12 @@ enum DesignRuntime {
       const tweaks = document.createElement('link');
       tweaks.rel = 'stylesheet'; tweaks.href = 'tweaks.css';
       document.head.appendChild(tweaks);
+      // Style edits made with the canvas's Edit tool (index.html links edits.css; this keeps it if the link was lost).
+      if (!document.querySelector('link[href*="edits.css"], style[data-asteral-edits]')) {
+        const edits = document.createElement('link');
+        edits.rel = 'stylesheet'; edits.href = 'edits.css';
+        document.head.appendChild(edits);
+      }
 
       // Canvas bridge: only inside Asteral's canvas (not in captures, presenting or exported files).
       const host = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.asteralCanvas;
@@ -151,7 +182,7 @@ enum DesignRuntime {
         const place = (node, el) => {
           const r = el.getBoundingClientRect();
           node.style.left = (r.left + window.scrollX) + 'px'; node.style.top = (r.top + window.scrollY) + 'px';
-          if (node === outline) { node.style.width = r.width + 'px'; node.style.height = r.height + 'px'; }
+          if (node.classList.contains('asteral-outline')) { node.style.width = r.width + 'px'; node.style.height = r.height + 'px'; }
         };
         const target = e => { let el = e.target; while (el && isOurs(el) && el !== document.body) el = el.parentElement; return isOurs(el) ? null : el; };
         const leafText = el => el.children.length === 0 && (el.textContent || '').trim().length > 0;
@@ -159,9 +190,66 @@ enum DesignRuntime {
         document.addEventListener('mouseover', e => {
           if (mode === 'view') return;
           const el = target(e);
-          if (!el || (mode === 'edit' && !leafText(el))) { outline.style.display = 'none'; return; }
+          if (!el) { outline.style.display = 'none'; return; }
           outline.style.display = 'block'; place(outline, el);
         }, true);
+
+        // Edit mode: one click selects an element for the Edit inspector, a double-click edits its text.
+        let selected = null, editing = null;
+        const selBox = document.createElement('div');
+        selBox.className = 'asteral-outline asteral-selected';
+        document.body.appendChild(selBox);
+        const placeSel = () => { if (selected && selected.isConnected) { selBox.style.display = 'block'; place(selBox, selected); } else selBox.style.display = 'none'; };
+        // The element's position as a chain of tag:nth-of-type steps from its frame (or the body): stable while
+        // classes change, and the same on the canvas and in exports.
+        const chainOf = el => {
+          const fi = frameOf(el);
+          const root = fi >= 0 ? frames()[fi] : document.body;
+          const chain = [];
+          for (let e = el; e && e !== root && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+            const same = e.parentElement ? Array.from(e.parentElement.children).filter(c => c.tagName === e.tagName) : [e];
+            chain.unshift([e.tagName.toLowerCase(), same.indexOf(e) + 1]);
+          }
+          return { frame: fi >= 0 ? fi + 1 : 0, chain };
+        };
+        const px = v => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+        const pick = el => {
+          selected = el; placeSel();
+          const p = chainOf(el), cs = getComputedStyle(el), r = el.getBoundingClientRect();
+          host.postMessage({ type: 'pick', frame: p.frame, chain: p.chain, label: labelOf(el), text: leafText(el),
+            x: r.left, y: r.top, w: r.width, h: r.height,
+            styles: { color: cs.color, background: cs.backgroundColor, fontSize: px(cs.fontSize), fontWeight: parseInt(cs.fontWeight, 10) || 400,
+              lineHeight: cs.lineHeight === 'normal' ? 0 : px(cs.lineHeight), letterSpacing: cs.letterSpacing === 'normal' ? 0 : px(cs.letterSpacing),
+              paddingV: px(cs.paddingTop), paddingH: px(cs.paddingLeft), radius: px(cs.borderTopLeftRadius), opacity: +cs.opacity,
+              width: el.offsetWidth || Math.round(r.width), translate: cs.translate || 'none' } });
+        };
+        const startEdit = el => {
+          if (el.contentEditable === 'true') return;
+          const before = el.textContent;
+          const same = Array.from(document.querySelectorAll('body *')).filter(n => n.children.length === 0 && n.textContent === before);
+          const occurrence = same.indexOf(el);
+          editing = el;
+          host.postMessage({ type: 'editing', on: true });
+          el.contentEditable = 'true'; el.classList.add('asteral-editing'); el.focus();
+          const range = document.createRange(); range.selectNodeContents(el);
+          const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+          const finish = commit => {
+            el.removeEventListener('keydown', onKey); el.removeEventListener('blur', onBlur);
+            el.contentEditable = 'false'; el.classList.remove('asteral-editing');
+            editing = null;
+            host.postMessage({ type: 'editing', on: false });
+            if (!commit) { el.textContent = before; return; }
+            const after = el.textContent;
+            if (after !== before) {
+              const p = pathOf(el);
+              host.postMessage({ type: 'text', frame: p.frame, path: p.path, label: labelOf(el), oldText: before, newText: after, occurrence });
+            }
+            requestAnimationFrame(placeSel);
+          };
+          const onKey = k => { if (k.key === 'Enter' && !k.shiftKey) { k.preventDefault(); el.blur(); } if (k.key === 'Escape') { k.preventDefault(); k.stopPropagation(); finish(false); el.blur(); } };
+          const onBlur = () => finish(true);
+          el.addEventListener('keydown', onKey); el.addEventListener('blur', onBlur);
+        };
 
         document.addEventListener('click', e => {
           if (mode === 'view') return;
@@ -170,30 +258,25 @@ enum DesignRuntime {
           if (mode === 'comment') {
             e.preventDefault(); e.stopPropagation();
             const p = pathOf(el);
-            host.postMessage({ type: 'select', frame: p.frame, path: p.path, label: labelOf(el), tag: el.tagName.toLowerCase() });
-          } else if (mode === 'edit' && leafText(el) && el.contentEditable !== 'true') {
+            const r = el.getBoundingClientRect();
+            host.postMessage({ type: 'select', frame: p.frame, path: p.path, label: labelOf(el), tag: el.tagName.toLowerCase(),
+                               x: r.left, y: r.top, w: r.width, h: r.height });
+          } else if (mode === 'edit') {
+            if (el.contentEditable === 'true') return; // a click inside the text being edited
             e.preventDefault(); e.stopPropagation();
-            const before = el.textContent;
-            const same = Array.from(document.querySelectorAll('body *')).filter(n => n.children.length === 0 && n.textContent === before);
-            const occurrence = same.indexOf(el);
-            el.contentEditable = 'true'; el.classList.add('asteral-editing'); el.focus();
-            const range = document.createRange(); range.selectNodeContents(el);
-            const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
-            const finish = commit => {
-              el.removeEventListener('keydown', onKey); el.removeEventListener('blur', onBlur);
-              el.contentEditable = 'false'; el.classList.remove('asteral-editing');
-              if (!commit) { el.textContent = before; return; }
-              const after = el.textContent;
-              if (after !== before) {
-                const p = pathOf(el);
-                host.postMessage({ type: 'text', frame: p.frame, path: p.path, label: labelOf(el), oldText: before, newText: after, occurrence });
-              }
-            };
-            const onKey = k => { if (k.key === 'Enter' && !k.shiftKey) { k.preventDefault(); el.blur(); } if (k.key === 'Escape') { k.preventDefault(); finish(false); el.blur(); } };
-            const onBlur = () => finish(true);
-            el.addEventListener('keydown', onKey); el.addEventListener('blur', onBlur);
+            pick(el);
           }
         }, true);
+        document.addEventListener('dblclick', e => {
+          if (mode !== 'edit') return;
+          const el = target(e);
+          if (!el || !leafText(el) || el.contentEditable === 'true') return;
+          e.preventDefault(); e.stopPropagation();
+          startEdit(el);
+        }, true);
+        document.addEventListener('keydown', e => {
+          if (mode === 'edit' && e.key === 'Escape' && selected && !editing) { e.preventDefault(); selected = null; placeSel(); host.postMessage({ type: 'deselect' }); }
+        });
 
         let pins = [];
         const drawPins = () => {
@@ -209,7 +292,7 @@ enum DesignRuntime {
             dot.style.left = (r.right + window.scrollX - 4) + 'px'; dot.style.top = (r.top + window.scrollY + 4) + 'px';
           });
         };
-        window.addEventListener('resize', () => requestAnimationFrame(drawPins));
+        window.addEventListener('resize', () => requestAnimationFrame(() => { drawPins(); placeSel(); }));
 
         window.__asteralCanvas = {
           setMode(m) {
@@ -217,9 +300,22 @@ enum DesignRuntime {
             document.documentElement.classList.remove('asteral-mode-comment', 'asteral-mode-edit');
             if (m !== 'view') document.documentElement.classList.add('asteral-mode-' + m);
             outline.style.display = 'none';
+            if (m !== 'edit') { selected = null; placeSel(); }
           },
           showPins(list) { pins = list || []; drawPins(); },
-          setVar(name, value) { document.documentElement.style.setProperty(name, value); setTimeout(drawPins, 0); },
+          setVar(name, value) { document.documentElement.style.setProperty(name, value); setTimeout(() => { drawPins(); placeSel(); }, 0); },
+          setZoom(z) { window.__asteralZoom = z || null; if (window.__asteralLayout) window.__asteralLayout(); setTimeout(() => { drawPins(); placeSel(); }, 0); },
+          // The Edit tool's rules, shown live (the linked edits.css is switched off so removed rules disappear too).
+          setEditsCSS(css) {
+            let st = document.getElementById('asteral-edits-live');
+            if (!st) { st = document.createElement('style'); st.id = 'asteral-edits-live'; st.setAttribute('data-asteral-edits', ''); document.head.appendChild(st); }
+            st.textContent = css;
+            document.querySelectorAll('link[href*="edits.css"]').forEach(l => { l.disabled = true; });
+            requestAnimationFrame(() => { placeSel(); drawPins(); });
+          },
+          refreshSelection() { if (selected && selected.isConnected) requestAnimationFrame(() => pick(selected)); },
+          editSelected() { if (selected && leafText(selected)) startEdit(selected); },
+          clearSelection() { selected = null; placeSel(); },
           resolves(frame, path) { return !!resolve(frame, path); },
           pathOfSelector(css) { const el = document.querySelector(css); return el ? pathOf(el) : null; },
         };

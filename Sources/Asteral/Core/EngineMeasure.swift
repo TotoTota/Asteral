@@ -9,7 +9,9 @@ enum EngineMeasure {
         var model: Double
         var context: Double
         var compute: Double
-        var total: Double { model + context + compute }
+        /// Weights llama.cpp copies into RAM in its CPU kernels' layout (CPU_REPACK; dense layers on the CPU).
+        var repack: Double?
+        var total: Double { model + context + compute + (repack ?? 0) }
     }
     struct Part: Decodable {
         var device: Sizes
@@ -107,12 +109,13 @@ enum EngineMeasure {
         let t = r.target!
         let draftDevice = (r.draft?.device.total ?? 0) + (r.draft_layer_inputs ?? 0)
         var slices: [MemoryPlan.Slice] = [.init(id: "weights", label: "Weights", bytes: t.device.model)]
-        if r.draft != nil { slices.append(.init(id: "draft", label: "DSpark draft", bytes: draftDevice)) }
+        if r.draft != nil { slices.append(.init(id: "draft", label: Catalog.model.draftLabel, bytes: draftDevice)) }
         if let v = r.mmproj, v.device.total > 0 { slices.append(.init(id: "vision", label: "Vision", bytes: v.device.total)) }
         slices.append(.init(id: "attn", label: "Compute", bytes: t.device.compute))
         slices.append(.init(id: "kv", label: "KV cache", bytes: t.device.context))
         let mapped = t.host.model + (r.draft?.host.model ?? 0)
-        let host = t.host.context + t.host.compute + (r.draft.map { $0.host.context + $0.host.compute } ?? 0)
+        let host = t.host.context + t.host.compute + (t.host.repack ?? 0)
+            + (r.draft.map { $0.host.context + $0.host.compute + ($0.host.repack ?? 0) } ?? 0)
             + (r.mmproj?.host.total ?? 0) + (r.draft_layer_inputs ?? 0)
         let ctx = Double(max(1, context))
         let perToken = t.device.context / ctx + t.device.compute / ctx * Double(smallestUbatch) / Double(max(1, ubatch))

@@ -79,6 +79,7 @@ private struct CoworkChatView: View {
     var body: some View {
         HStack(spacing: 0) {
             ConversationView(session: session, customHeader: AnyView(header), emptyState: AnyView(empty))
+                .environment(\.coworkPanelOpen, panel == .task)
                 .frame(minWidth: 420, maxWidth: .infinity).clipped()
             if let panel {
                 ResizeDivider(width: Binding(get: { wide ? max(panelWidth, 560) : panelWidth }, set: { panelWidth = $0; wide = false }),

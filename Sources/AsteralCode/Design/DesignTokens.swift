@@ -161,7 +161,7 @@ struct DesignTokens: Codable, Equatable {
         func date(_ u: URL) -> Date? { (try? fm.attributesOfItem(atPath: u.path)[.modificationDate]) as? Date }
         if let tokens = load(folder) {
             if let j = date(file(folder)), (date(css) ?? .distantPast) < j {
-                try? tokens.css().write(to: css, atomically: true, encoding: .utf8)
+                try? (tokens.css() + DesignFonts.css(folder)).write(to: css, atomically: true, encoding: .utf8)
             }
             return tokens
         }
@@ -174,7 +174,7 @@ struct DesignTokens: Codable, Equatable {
     /// Saves edited tokens: tokens.json, tokens.css, and the copy in every design that uses the system.
     static func save(_ tokens: DesignTokens, system: DesignSystem, designs: [DesignProject]) {
         try? tokens.json().write(to: file(system.folder), options: .atomic)
-        let css = tokens.css()
+        let css = tokens.css() + DesignFonts.css(system.folder)
         try? css.write(to: system.folder.appendingPathComponent("tokens.css"), atomically: true, encoding: .utf8)
         for d in designs where d.systemID == system.id {
             try? css.write(to: d.folder.appendingPathComponent("design-system.css"), atomically: true, encoding: .utf8)

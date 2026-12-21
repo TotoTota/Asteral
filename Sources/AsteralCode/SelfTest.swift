@@ -89,6 +89,86 @@ enum CodeSelfTest {
             let c = tv.textStorage!.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
             check(c == Highlighter.keyword, "highlight: editor storage gets keyword color")
         }
+        do {
+            // Figma links and layer specs (no network).
+            let a = try? Figma.parse("https://www.figma.com/design/AbCdEf1234567890/My-App?node-id=12-34&t=x")
+            let b = try? Figma.parse("https://www.figma.com/design/AbCdEf1234567890/branch/BrAnCh123456/My-App")
+            check(a?.key == "AbCdEf1234567890" && a?.node == "12:34" && b?.key == "BrAnCh123456" && (try? Figma.parse("not a link")) == nil,
+                  "figma: file key and node id from a link, branches, bad references refused")
+            let frame: [String: Any] = ["type": "FRAME", "name": "Card", "id": "1:2", "layoutMode": "VERTICAL", "itemSpacing": 12.0,
+                                        "paddingTop": 16.0, "paddingRight": 16.0, "paddingBottom": 16.0, "paddingLeft": 16.0, "cornerRadius": 12.0,
+                                        "absoluteBoundingBox": ["width": 320.0, "height": 180.0],
+                                        "fills": [["type": "SOLID", "color": ["r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0]]]]
+            let text: [String: Any] = ["type": "TEXT", "name": "Title", "id": "1:3", "characters": "Hello",
+                                       "style": ["fontFamily": "Inter", "fontWeight": 600.0, "fontSize": 20.0, "lineHeightPx": 28.0]]
+            let fs = Figma.summary(frame), ts = Figma.summary(text)
+            check(fs.contains("320×180") && fs.contains("auto-layout vertical gap 12 pad 16/16/16/16") && fs.contains("fill #FFFFFF")
+                  && fs.contains("radius 12") && ts.contains("text \"Hello\"") && ts.contains("font Inter 600 20/28"),
+                  "figma: layer specs as compact lines (size, auto layout, fills, radius, text style)")
+        }
+        do {
+            // apply_patch: several hunks, an @@ anchor, whitespace-tolerant matching, add/delete/move, all or nothing.
+            let src = "import os\n\ndef a():\n    return 1\n\ndef b():\n    x = 2   \n    return x\n"
+            let patch = """
+            *** Begin Patch
+            *** Update File: app.py
+            @@ def a():
+            -    return 1
+            +    return 10
+            @@ def b():
+            -    x = 2
+            +    x = 3
+                 return x
+            *** Add File: new.py
+            +print("hi")
+            *** Delete File: old.py
+            *** End Patch
+            """
+            let ops = try? Patch.parse(patch)
+            var out: String?
+            if case .update(_, _, let hunks)? = ops?.first { out = try? Patch.apply(hunks, to: src, path: "app.py") }
+            check(ops?.count == 3 && out == "import os\n\ndef a():\n    return 10\n\ndef b():\n    x = 3\n    return x\n"
+                  && ops?[1] == .add(path: "new.py", content: "print(\"hi\")\n") && ops?[2] == .delete(path: "old.py")
+                  && Patch.paths(patch) == ["app.py", "new.py", "old.py"],
+                  "apply_patch: two anchored hunks (trailing spaces tolerated), add and delete parsed")
+            let bad = try? Patch.parse("*** Begin Patch\n*** Update File: app.py\n-    return 99\n+    return 1\n*** End Patch")
+            var failed = false
+            if case .update(_, _, let hunks)? = bad?.first { failed = (try? Patch.apply(hunks, to: src, path: "app.py")) == nil }
+            check(failed && (try? Patch.parse("no header")) == nil, "apply_patch: a hunk that isn't in the file fails (nothing applied); a malformed patch is refused")
+            // Thinking: Qwen's XHigh plans with 16K, carries on with 6K after tool results that worked, plans again after errors.
+            let tl = ThinkingLength.balanced
+            check(tl.budget(effort: "xhigh", firstStep: true) == 16_384 && tl.budget(effort: "xhigh", firstStep: false) == 6_144
+                  && tl.budget(effort: "xhigh", firstStep: false, afterError: true) == 16_384
+                  && tl.budget(effort: "xhigh", firstStep: false, uncappedXHigh: true) == nil,
+                  "thinking: XHigh carries on with 6K after working tools, 16K to plan or after an error")
+            // The figma MCP server lists the same three tools as the built-in ones, with input schemas.
+            let mcpTools = FigmaMCPServer.tools
+            check(mcpTools.compactMap { $0["name"] as? String } == ["figma_file", "figma_node", "figma_image"]
+                  && mcpTools.allSatisfy { ($0["inputSchema"] as? [String: Any])?["type"] as? String == "object" },
+                  "figma mcp: lists figma_file, figma_node and figma_image with input schemas")
+        do {
+            let cmds = AgentSession.skillCommands()
+            let req = CoworkSkills.skill("motion-design").map { AgentSession.skillRequest($0, task: "a dithered logo reveal") } ?? ""
+            check(cmds.contains { $0.0 == "/motion-design" } && req.contains("# Skill: motion-design") && req.hasSuffix("a dithered logo reveal"),
+                  "skills: / lists skills; /name loads the skill's instructions before the request")
+            check(AgentBrowser.definitions.count == 4 && AgentBrowser.looksSecret("4111 1111 1111 1111") && !AgentBrowser.looksSecret("call 555 0100"),
+                  "browser: four tools; card numbers are never typed")
+            let ask = Permission.check(tool: "browser_act", args: [:], mode: .acceptEdits, workspace: Workspace(root: CodePaths.root), sessionAllows: [], verifyCommands: [])
+            let planDeny = Permission.check(tool: "browser_act", args: [:], mode: .plan, workspace: Workspace(root: CodePaths.root), sessionAllows: [], verifyCommands: [])
+            if case .ask = ask, case .deny = planDeny { check(true, "browser: clicking and typing ask first; plan mode only reads") }
+            else { check(false, "browser: clicking and typing ask first; plan mode only reads") }
+        }
+            // Tool arguments: slips fixed, the rest reported by path.
+            let schema: [String: Any] = ["type": "object", "required": ["path", "edits"], "properties": [
+                "path": ["type": "string"], "limit": ["type": "integer"], "all": ["type": "boolean"],
+                "edits": ["type": "array", "items": ["type": "object", "required": ["old_string", "new_string"],
+                                                     "properties": ["old_string": ["type": "string"], "new_string": ["type": "string"]]]]]]
+            let ok = ToolArgs.validate(["path": "a", "limit": "20", "all": "true", "edits": #"[{"old_string":"x","new_string":"y"}]"#], schema: schema)
+            let ko = ToolArgs.validate(["edits": [["old_string": "x"]]], schema: schema)
+            check(ok.problems.isEmpty && ok.args["limit"] as? Int == 20 && ok.args["all"] as? Bool == true && (ok.args["edits"] as? [Any])?.count == 1
+                  && ko.problems.contains("path is missing") && ko.problems.contains("edits[0].new_string is missing"),
+                  "tool arguments: numbers, booleans and arrays sent as text are fixed; missing fields are named by path")
+        }
         let d = LineDiff.diff(old: "a\nb\nc\n", new: "a\nB\nc\nd\n")
         check(LineDiff.counts(d) == (2, 1), "diff: counts added and removed lines")
         do {
@@ -201,6 +281,57 @@ enum CodeSelfTest {
                 check(XcodeEnv.find() == nil, "simulator: no Xcode on this Mac is detected as missing (Command Line Tools alone don't count)")
             }
         }
+        // Design: duplicates, your templates, speaker notes and the design skills.
+        MainActor.assumeIsolated {
+            let systems = DesignStore.loadSystems()
+            guard let nebula = systems.first(where: { $0.id == "builtin-nebula" }), let neutral = systems.first(where: { $0.id == "builtin-neutral" }) else {
+                check(false, "design: built-in systems load"); return
+            }
+            let d = DesignStore.create(title: "Selftest deck", kind: .slides, system: nebula)
+            try? "<section class=\"slide\">Hello</section>".write(to: d.entry, atomically: true, encoding: .utf8)
+            try? "/* mine */".write(to: d.folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
+            func text(_ dir: URL, _ f: String) -> String? { try? String(contentsOf: dir.appendingPathComponent(f), encoding: .utf8) }
+            let copy = DesignStore.duplicate(d)
+            let all = DesignStore.loadDesigns()
+            check(copy.map { c in c.id != d.id && c.sessionID != d.sessionID && c.title == "Selftest deck copy" && text(c.folder, "index.html") == text(d.folder, "index.html")
+                    && text(c.folder, "styles.css") == "/* mine */" && all.contains { $0.id == c.id } } ?? false,
+                  "design: Duplicate copies the files under a new id with a new chat")
+            let before = DesignStore.loadTemplates().count
+            let t = DesignStore.saveTemplate(d)
+            let listed = DesignStore.loadTemplates()
+            check(t != nil && listed.count == before + 1 && listed.contains { $0.id == t?.id } && !DesignStore.loadDesigns().contains { $0.id == t?.id },
+                  "design: Duplicate as template lists it under your templates, not as a design")
+            let fromT = t.flatMap { DesignStore.create(from: $0, title: "From template", system: neutral) }
+            check(fromT.map { $0.systemID == neutral.id && $0.kind == .slides && $0.title == "From template" && text($0.folder, "styles.css") == "/* mine */"
+                    && text($0.folder, "design-system.css") == neutral.tokens } ?? false,
+                  "design: a design from a template copies its files and takes the chosen design system")
+            if let t { DesignStore.deleteTemplate(t) }
+            check(DesignStore.loadTemplates().count == before, "design: deleting a template removes it from the list")
+            var notes = d
+            notes.speakerNotes = true
+            check(DesignPrompt.build(design: notes, system: nebula, canSee: false).contains("aside class=\"notes\"")
+                  && !DesignPrompt.build(design: d, system: nebula, canSee: false).contains("Speaker notes (on"),
+                  "design: speaker notes reach Nova's prompt only when the deck asks for them")
+            for x in [d] + [copy, fromT].compactMap({ $0 }) { DesignStore.delete(x) }
+            let skills = ["interactive-prototype", "make-a-deck", "make-tweakable", "frontend-design", "wireframe", "make-a-doc"]
+            check(skills.allSatisfy { name in CoworkSkills.skill(name).map { $0.builtIn && $0.body.split(separator: "\n").count >= 30 && !$0.description.isEmpty } ?? false },
+                  "design skills: the six built-in design skills load")
+            check(CoworkSkills.skill("make-a-deck").map { AgentSession.skillRequest($0, task: "A deck").contains("aside class=\"notes\"") } ?? false
+                  && CoworkSkills.skill("make-tweakable").map { $0.body.contains("tweaks.json") } ?? false,
+                  "design skills: /make-a-deck brings the notes rules, make-tweakable the tweaks.json format")
+            check(!CoworkSkills.promptList().contains("make-a-deck") && CoworkSkills.promptList().contains("pptx"),
+                  "design skills: Cowork's skill list keeps its document skills and leaves out the design ones")
+        }
+        ArtifactKinds.selfTest(check)
+        MainActor.assumeIsolated { SessionExtrasTest.run(check) }
+        DesignSystemFlow.selfTest(check)
+        CanvasEdits.selfTest(check)
+        // Sheets: "=" and words asks Nova for a formula; its reply is read back as a formula.
+        check(SheetAI.isDescription("=total revenue of oat drinks") && !SheetAI.isDescription("=SUM(B2:B6)")
+              && !SheetAI.isDescription("=IF(A2>1,\"big one\",\"small one\")") && !SheetAI.isDescription("=A2 AND B2"),
+              "artifact sheet: = followed by words is a description, a formula is not")
+        check(SheetAI.extract("Here it is:\n```\n=SUM(D2:D6)\n```") == "=SUM(D2:D6)" && SheetAI.extract("`=ROUND(B2*C2, 1)`.") == "=ROUND(B2*C2, 1)"
+              && SheetAI.extract("I can't do that") == nil, "artifact sheet: the formula is read out of Nova's reply")
         print(failures == 0 ? "All checks passed." : "\(failures) check(s) failed.")
         exit(failures == 0 ? 0 : 1)
     }

@@ -31,9 +31,25 @@ struct RAMCard: View {
         let help: String
     }
 
+    /// What the running engine added to Locked since it started (nil when it isn't running or started before
+    /// Asteral opened). Locked is the whole Mac's: macOS keeps a few GB locked of its own.
+    private func engineLocked(_ r: RAMStats) -> Double? {
+        guard app.engine.isRunning, let before = app.wiredBeforeStart else { return nil }
+        return min(r.wired, max(0, r.wired - before))
+    }
+
     private func parts(_ r: RAMStats) -> [Part] {
-        [Part(id: "wired", label: "Locked", bytes: r.wired, color: Palette.rose,
-              help: "macOS itself and GPU memory, which can't be compressed or swapped. A running engine's model and KV cache are here."),
+        var locked: [Part]
+        if let engine = engineLocked(r) {
+            locked = [Part(id: "engine", label: "Engine", bytes: engine, color: Palette.rose,
+                           help: "What Locked grew by since the engine started: its GPU memory (model, KV cache, compute, vision) and anything other apps locked meanwhile."),
+                      Part(id: "wired", label: "macOS locked", bytes: r.wired - engine, color: Palette.rose.opacity(0.45),
+                           help: "Memory macOS (and other apps' GPU use) kept locked before the engine started. It isn't the engine's.")]
+        } else {
+            locked = [Part(id: "wired", label: "Locked", bytes: r.wired, color: Palette.rose,
+                           help: "macOS itself and GPU memory, which can't be compressed or swapped. A running engine's model and KV cache are here.")]
+        }
+        return locked + [
          Part(id: "apps", label: "Apps in use", bytes: r.appsActive, color: Palette.lilacStrong,
               help: "App memory in active use. The engine doesn't count on getting it."),
          Part(id: "idle", label: "Apps idle", bytes: r.appsIdle, color: Palette.lilac,
@@ -69,7 +85,7 @@ struct RAMCard: View {
                 if !running {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 2).strokeBorder(Palette.ink2, style: StrokeStyle(lineWidth: 1, dash: [2, 2])).frame(width: 9, height: 9)
-                        Text("Engine needs \(MemoryPlanner.formatGiB(need))").font(Typo.caption).foregroundStyle(Palette.ink2).monospacedDigit()
+                        Text("Engine needs \(MemoryPlanner.formatGiB(plan.engineBytes)) + \(MemoryPlanner.formatGiB(MemoryPlanner.startHeadroomBytes)) headroom").font(Typo.caption).foregroundStyle(Palette.ink2).monospacedDigit()
                     }
                 }
                 ForEach(parts(r)) { p in
@@ -95,7 +111,9 @@ struct RAMCard: View {
                 // Activity Monitor leaves out most of the engine's GPU memory, so its real use is how much Locked grew.
                 let grown = app.wiredBeforeStart.map { max(0, r.wired - $0) }
                 let actual = grown.map { "Locked grew by \(MemoryPlanner.formatGiB($0)) since it started" } ?? "it was started before Asteral opened"
-                Label("The engine is running: \(actual); \(plan.measured ? "measured" : "planned") \(MemoryPlanner.formatGiB(plan.usedBytes)) of GPU memory.",
+                let started = app.runningPlan ?? plan
+                let ram = started.hostBytes > 0.05 * MemoryPlanner.gib ? " + \(MemoryPlanner.formatGiB(started.hostBytes)) of RAM" : ""
+                Label("The engine is running: \(actual); \(started.measured ? "measured" : "planned") \(MemoryPlanner.formatGiB(started.usedBytes)) of GPU memory\(ram) when it started.",
                       systemImage: "cpu")
                     .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
             } else {

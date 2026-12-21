@@ -37,7 +37,7 @@ enum DesignKind: String, Codable, CaseIterable, Identifiable {
         case .landing: return "A marketing web page"
         case .wireframe: return "Low-fidelity layout to explore structure"
         case .social: return "Posts for social media"
-        case .motion: return "Animated video: titles, explainers, stings"
+        case .motion: return "Pixel-art or dithered motion video"
         }
     }
 
@@ -63,6 +63,22 @@ enum DesignKind: String, Codable, CaseIterable, Identifiable {
     }
 
     var isScrollingPage: Bool { frameSelector == nil }
+
+    /// The kind a prompt most likely asks for, from its words ("a pitch deck…" → slides). Prototype when nothing
+    /// points elsewhere. The new-design box uses this unless the kind was picked in its options.
+    static func infer(from prompt: String) -> DesignKind {
+        let text = prompt.lowercased()
+        func has(_ words: [String]) -> Bool {
+            words.contains { text.range(of: "\\b" + NSRegularExpression.escapedPattern(for: $0) + "\\b", options: .regularExpression) != nil }
+        }
+        if has(["motion", "animation", "animated", "animate", "video", "sting", "loop", "gif", "title sequence", "lower third", "kinetic"]) { return .motion }
+        if has(["deck", "decks", "slide", "slides", "presentation", "keynote", "pitch", "powerpoint", "pptx"]) { return .slides }
+        if has(["wireframe", "wireframes", "low-fi", "lo-fi", "low fidelity", "low-fidelity", "sketch out"]) { return .wireframe }
+        if has(["social", "instagram", "linkedin", "tweet", "twitter", "x post", "carousel", "story", "stories", "thumbnail", "quote card", "post", "posts"]) { return .social }
+        if has(["one-pager", "one pager", "onepager", "brief", "flyer", "poster", "printable", "a4", "resume", "cv", "case study", "datasheet", "data sheet", "newsletter", "invoice"]) { return .onepager }
+        if has(["landing", "homepage", "home page", "website", "web page", "webpage", "marketing page", "launch page", "pricing page", "site"]) { return .landing }
+        return .prototype
+    }
 }
 
 /// A design: its own folder (index.html, styles.css, script.js, assets/) and the chat that builds it.
@@ -74,6 +90,8 @@ struct DesignProject: Codable, Identifiable, Equatable {
     var sessionID: UUID
     var created = Date()
     var updated = Date()
+    /// Slide decks: Nova writes speaker notes in each slide (`<aside class="notes">`), from the new-design panel.
+    var speakerNotes: Bool?
 
     var folder: URL { DesignStore.designsRoot.appendingPathComponent(id.uuidString, isDirectory: true) }
     var entry: URL { folder.appendingPathComponent("index.html") }
@@ -87,6 +105,18 @@ struct DesignSystem: Identifiable, Equatable {
     var builtIn: Bool
     var sessionID: UUID?
     var source: String?
+    /// Publishing and the default (flags in system.json, read by the new-design flow):
+    /// - `published`: finished and offered in the new-design picker as is; a draft is still listed, marked "Draft"
+    ///   (`pickerLabel`). Built-in systems are always published.
+    /// - `isDefault`: preselected for new designs. At most one system has it; `DesignStore.defaultSystemID` finds
+    ///   it and `DesignStore.setDefault` moves it.
+    var published = false
+    var isDefault = false
+    /// A sentence or two about the product or company, from the setup form.
+    var blurb: String?
+
+    /// The name as the new-design picker shows it ("Acme · Draft" for drafts).
+    var pickerLabel: String { published ? name : "\(name) · Draft" }
 
     var rules: String { (try? String(contentsOf: folder.appendingPathComponent("system.md"), encoding: .utf8)) ?? "" }
     var tokens: String { (try? String(contentsOf: folder.appendingPathComponent("tokens.css"), encoding: .utf8)) ?? "" }
@@ -176,19 +206,19 @@ enum DesignStore {
         </html>
         """
         try? starter.write(to: d.entry, atomically: true, encoding: .utf8)
-        try? "/* Design styles */\n".write(to: d.folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
-        try? "// Design behaviour\n".write(to: d.folder.appendingPathComponent("script.js"), atomically: true, encoding: .utf8)
         if kind == .motion {
+            // A motion piece is one self-contained index.html (the motion-design skill); the player sits beside it.
             try? MotionKit.js.write(to: d.folder.appendingPathComponent(MotionKit.fileName), atomically: true, encoding: .utf8)
-            try? "/* Motion styles: the look of every element at rest. No CSS transitions or @keyframes. */\n.stage { background: var(--color-bg, #fff); }\n"
-                .write(to: d.folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
-            try? "// Motion: motion.setup({ … }) and motion.render(t => { … })\n".write(to: d.folder.appendingPathComponent("script.js"), atomically: true, encoding: .utf8)
+        } else {
+            try? "/* Design styles */\n".write(to: d.folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
+            try? "// Design behaviour\n".write(to: d.folder.appendingPathComponent("script.js"), atomically: true, encoding: .utf8)
         }
         save(d)
         return d
     }
 
-    /// The starting index.html of a motion design: an empty 1920×1080 stage and the kit before script.js.
+    /// The starting index.html of a motion design: an empty 1920×1080 stage, the runtime and the motion player. Nova
+    /// replaces it with one self-contained piece (window.MOTION and window.renderAt) after the two scripts.
     static func motionStarter(_ title: String) -> String {
         """
         <!doctype html>
@@ -197,9 +227,7 @@ enum DesignStore {
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <title>\(title)</title>
-          <link rel="stylesheet" href="design-system.css">
           <link rel="stylesheet" href="asteral-runtime.css">
-          <link rel="stylesheet" href="styles.css">
         </head>
         <body data-kind="motion">
           <div class="stage" data-size="1920x1080">
@@ -207,7 +235,6 @@ enum DesignStore {
           </div>
           <script src="asteral-runtime.js"></script>
           <script src="\(MotionKit.fileName)"></script>
-          <script src="script.js"></script>
         </body>
         </html>
         """
@@ -225,6 +252,7 @@ enum DesignStore {
         if let system {
             DesignTokens.sync(system.folder)
             try? system.tokens.write(to: folder.appendingPathComponent("design-system.css"), atomically: true, encoding: .utf8)
+            DesignFonts.copy(from: system.folder, to: folder) // the @font-face rules in the tokens point at assets/fonts
         }
     }
 
@@ -245,22 +273,67 @@ enum DesignStore {
             guard let data = try? Data(contentsOf: dir.appendingPathComponent("system.json")),
                   let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let name = meta["name"] as? String else { return nil }
-            return DesignSystem(id: dir.lastPathComponent, name: name, folder: dir, builtIn: meta["builtIn"] as? Bool ?? false,
-                                sessionID: (meta["session"] as? String).flatMap(UUID.init), source: meta["source"] as? String)
+            let builtIn = meta["builtIn"] as? Bool ?? false
+            return DesignSystem(id: dir.lastPathComponent, name: name, folder: dir, builtIn: builtIn,
+                                sessionID: (meta["session"] as? String).flatMap(UUID.init), source: meta["source"] as? String,
+                                published: builtIn || meta["published"] as? Bool == true, isDefault: meta["default"] as? Bool == true,
+                                blurb: meta["blurb"] as? String)
         }
         .sorted { ($0.builtIn ? 1 : 0, $0.name) < ($1.builtIn ? 1 : 0, $1.name) }
     }
 
-    static func createSystem(name: String, source: String?) -> DesignSystem {
-        let id = name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == " " }.replacingOccurrences(of: " ", with: "-")
-            + "-" + UUID().uuidString.prefix(4).lowercased()
+    /// A new system starts as an unpublished draft that isn't the default. `sources` records what it was built from
+    /// ("github", "folder", "figma", "website").
+    static func createSystem(name: String, source: String?, blurb: String? = nil, sources: [String: String] = [:]) -> DesignSystem {
+        let slug = name.lowercased().filter { $0.isLetter || $0.isNumber || $0 == " " }.replacingOccurrences(of: " ", with: "-")
+        let id = (slug.isEmpty ? "system" : slug) + "-" + UUID().uuidString.prefix(4).lowercased()
         let folder = systemsRoot.appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let session = UUID()
-        var meta: [String: Any] = ["name": name, "builtIn": false, "session": session.uuidString]
+        var meta: [String: Any] = ["name": name, "builtIn": false, "session": session.uuidString, "published": false, "default": false]
         if let source { meta["source"] = source }
-        try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted]).write(to: folder.appendingPathComponent("system.json"))
-        return DesignSystem(id: id, name: name, folder: folder, builtIn: false, sessionID: session, source: source)
+        if let blurb, !blurb.isEmpty { meta["blurb"] = blurb }
+        if !sources.isEmpty { meta["sources"] = sources }
+        writeMeta(meta, folder)
+        return DesignSystem(id: id, name: name, folder: folder, builtIn: false, sessionID: session, source: source, blurb: blurb)
+    }
+
+    /// system.json as a dictionary (empty when missing).
+    static func meta(_ folder: URL) -> [String: Any] {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("system.json")),
+              let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return meta
+    }
+
+    static func writeMeta(_ meta: [String: Any], _ folder: URL) {
+        try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
+            .write(to: folder.appendingPathComponent("system.json"), options: .atomic)
+    }
+
+    /// The system new designs start with: the one marked default, or nil when none is (callers then use the first
+    /// published system).
+    static var defaultSystemID: String? {
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: systemsRoot, includingPropertiesForKeys: nil)) ?? []
+        return dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }.first { meta($0)["default"] as? Bool == true }?.lastPathComponent
+    }
+
+    /// Makes `id` the only default system (nil: none is).
+    static func setDefault(_ id: String?) {
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: systemsRoot, includingPropertiesForKeys: nil)) ?? []
+        for dir in dirs {
+            var m = meta(dir)
+            guard !m.isEmpty else { continue }
+            let want = dir.lastPathComponent == id
+            if (m["default"] as? Bool ?? false) != want { m["default"] = want; writeMeta(m, dir) }
+        }
+    }
+
+    static func setPublished(_ id: String, _ published: Bool) {
+        let folder = systemsRoot.appendingPathComponent(id, isDirectory: true)
+        var m = meta(folder)
+        guard !m.isEmpty, m["builtIn"] as? Bool != true else { return }
+        m["published"] = published
+        writeMeta(m, folder)
     }
 
     static func deleteSystem(_ s: DesignSystem) {
@@ -273,7 +346,8 @@ enum DesignStore {
         for b in BuiltInSystems.all {
             let folder = systemsRoot.appendingPathComponent(b.id, isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let meta: [String: Any] = ["name": b.name, "builtIn": true]
+            // The default flag is the user's choice; keep it when the built-in files are refreshed.
+            let meta: [String: Any] = ["name": b.name, "builtIn": true, "published": true, "default": Self.meta(folder)["default"] as? Bool ?? false]
             try? JSONSerialization.data(withJSONObject: meta).write(to: folder.appendingPathComponent("system.json"))
             try? b.tokens.write(to: folder.appendingPathComponent("tokens.css"), atomically: true, encoding: .utf8)
             try? b.rules.write(to: folder.appendingPathComponent("system.md"), atomically: true, encoding: .utf8)

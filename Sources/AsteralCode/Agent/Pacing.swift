@@ -27,13 +27,16 @@ enum ThinkingLength: String, CaseIterable, Identifiable {
     /// Tokens for one step. The first step after a user message plans the work and gets the full amount; steps
     /// that follow tool results mostly carry on with the plan and get half.
     /// `uncappedXHigh`: the model thinks without a ceiling at XHigh (Inkling 2 Mini). Qwen's XHigh steps are capped at
-    /// 16K tokens (Balanced; Short halves it, Long doubles it) on every step, not halved after tool results.
-    func budget(effort: String, firstStep: Bool, uncappedXHigh: Bool = false) -> Int? {
+    /// 16K tokens (Balanced; Short halves it, Long doubles it) when they plan: the first step after a message, or a step
+    /// after a tool error or a failed check (`afterError`). Steps that carry on after tool results that worked get 6K:
+    /// that is where Qwen spent most of its thinking, re-deriving a plan it already had.
+    func budget(effort: String, firstStep: Bool, uncappedXHigh: Bool = false, afterError: Bool = false) -> Int? {
         guard self != .unlimited else { return nil }
         let level = Effort(rawValue: effort) ?? .medium
         // Auto may pick XHigh (Qwen); the gateway lowers it for Low and Medium. Inkling's Auto is XHigh.
         if level == .xhigh || level == .auto {
-            return uncappedXHigh ? nil : max(512, Int(16_384 * scale))
+            if uncappedXHigh { return nil }
+            return max(512, Int((firstStep || afterError ? 16_384 : 6_144) * scale))
         }
         let base: Double = level == .low ? 1024 : 3072
         return max(512, Int(base * scale * (firstStep ? 1 : 0.5)))

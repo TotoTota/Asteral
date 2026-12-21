@@ -83,7 +83,7 @@ struct ArtifactsLibrary: View {
                 VStack(spacing: 10) {
                     Image(systemName: "square.on.square").font(.system(size: 28)).foregroundStyle(Palette.lilacStrong)
                     Text("No artifacts yet").font(Typo.title).foregroundStyle(Palette.ink)
-                    Text("Ask for something you'd like to look at rather than read: \"make a dashboard of these numbers\", \"draw the architecture as a diagram\", \"turn this into a one-page report\". Artifacts open here when Nova finishes, keep every version, and stay on this Mac.")
+                    Text("Ask for something you'd like to look at rather than read: \"make a deck from these notes\", \"draw the architecture on a whiteboard\", \"put these numbers in a spreadsheet\", \"turn this into a one-page report\". Artifacts open here when Nova finishes, keep every version, and stay on this Mac.")
                         .font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 380)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -101,16 +101,17 @@ struct ArtifactsLibrary: View {
     }
 
     private func card(_ a: Artifact) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        let kind = ArtifactKind.of(a)
+        return HStack(alignment: .top, spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.lilac.opacity(0.6))
-                Image(systemName: "doc.richtext").foregroundStyle(Palette.onPastel)
+                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(kind?.tint ?? Palette.lilac.opacity(0.6))
+                Image(systemName: kind?.symbol ?? "doc.richtext").foregroundStyle(Palette.onPastel)
             }
             .frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 3) {
                 Text(a.title).font(Typo.label).foregroundStyle(Palette.ink).lineLimit(1)
                 if !a.summary.isEmpty { Text(a.summary).font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(2) }
-                Text("v\(a.version) · \(a.updated.formatted(.relative(presentation: .named)))")
+                Text("\(kind?.title ?? "Page") · v\(a.version) · \(a.updated.formatted(.relative(presentation: .named)))")
                     .font(.system(size: 10.5)).foregroundStyle(Palette.ink3)
             }
             Spacer(minLength: 0)
@@ -124,33 +125,39 @@ struct ArtifactsLibrary: View {
     // MARK: Viewer
 
     private func viewer(_ a: Artifact) -> some View {
-        VStack(spacing: 0) {
+        let kind = ArtifactKind.of(a)
+        return VStack(spacing: 0) {
             LibraryHeader(title: a.title, subtitle: a.summary, onBack: { model.close() }) {
                 HStack(spacing: 12) {
-                    if a.version > 1 {
-                        Menu {
-                            ForEach((1...a.version).reversed(), id: \.self) { v in
-                                Button("Version \(v)\(v == a.version ? " (latest)" : "")") { model.show(version: v == a.version ? nil : v) }
-                            }
-                        } label: {
-                            Text("v\(model.shownVersion ?? a.version)").font(.system(size: 11, weight: .medium)).monospacedDigit()
-                                .padding(.horizontal, 8).frame(height: 22)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Palette.sidebar))
-                        }
-                        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(Palette.ink2).fixedSize()
-                        .help("Earlier versions")
+                    if kind == nil {
+                        Button { model.pickElement(!model.picking) } label: { Image(systemName: "cursorarrow.rays") }
+                            .buttonStyle(.plain).foregroundStyle(model.picking ? Palette.ink : Palette.ink2)
+                            .padding(4).background(RoundedRectangle(cornerRadius: 6).fill(model.picking ? Palette.selection : .clear))
+                            .help(model.picking ? "Click an element of the page (Esc to cancel)" : "Point at an element of the page to ask Nova about it")
+                            .disabled(model.shownVersion != nil)
                     }
-                    Button { model.show(version: model.shownVersion) } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Reload")
+                    ArtifactAskField(artifact: a, kind: kind, model: model)
+                    Button { model.historyShown.toggle() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock.arrow.circlepath")
+                            Text("v\(model.shownVersion ?? a.version)").font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        }
+                        .padding(.horizontal, 7).frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(model.historyShown ? Palette.selection : Palette.sidebar))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Version history")
                     Menu {
+                        if let kind {
+                            ForEach(kind.exports, id: \.self) { f in
+                                Button("Export as \(ArtifactExport.label(f))…") { ArtifactExport.run(a, kind: kind, format: f, version: model.shownVersion) }
+                            }
+                        }
                         Button("Export as HTML…") { model.export(a) }
                         Button("Open in your browser") { NSWorkspace.shared.open(a.versionPage(model.shownVersion ?? a.version)) }
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([a.page]) }
-                        if let session = app.current {
-                            Button("Ask Nova to change it") {
-                                session.draft = "Update the artifact \"\(a.title)\" (id \(a.id)): "
-                                app.backToSession()
-                            }
+                        Button("Reload") { model.show(version: model.shownVersion) }
+                        if let session = a.session.flatMap(UUID.init(uuidString:)).flatMap({ id in app.sessions.first { $0.id == id } }) {
+                            Button("Go to the session that made it") { app.select(session.id); app.backToSession() }
                         }
                         Divider()
                         Button("Delete", role: .destructive) { confirmDelete = true }
@@ -159,7 +166,34 @@ struct ArtifactsLibrary: View {
                 }
                 .fixedSize()
             }
-            ArtifactWebView(model: model).background(Palette.surface)
+            if let v = model.shownVersion, v != a.version {
+                ArtifactOldVersionBanner(artifact: a, version: v, model: model)
+            }
+            if let note = model.notice {
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle").foregroundStyle(Palette.ink2)
+                    Text(note).font(Typo.body).foregroundStyle(Palette.ink)
+                    Spacer()
+                    Button { model.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
+                        .buttonStyle(.plain).foregroundStyle(Palette.ink3)
+                }
+                .padding(.horizontal, 20).frame(height: 38)
+                .background(Palette.sidebar)
+                .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+            }
+            HStack(spacing: 0) {
+                Group {
+                    if let kind {
+                        ArtifactKindView(artifact: a, kind: kind, version: model.shownVersion, model: model) { request in
+                            ArtifactNova.send(request, about: a, app: app, model: model)
+                        }
+                    } else {
+                        ArtifactWebView(model: model).background(Palette.surface)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if model.historyShown { ArtifactHistoryPanel(artifact: a, model: model) }
+            }
         }
         .confirmationDialog("Delete \"\(a.title)\" and all its versions?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) { model.delete(a) }

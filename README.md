@@ -4,11 +4,11 @@
 >
 > **File safety:** Asteral Code runs every model command in a macOS sandbox, checkpoints the project before each task, reports what actually changed and asks before anything leaves the project. See [SECURITY.md](SECURITY.md).
 
-A native macOS app that runs **Qwen4-35B-A3B**, **Looped Qwen 4** or **Inkling 2 Mini** (DASLab's GSQ-RCO quants) on llama.cpp built from source. It gives you a local OpenAI- and Anthropic-compatible endpoint, auto-compaction, a three-level reasoning-effort control, and one-click launchers for coding agents.
+A native macOS app that runs **Qwen4-35B-A3B**, **Looped Qwen 4**, **Inkling 2 Mini** (DASLab's GSQ-RCO quants) or **Muse Glimmer 1.5** on llama.cpp built from source. It gives you a local OpenAI- and Anthropic-compatible endpoint, auto-compaction, a three-level reasoning-effort control, and one-click launchers for coding agents.
 
 | | |
 |---|---|
-| Models | Qwen4-35B-A3B and Looped Qwen 4 (`models/Qwen 4/`, see below) · Inkling 2 Mini · all SHA-256 verified |
+| Models | Qwen4-35B-A3B and Looped Qwen 4 (`models/Qwen 4/`, see below) · Inkling 2 Mini · Muse Glimmer 1.5 (`models/Muse Glimmer 1.5/`) · all SHA-256 verified |
 | Engine | llama.cpp, built here from pinned source by `scripts/build-llama-qwen4.sh` (Qwen 4) and `scripts/build-llama-inkling.sh` (Inkling), with `asteral-measure` |
 | Target Mac | MacBook Pro M4 Pro · 24 GB · 16-core GPU |
 | Context | **132K tokens** (135,168) by default |
@@ -244,6 +244,49 @@ Developer modes:
 - **Looped Qwen 4** · the same files plus Jason Titus's looped (recurrent-depth) adapter v2.2 (MIT), from [`netprojects/Looped-Qwen4`](https://huggingface.co/netprojects/Looped-Qwen4) `Qwen4-35B-A3B/looped-qwen4-loop.gguf` (94 MB, pinned revision and SHA-256). Layers 12–27 run 3 times from the same weights (`--loop-file … --loop 3`). It answers at about 55% of the plain model's speed and its KV cache is about 1.8× larger; its author's re-test ties plain Qwen 4 overall with about half the thinking on planning and bug fixing, and suggests plain Qwen 4 for olympiad math and competition code. Experimental; image input with the loop is untested upstream.
 
 Both run on a llama.cpp built here from source by `scripts/build-llama-qwen4.sh`: commit `4066b9d` (with Qwen 4 support, #33626) plus `scripts/engine-tools/qwen4exp-loop.patch` from [internet-projects/looped-qwen4](https://github.com/internet-projects/looped-qwen4) (MIT, pinned by SHA-256), into `data/engines/llama-4066b9d-loop/` with its `asteral-measure`. No prebuilt binary is downloaded. Measured on that build (GPU memory, no vision): Qwen 4 14.3 GB at 64K and 15.5 GB at 132K; Looped 15.1 GB at 64K and 17.0 GB at 132K; vision adds 1.1 GB.
+
+## Splash for Qwen4-35B-A3B
+
+Settings → Engine (or the engine menu on the Overview card) picks what serves the model: **Auto** (Splash when it is
+installed, llama.cpp otherwise; it never starts a from-source build by itself), **Splash** (built the first time if
+needed) or **llama.cpp**. Only Qwen 4 can run on Splash; other models always use llama.cpp. A change applies when the
+engine restarts. Splash serves Qwen4-35B-A3B with Splash 1.9.0 (incoai/splash, Apache-2.0) instead of llama.cpp. Splash
+keeps attention and the shared weights in memory and streams the routed experts and the n-gram table from the SSD
+through whatever the budget leaves. It stores the KV cache as 4-bit nvfp4 (6.4 KB per token, against 13.6 KB at q8_0)
+and drafts with its DFlash2 draft (0.79 GB, `incoai/Qwen4-35B-A3B-DFlash2`, downloaded and hash-checked the first
+time it's used). It loads the same files in `models/Qwen 4/` as llama.cpp: the first GGUF part, with the n-gram
+table linked as the last part.
+
+- **Memory:** Asteral passes `--max-memory` as your ceiling, or less when that much isn't free at start (minus the
+  1 GB headroom). Splash plans everything inside it. Auto context shrinks the context when its floors don't fit.
+- **Folders:** Splash's data, weight cache, Hugging Face cache, pip cache and prompt cache are pointed into
+  `data/engine-home/splash` and `data/kvcache`, like the llama.cpp engines.
+- **Install:** `scripts/build-splash.sh` builds tag 1.9.0 from source into `data/engines/splash-1.9.0` the first
+  time you start with Splash on. It needs Xcode 26.3+ (the Command Line Tools have no Metal compiler) and Python
+  3.12–3.14. A Splash installed with Homebrew is used if there's no local build.
+- **Status:** not run yet. The dev Mac has neither Xcode nor Python 3.12+, so Splash hasn't been built or started
+  here, and the flags follow Splash's 1.9.0 docs. Splash publishes no 24 GB figure for this model; the 65 tok/s
+  target is your own measurement on the M4 Pro.
+
+## Muse Glimmer 1.5
+
+**Settings → Model** (and Asteral Code's model menu) also offers Meta's **Muse Glimmer 1.5** (30B dense, Apache-2.0, released December 18, 2026), from `models/Muse Glimmer 1.5/`:
+
+- [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) `UD-Q4_K_XL` (15.7 GB). Unsloth describes it as a near-lossless conversion of Meta's INT4 quantization-aware-distilled checkpoint, so a 3-bit file would give up the QAT for little gain. It ships with Meta's DFlash-2 drafter `dflash-…-Q4_K_M.gguf` (1.9 GB) and the vision projector `mmproj-…-Q8_0.gguf` (2.1 GB). All three files are SHA-256 verified.
+- **Architecture.** It has 52 layers in a [local, local, local, global] pattern, so only the 13 global layers keep a KV entry for every token: 7,072 bytes per token at q8_0, or 0.96 GB at 132K. The other 39 layers attend over a 2,048-token window (59 MB in total). What decides whether it fits is the weights, not the context.
+- **Effort.** Low → `low`, Medium → `high`, XHigh → `xhigh`. The template's own levels are low/medium/high/xhigh ("Reasoning strength" 8/32/256/512). Its template has no off switch, so thinking-off requests get `low`. There is no Auto: Auto requests run at XHigh, the model's default.
+- **Sampling.** Meta's model card: temperature 1.0, top-p 0.95, top-k 64.
+- **Engine.** It runs on a llama.cpp built here from source by `scripts/build-llama-glimmer.sh`. That is commit `b4db4eb`, the merge of #35153, which adds Glimmer 1.5 vision and video; the text model has been supported since Glimmer 1.0. Output goes to `data/engines/llama-b4db4eb/`, with its `asteral-measure`. No patches are applied.
+
+**On a 24 GB Mac.** Measured at 132K (135,168 tokens) with the drafter, the GPU holds the model 13.9 GB, the drafter 2.4 GB, compute 0.3 GB and KV 0.9 GB, for 17.6 GB in all. That is over macOS's default GPU limit of about 16 GB.
+- A dense model has no experts to stream. Instead, "Move layers to the CPU" (the expert-streaming setting) keeps the feed-forward weights of the first layers off the GPU with `--n-cpu-ffn N`, and the CPU runs them.
+- Every token reads all of those weights, so llama.cpp copies them into RAM (CPU_REPACK). The plan counts them as RAM, not as memory-mapped. Each layer moves 0.21 GB.
+- At 132K under a 16 GB limit, 8 of 52 layers move: GPU 15.9 GB + RAM 2.5 GB.
+- If the drafter is the only thing keeping the engine from starting in the memory free right now, Asteral starts without it and says so. That gives GPU 15.2 GB with nothing moved, and up to 262K of context would fit.
+- Raising the GPU limit, or 18 GB free, gives the full set with nothing on the CPU.
+- `asteral-measure` now files CPU_REPACK buffers under RAM. llama.cpp marks them as not host, so before this fix they counted as GPU memory.
+
+Smoke test on the M5 Pro dev Mac, using the exact 24 GB command (132K, drafter, `--n-cpu-ffn 8`): 26 tok/s, with 70–75% of drafted tokens accepted. Without the drafter: 18 tok/s. Expect the M4 Pro to be somewhat slower (not measured there yet).
 
 ## Second model: Inkling 2 Mini
 

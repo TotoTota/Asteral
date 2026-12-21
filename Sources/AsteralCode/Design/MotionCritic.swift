@@ -1,22 +1,22 @@
 import Foundation
 
-/// The fresh-eyes review: a separate request to the local model that sees only the brief, the beat sheet, the
-/// inspection report and pictures of the result, not the conversation that produced it. Models judge their own work
+/// The fresh-eyes review: a separate request to the local model that sees only the brief, the inspection report
+/// and pictures of the result, not the conversation that produced it. Models judge their own work
 /// much better without their earlier reasoning in context. Returns the notes, "APPROVED", or nil if it failed.
 enum MotionCritic {
     static func review(brief: String, folder: URL, report: String, images: [String]) async -> String? {
-        let beats = ((try? String(contentsOf: folder.appendingPathComponent("beats.json"), encoding: .utf8)) ?? "(no beats.json)").trimmedMiddle(3500)
+        // Older pieces may carry a beat sheet; new ones keep their timing in index.html.
+        let beats = (try? String(contentsOf: folder.appendingPathComponent("beats.json"), encoding: .utf8)).map {
+            "# Planned beat sheet (beats.json)\n" + $0.trimmedMiddle(3500) + "\n\n"
+        } ?? ""
         let text = """
         # Brief
         \(brief.trimmedMiddle(1500))
 
-        # Planned beat sheet (beats.json)
-        \(beats)
-
-        # Automatic inspection
+        \(beats)# Automatic inspection
         \(report.trimmedMiddle(3000))
 
-        The pictures follow: contact sheets in time order, then the motion paths.
+        The pictures follow: contact sheets in time order.
         """
         var parts: [[String: Any]] = [["type": "text", "text": text]]
         for path in images.prefix(4) {

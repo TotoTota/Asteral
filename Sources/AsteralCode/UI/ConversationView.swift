@@ -3,6 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ConversationView: View {
+    /// Set by Cowork when its task panel (with Progress) is showing.
+    @Environment(\.coworkPanelOpen) private var coworkPanelOpen
     @ObservedObject var session: AgentSession
     /// Workspaces (Cowork, Duo) draw their own header and empty chat.
     var customHeader: AnyView? = nil
@@ -33,7 +35,7 @@ struct ConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let customHeader { customHeader } else { header }
+            if let customHeader { customHeader } else if let design = session.design { designHeader(design) } else { header }
             if engine.state != .ready { engineBanner }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -50,7 +52,8 @@ struct ConversationView: View {
                                 switch row {
                                 case .item(let item):
                                     // The approved plan becomes the live Progress card.
-                                    if item.kind == .plan, item.status == .done, !session.record.todos.isEmpty,
+                                    // (With the task panel open, Progress lives there only: the chat keeps the conversation.)
+                                    if item.kind == .plan, item.status == .done, !session.record.todos.isEmpty, !coworkPanelOpen,
                                        item.id == session.record.items.last(where: { $0.kind == .plan })?.id {
                                         InlineProgressCard(plan: item, session: session).id(item.id)
                                     } else {
@@ -81,7 +84,7 @@ struct ConversationView: View {
                     }
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 24).padding(.vertical, 18)
+                    .padding(.horizontal, session.design != nil ? 16 : 24).padding(.vertical, 18)
                 }
                 // Follow the newest output (thinking included) only while the view is at the bottom: scrolling up
                 // stops following, and scrolling back down to the bottom picks it up again.
@@ -118,8 +121,10 @@ struct ConversationView: View {
                 }
             }
             if let btw = session.btw { BtwCard(session: session, btw: btw) }
+            if session.showRewind { RewindPicker(session: session) }
+            if !session.queued.isEmpty { QueuedStrip(session: session) }
             // Cowork shows its steps in the Progress card instead.
-            if !session.record.todos.isEmpty && !session.isCowork { TodoPanel(todos: session.record.todos) }
+            if !session.record.todos.isEmpty && !session.isCowork { TodoPanel(todos: session.record.todos, compact: session.design != nil) }
             Composer(session: session)
         }
         // Web links in the chat open in Asteral Code's own browser (the Preview tab) while coding.
@@ -144,13 +149,59 @@ struct ConversationView: View {
                 controls(compact: true)
             }
             UndoTurnButtons(session: session)
-            ContextMeter(share: session.contextShare, tokens: session.record.promptTokens, context: engine.context, session: session)
+            // (The context meter sits under the box, in the composer's bottom row.)
             if app.sidePane == nil && session.design == nil && session.record.purpose == "code" {
                 Button { app.sidePane = .files } label: { Image(systemName: "sidebar.right") }
                     .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Show files, changes and terminal")
             }
         }
         .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity)
+        .frame(height: 52)
+        .clipped()
+        .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+        .contentShape(Rectangle())
+        .gesture(WindowDragGesture())
+    }
+
+    /// Design: the one title for the whole workspace (the canvas toolbar beside it carries no second title), with
+    /// the kind and design system under it, and the chat's quiet controls (undo, context, effort) at the end.
+    private func designHeader(_ ctx: DesignContext) -> some View {
+        HStack(spacing: 10) {
+            Button { app.showDesignHome() } label: {
+                Image(systemName: ctx.design.kind.symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.onPastel)
+                    .frame(width: 26, height: 26).background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.lilac))
+            }
+            .buttonStyle(.plain).help("All designs")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(ctx.design.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.tail)
+                Text([ctx.design.kind.title, ctx.system?.name].compactMap { $0 }.joined(separator: " · "))
+                    .font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.tail)
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 6)
+            UndoTurnButtons(session: session)
+            ContextMeter(share: session.contextShare, tokens: session.record.promptTokens, context: engine.context, session: session)
+            Menu {
+                ForEach(Effort.allCases.filter { !$0.isAuto || engine.autoEffort }) { e in
+                    Button { effortBinding.wrappedValue = e } label: { Text("\(e.title): \(e.blurb)") }
+                }
+            } label: {
+                // Auto shows just the dial (the composer shows Auto's level for each turn); a fixed level shows its name.
+                HStack(spacing: 3) {
+                    Image(systemName: "dial.medium").font(.system(size: 10.5))
+                    if !(effortBinding.wrappedValue.isAuto && engine.autoEffort) {
+                        Text(effortBinding.wrappedValue.isAuto ? Effort.xhigh.title : effortBinding.wrappedValue.title)
+                            .font(Typo.caption.weight(.medium))
+                    }
+                }
+                .foregroundStyle(Palette.ink2).padding(.horizontal, 7).frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.sidebar))
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .help("Effort: how hard Nova thinks on each message")
+        }
+        .padding(.leading, 16).padding(.trailing, 12)
         .frame(maxWidth: .infinity)
         .frame(height: 52)
         .clipped()
@@ -194,10 +245,10 @@ struct ConversationView: View {
     private var engineBanner: some View {
         Banner(text: engine.state == .starting || engine.launching
                ? "Asteral is loading the model. You can type now; Nova will start when it's ready."
-               : "Asteral's engine is off. Asteral Code runs on the model Asteral serves locally.",
+               : session.design != nil ? "Asteral's engine is off." : "Asteral's engine is off. Asteral Code runs on the model Asteral serves locally.",
                kind: engine.state == .offline && !engine.launching ? .busy : .ready,
                action: engine.state == .offline && !engine.launching ? ("Start engine", { engine.startAsteral() }) : nil)
-            .padding(.horizontal, 20).padding(.top, 12)
+            .padding(.horizontal, session.design != nil ? 14 : 20).padding(.top, 12)
     }
 }
 
@@ -288,7 +339,7 @@ private struct EmptySession: View {
             if settings.showNova { PetView(mood: novaMood(session, engine: engine), effort: session.displayEffort, size: 96,
                                                   waiting: session.pendingPermission != nil || session.pendingPause != nil || session.pendingPlan != nil) }
             Text("What are we building?").font(Typo.largeTitle).foregroundStyle(Palette.ink)
-            Text("Describe a task. Mention files with @, use / for commands. Every change shows up in Changes for review.")
+            Text("A new coding session in \((session.workspace.root.path as NSString).lastPathComponent). Describe a task, mention files with @, use / for commands. Every change shows up in Changes for review.")
                 .font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 440)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                 ForEach(starters, id: \.0) { s in
@@ -321,6 +372,8 @@ private struct ItemView: View {
             UserBubble(item: item, session: session)
         case .assistant:
             AssistantView(item: item, live: session.running && session.record.items.last?.id == item.id)
+        case .tool where item.toolName == "ask_user":
+            AskUserCard(item: item, session: session)
         case .tool:
             ToolCard(item: item, session: session)
         case .plan:
@@ -330,7 +383,7 @@ private struct ItemView: View {
         case .safety:
             SafetyCard(item: item, session: session)
         case .pins:
-            PinsCard(item: item, session: session)
+            EmptyView() // pinned requirements were removed; old cards no longer show
         case .notice:
             Text(LocalizedStringKey(item.text)).font(Typo.caption).foregroundStyle(Palette.ink2)
                 .frame(maxWidth: .infinity, alignment: .center).multilineTextAlignment(.center)
@@ -412,7 +465,7 @@ private struct TimelineRow: View {
         case "look_at": return "eye"
         case "exit_plan_mode": return "map"
         case "describe_video": return "film"
-        case "fetch_url": return "globe"
+        case "fetch_url", "browser_open", "browser_read", "browser_act", "browser_screenshot": return "globe"
         case let t where t.hasPrefix("mcp__"): return "powerplug"
         default: return "wrench"
         }
@@ -451,25 +504,24 @@ private struct TimelineRow: View {
             }
             .frame(width: 22)
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(title).font(Typo.body).foregroundStyle(item.kind == .assistant ? Palette.ink2 : Palette.ink).lineLimit(1)
-                    if let d = item.detail, item.kind == .tool {
-                        Text(d).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
+                // The whole line opens the result (no separate "Result" chip).
+                Button { if result != nil { withAnimation(.snappy(duration: 0.12)) { open.toggle() } } } label: {
+                    HStack(spacing: 6) {
+                        Text(title).font(Typo.body).foregroundStyle(item.kind == .assistant ? Palette.ink2 : Palette.ink).lineLimit(1)
+                        if let d = item.detail, item.kind == .tool {
+                            Text(d).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
+                        }
+                        if item.added + item.removed > 0 {
+                            Text("+\(item.added) −\(item.removed)").font(Typo.caption.monospacedDigit()).foregroundStyle(Palette.ink3)
+                        }
+                        if result != nil {
+                            Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Palette.ink3)
+                        }
                     }
-                    if item.added + item.removed > 0 {
-                        Text("+\(item.added) −\(item.removed)").font(Typo.caption.monospacedDigit()).foregroundStyle(Palette.ink3)
-                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .padding(.top, 2)
-                if result != nil {
-                    Button { withAnimation(.snappy(duration: 0.12)) { open.toggle() } } label: {
-                        Text(item.kind == .assistant ? (open ? "Hide" : "Show") : "Result")
-                            .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Palette.ink2)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(open ? Palette.selection : Palette.sidebar))
-                    }
-                    .buttonStyle(.plain)
-                }
                 if open, let r = result {
                     VStack(alignment: .leading, spacing: 6) {
                         if !r.isEmpty {
@@ -782,11 +834,103 @@ private struct ToolCard: View {
         case "todo_write": return "checklist"
         case "task": return "person.2"
         case "job_output", "job_stop": return "server.rack"
+        case "inspect_design": return "ruler"
+        case "look_at_design", "look_at_motion": return "eye"
+        case "inspect_motion": return "film"
+        case "generate_image": return "photo"
+        case "use_skill": return "book.closed"
+        case "browser_open", "browser_read", "browser_act", "browser_screenshot": return "globe"
         default: return "wrench"
         }
     }
 
+    /// Design chats keep tool steps as quiet one-line rows: the canvas is where the work shows.
+    private var quiet: Bool { session.design != nil && item.status != .awaitingPermission }
+
     var body: some View {
+        if quiet { quietRow } else { card }
+    }
+
+    /// Design chats: files Nova wrote and the result of its checks show as small chips.
+    private var chipKind: Int? {
+        guard item.status == .done, let t = item.toolName else { return nil }
+        if ["write_file", "edit_file"].contains(t), item.detail != nil { return 0 }
+        if ["inspect_design", "look_at_design", "look_at_motion", "inspect_motion"].contains(t) { return 1 }
+        return nil
+    }
+
+    private var checkPassed: Bool {
+        let o = (item.output ?? "").lowercased()
+        return o.hasPrefix("no ") || o.contains("no issues") || o.contains("no layout issues") || o.contains("looks good") || o.contains("0 issues")
+    }
+
+    @ViewBuilder private var quietRow: some View {
+        if let kind = chipKind { chipRow(file: kind == 0) } else { lineRow }
+    }
+
+    private func chipRow(file: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: file ? "doc.text" : checkPassed ? "checkmark.seal" : "exclamationmark.triangle")
+                        .font(.system(size: 11)).foregroundStyle(file || !checkPassed ? Palette.ink2 : Color(nsColor: Highlighter.addedFg))
+                    Text(file ? ((item.detail ?? "") as NSString).lastPathComponent : (item.title ?? "Check"))
+                        .font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink).lineLimit(1)
+                    if file, item.added + item.removed > 0 {
+                        Text("+\(item.added) −\(item.removed)").font(Typo.caption.monospacedDigit()).foregroundStyle(Palette.ink3)
+                    } else if !file, let o = item.output?.split(separator: "\n").first {
+                        Text(String(o)).font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                .padding(.horizontal, 9).frame(height: 26)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.surface))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.hairline))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(file ? (item.detail ?? "") : (item.output ?? ""))
+            if expanded || item.images?.isEmpty == false { bodyContent.padding(.leading, 4) }
+        }
+        .contextMenu {
+            if let path = item.detail, file { Button("Open \(path)") { app.openFile(session.workspace.resolve(path)) } }
+        }
+    }
+
+    private var lineRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 8) {
+                    Group {
+                        if item.status == .running { ProgressView().controlSize(.mini) }
+                        else { Image(systemName: item.status == .failed ? "exclamationmark.circle" : icon).font(.system(size: 11)) }
+                    }
+                    .foregroundStyle(item.status == .failed ? Palette.roseInk : Palette.ink3).frame(width: 14)
+                    Text(item.title ?? "").font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink2)
+                    if let d = item.detail {
+                        Text(d).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
+                    }
+                    if item.added + item.removed > 0 {
+                        Text("+\(item.added) −\(item.removed)").font(Typo.caption.monospacedDigit()).foregroundStyle(Palette.ink3)
+                    } else if let o = item.output, item.toolName != "bash", item.toolName != "task", o.count < 40 {
+                        Text("· " + o).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if hasBody { Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.ink3) }
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if expanded || item.images?.isEmpty == false { bodyContent.padding(.leading, 22) }
+        }
+        .contextMenu {
+            if let path = item.detail, ["read_file", "edit_file", "write_file"].contains(item.toolName ?? "") {
+                Button("Open \(path)") { app.openFile(session.workspace.resolve(path)) }
+            }
+        }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 10) {
@@ -1031,6 +1175,8 @@ private struct VerifyCard: View {
 
 private struct TodoPanel: View {
     let todos: [TodoItem]
+    /// Design chats: a compact checklist card (checkboxes, done items struck through).
+    var compact = false
     @State private var collapsed = false
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1046,20 +1192,32 @@ private struct TodoPanel: View {
             .buttonStyle(.plain)
             if !collapsed {
                 ForEach(todos) { t in
-                    HStack(spacing: 8) {
-                        Image(systemName: t.status == "completed" ? "checkmark.circle.fill" : t.status == "in_progress" ? "circle.dotted.circle" : "circle")
-                            .foregroundStyle(t.status == "completed" ? Color(nsColor: Highlighter.addedFg) : t.status == "in_progress" ? Palette.lilacStrong : Palette.ink3)
-                        Text(t.content).font(Typo.body).foregroundStyle(t.status == "completed" ? Palette.ink3 : Palette.ink)
-                            .strikethrough(t.status == "completed", color: Palette.ink3)
+                    if compact {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Image(systemName: t.status == "completed" ? "checkmark.square.fill" : t.status == "in_progress" ? "square.dashed" : "square")
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.status == "completed" ? Palette.ink3 : t.status == "in_progress" ? Palette.lilacStrong : Palette.ink3)
+                            Text(t.content).font(.system(size: 12, weight: t.status == "in_progress" ? .medium : .regular))
+                                .foregroundStyle(t.status == "completed" ? Palette.ink3 : Palette.ink)
+                                .strikethrough(t.status == "completed", color: Palette.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: t.status == "completed" ? "checkmark.circle.fill" : t.status == "in_progress" ? "circle.dotted.circle" : "circle")
+                                .foregroundStyle(t.status == "completed" ? Color(nsColor: Highlighter.addedFg) : t.status == "in_progress" ? Palette.lilacStrong : Palette.ink3)
+                            Text(t.content).font(Typo.body).foregroundStyle(t.status == "completed" ? Palette.ink3 : Palette.ink)
+                                .strikethrough(t.status == "completed", color: Palette.ink3)
+                        }
                     }
                 }
             }
         }
-        .padding(12)
+        .padding(compact ? 11 : 12)
         .frame(maxWidth: 820)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.hairline))
-        .padding(.horizontal, 24).padding(.bottom, 6)
+        .background(RoundedRectangle(cornerRadius: compact ? 12 : 10, style: .continuous).fill(Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: compact ? 12 : 10, style: .continuous).strokeBorder(Palette.hairline))
+        .padding(.horizontal, compact ? 14 : 24).padding(.bottom, 6)
     }
 }
 
@@ -1078,6 +1236,7 @@ private struct Composer: View {
     @FocusState private var focused: Bool
     @State private var askSite = false
     @State private var siteText = ""
+    @State private var lastEscape = Date.distantPast
     private var designFolder: URL? { session.design?.design.folder }
 
     private var mentionQuery: String? {
@@ -1087,7 +1246,8 @@ private struct Composer: View {
 
     private var suggestions: [(String, String)] {
         if draft.hasPrefix("/"), !draft.contains(" ") {
-            return (AgentSession.commands + session.customCommands()).filter { $0.0.hasPrefix(draft) }
+            let commands = session.design != nil || session.isCowork ? [] : AgentSession.commands + session.customCommands()
+            return Array((commands + AgentSession.skillCommands()).filter { $0.0.hasPrefix(draft) }.prefix(12))
         }
         if let q = mentionQuery {
             let lower = q.lowercased()
@@ -1132,9 +1292,10 @@ private struct Composer: View {
             }
             VStack(spacing: 8) {
                 if !session.attachments.isEmpty || !session.designInputs.isEmpty { AttachmentStrip(session: session) }
-                TextField(session.isCowork ? "What should I do?"
+                TextField(session.suggestion.map { $0 + "   ⇥" } ?? (session.isCowork ? "What should I do?"
                           : session.isDuo ? "Ask \(session.record.duo?.name ?? "your agent") anything, or give it a task…"
-                          : session.record.mode == .plan ? "Describe what to plan…" : "Describe a task, @ to mention files, / for commands",
+                          : session.design != nil ? (session.record.items.isEmpty ? "Describe what to design…" : "Describe a change…")
+                          : session.record.mode == .plan ? "Describe what to plan…" : "Describe a task, @ to mention files, / for commands"),
                           text: $session.draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(Typo.body)
@@ -1145,14 +1306,29 @@ private struct Composer: View {
                         if settings.sendWithCommandReturn { session.draft += "\n" } else { send() }
                     }
                     .shiftReturnAddsLine($session.draft)
+                    // Tab or → takes the suggested prompt; Esc twice in an empty box opens the rewind list.
+                    .onKeyPress(.tab) { takeSuggestion() ? .handled : .ignored }
+                    .onKeyPress(.rightArrow) { takeSuggestion() ? .handled : .ignored }
+                    .onKeyPress(.escape) {
+                        guard draft.isEmpty, !session.record.checkpoints.isEmpty, !session.running, session.design == nil,
+                              session.btw == nil, !session.showRewind else { return .ignored }
+                        if Date().timeIntervalSince(lastEscape) < 0.6 { session.showRewind = true; lastEscape = .distantPast } else { lastEscape = Date() }
+                        return .handled
+                    }
                 HStack(spacing: 8) {
                     if designFolder != nil {
                         Menu {
                             Button("Images or mockups…") { pick(images: true) }
                             Button("Documents: Word, PowerPoint, Excel, PDF, text…") { pick(images: false) }
                             Button("Capture a website's look…") { siteText = ""; askSite = true }
-                        } label: { Image(systemName: "plus.circle") }
-                            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().foregroundStyle(Palette.ink2)
+                            DesignComposerSkills(session: session)
+                        } label: {
+                            Image(systemName: "plus").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                                .frame(width: 28, height: 28)
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+                                .contentShape(Rectangle())
+                        }
+                            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                             .help("Attach images, documents or a website to design from (or drop files here)")
                     } else {
                         // Always clickable: images, documents, or files of the project (which go in as @mentions).
@@ -1160,27 +1336,42 @@ private struct Composer: View {
                             .buttonStyle(.plain).foregroundStyle(Palette.ink2)
                             .help("Add images or documents (or drop them here)")
                     }
-                    Text(settings.sendWithCommandReturn ? "⌘⏎ send · ⏎ new line" : "⏎ send · ⇧⏎ new line").font(Typo.caption).foregroundStyle(Palette.ink3)
-                        .lineLimit(1)
+                    SkillsMenu { name in
+                        let rest = draft.hasPrefix("/") ? (draft.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init) ?? "") : draft
+                        session.draft = "/\(name) " + rest
+                        focused = true
+                    }
+                    if designFolder == nil {
+                        Text(session.running ? (settings.sendWithCommandReturn ? "⌘⏎ queue · ⏎ new line" : "⏎ queue · ⇧⏎ new line")
+                             : session.suggestion != nil && draft.isEmpty ? "⇥ use suggestion · ⏎ send"
+                             : settings.sendWithCommandReturn ? "⌘⏎ send · ⏎ new line" : "⏎ send · ⇧⏎ new line").font(Typo.caption).foregroundStyle(Palette.ink3)
+                            .lineLimit(1)
+                    }
                     if Effort(rawValue: session.record.effort)?.isAuto == true, engine.autoEffort { AutoTurnMenu(session: session) }
                     Spacer()
+                    if designFolder == nil { ContextChip(session: session) }
+                    if session.running && !isBtw && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Queue", action: send).buttonStyle(SecondaryButtonStyle(height: 26)).keyboardShortcut(.return, modifiers: .command)
+                            .help("Send this when Nova finishes the current turn")
+                    }
                     if session.running && isBtw {
                         Button("Ask", action: send).buttonStyle(PrimaryButtonStyle(height: 26)).keyboardShortcut(.return, modifiers: .command)
                             .disabled(draft.count <= 5 || engine.state != .ready)
                             .help("Ask on the side; Nova keeps working")
                     }
                     if session.running {
-                        Button("Stop") { session.stop() }.buttonStyle(SecondaryButtonStyle(height: 26)).keyboardShortcut(".", modifiers: .command)
+                        Button("Stop") { session.stop() }.buttonStyle(SecondaryButtonStyle(height: designFolder != nil ? 28 : 26)).keyboardShortcut(".", modifiers: .command)
                     } else {
-                        Button("Send", action: send).buttonStyle(PrimaryButtonStyle(height: 26)).keyboardShortcut(.return, modifiers: .command)
+                        Button("Send", action: send).buttonStyle(PrimaryButtonStyle(height: designFolder != nil ? 28 : 26)).keyboardShortcut(.return, modifiers: .command)
                             .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.attachments.isEmpty && session.designInputs.isEmpty)
                                       || engine.state != .ready || session.preparing != nil)
                     }
                 }
             }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(focused || dropTargeted ? Palette.lilacStrong : Palette.hairline))
+            .padding(designFolder != nil ? 10 : 12).padding(.top, designFolder != nil ? 3 : 0)
+            .background(RoundedRectangle(cornerRadius: designFolder != nil ? 16 : 12, style: .continuous).fill(Palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: designFolder != nil ? 16 : 12, style: .continuous).strokeBorder(focused || dropTargeted ? Palette.lilacStrong : Palette.hairline))
+            .shadow(color: .black.opacity(designFolder != nil ? 0.05 : 0), radius: 10, y: 3)
             .onDrop(of: [.image, .fileURL], isTargeted: $dropTargeted) { providers in
                 if designFolder != nil { dropIntoDesign(providers); return true }
                 // Files by URL go through the same path as the paperclip; dragged image data is saved as an image.
@@ -1212,10 +1403,12 @@ private struct Composer: View {
             } message: {
                 Text("Nova gets the site's real colors, fonts, type scale, radii and components, plus a screenshot, and designs in that style.")
             }
+            // Code sessions: where the work happens, right under the box (folder · Local · branch).
+            if session.record.purpose == "code" && !session.isCowork && session.design == nil { SessionPlaceBar(session: session) }
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 24).padding(.bottom, 16).padding(.top, 6)
+        .padding(.horizontal, designFolder != nil ? 14 : 24).padding(.bottom, designFolder != nil ? 14 : 16).padding(.top, 6)
         .onAppear {
             focused = true
             let ws = session.workspace
@@ -1318,9 +1511,25 @@ private struct Composer: View {
 
     private var isBtw: Bool { draft == "/btw" || draft.hasPrefix("/btw ") }
 
+    /// Puts the suggested next prompt into the empty box.
+    private func takeSuggestion() -> Bool {
+        guard draft.isEmpty, let s = session.suggestion else { return false }
+        draft = s
+        return true
+    }
+
     private func send() {
         // A side question can be asked while the agent works.
         if isBtw && draft.count > 5 && engine.state == .ready { session.send(draft); draft = ""; return }
+        // While Nova works, a message waits above the box and goes when the turn ends.
+        if session.running, draft == "/context" { session.send(draft); draft = ""; return }
+        if session.running {
+            guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.attachments.isEmpty else { return }
+            session.enqueue(draft, images: session.attachments)
+            draft = ""
+            session.attachments = []
+            return
+        }
         guard engine.state == .ready, !session.running else { return }
         if let first = suggestions.first, mentionQuery != nil || (draft.hasPrefix("/") && !draft.contains(" ") && first.0 != draft) {
             accept(first.0)
@@ -1732,5 +1941,95 @@ private struct UndoTurnButtons: View {
                 .help("Undo last turn: code and conversation go back to before your last message (⌥⌘Z). " + AgentSession.rewindLimits)
             }
         }
+    }
+}
+
+
+private struct CoworkPanelOpenKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// Whether a Cowork task's side panel, which shows Progress, is open next to the conversation.
+    var coworkPanelOpen: Bool {
+        get { self[CoworkPanelOpenKey.self] }
+        set { self[CoworkPanelOpenKey.self] = newValue }
+    }
+}
+
+
+/// The composer's Skills button: pick a skill and the box starts with `/name `, so the request carries the skill.
+struct SkillsMenu: View {
+    var pick: (String) -> Void
+    @EnvironmentObject var app: CodeApp
+    @State private var skills: [CoworkSkill] = []
+
+    var body: some View {
+        Menu {
+            Section("Use a skill") {
+                ForEach(skills) { s in
+                    Button { pick(s.name) } label: { Text(s.name); Text(s.description) }
+                }
+            }
+            Divider()
+            Button("Manage skills…") { app.page = .customize }
+        } label: {
+            Image(systemName: "book.closed").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink2)
+                .frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help("Use a skill (or type / and its name)")
+        .onAppear { skills = CoworkSkills.enabled() }
+    }
+}
+
+/// The line under a code session's box: the folder it works in (click to switch), that it runs on this Mac, and the git branch.
+struct SessionPlaceBar: View {
+    @ObservedObject var session: AgentSession
+    @EnvironmentObject var app: CodeApp
+    @EnvironmentObject var settings: CodeSettings
+    @State private var branch: String?
+
+    private var root: URL { session.workspace.root }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Menu {
+                ForEach(settings.recentProjects.filter { $0 != root.path }.prefix(8), id: \.self) { p in
+                    Button((p as NSString).lastPathComponent) { app.open(project: URL(fileURLWithPath: p)) }
+                }
+                if settings.recentProjects.contains(where: { $0 != root.path }) { Divider() }
+                Button("Choose a folder…") { app.chooseProject() }
+            } label: {
+                Label(root.lastPathComponent, systemImage: "folder")
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Palette.ink2)
+            .help("Working folder: \(root.path)")
+            Label("Local", systemImage: "laptopcomputer").help("Runs on this Mac with the model Asteral serves")
+            if let branch { Label(branch, systemImage: "arrow.triangle.branch").help("Git branch") }
+            Spacer()
+        }
+        .labelStyle(PlaceLabelStyle())
+        .font(Typo.caption).foregroundStyle(Palette.ink2)
+        .padding(.horizontal, 6).padding(.top, 2)
+        .task(id: root.path) { branch = await Self.branch(at: root) }
+    }
+
+    static func branch(at root: URL) async -> String? {
+        await Task.detached {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = ["-C", root.path, "rev-parse", "--abbrev-ref", "HEAD"]
+            let out = Pipe()
+            p.standardOutput = out; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return nil }
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
+            let s = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (s?.isEmpty ?? true) || s == "HEAD" ? nil : s
+        }.value
+    }
+}
+
+private struct PlaceLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) { configuration.icon.font(.system(size: 11)); configuration.title }
     }
 }

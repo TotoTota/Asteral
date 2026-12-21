@@ -37,12 +37,13 @@ enum CoworkSkills {
 
     static func skill(_ name: String) -> CoworkSkill? {
         let key = name.trimmingCharacters(in: .whitespaces).lowercased()
-        return all().first { $0.name.lowercased() == key || $0.folder.lastPathComponent.lowercased() == key }
+        return enabled().first { $0.name.lowercased() == key || $0.folder.lastPathComponent.lowercased() == key }
     }
 
     /// The list for the system prompt: one line per skill.
     static func promptList() -> String {
-        all().map { "- \($0.name): \($0.description)" }.joined(separator: "\n")
+        // Design skills write HTML designs; Cowork's documents come from its own skills.
+        enabled().filter { !DesignSkills.names.contains($0.name) || $0.name == MotionSkill.name }.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")
     }
 
     /// A new skill of your own, from a template; returns its SKILL.md.
@@ -186,7 +187,9 @@ enum CoworkSkills {
         Use the connected calendar (Google Calendar or Outlook; connectors must be on). Read before you change
         anything; list proposed changes in the plan; ask before creating, moving or deleting events.
         """),
-    ]
+        (MotionSkill.name, MotionSkill.description, MotionSkill.body),
+        (SkillCreator.name, SkillCreator.description, SkillCreator.body),
+    ] + DesignSkills.builtIns
 }
 
 // MARK: Theme

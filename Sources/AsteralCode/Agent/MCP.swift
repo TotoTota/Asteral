@@ -145,12 +145,20 @@ final class MCPClient: @unchecked Sendable {
     }
 
     func call(_ tool: String, arguments: [String: Any]) async throws -> String {
+        try await callWithImages(tool, arguments: arguments).text
+    }
+
+    /// The tool's text, plus the images it returned (decoded), so the agent can show them to a vision model.
+    func callWithImages(_ tool: String, arguments: [String: Any]) async throws -> (text: String, images: [Data]) {
         let r = try await request("tools/call", ["name": tool, "arguments": arguments], timeout: config.timeout)
         var parts: [String] = []
+        var images: [Data] = []
         for item in r["content"] as? [[String: Any]] ?? [] {
             switch item["type"] as? String {
             case "text": parts.append(item["text"] as? String ?? "")
-            case "image": parts.append("[image: \(item["mimeType"] as? String ?? "image")]")
+            case "image":
+                if let b64 = item["data"] as? String, let d = Data(base64Encoded: b64) { images.append(d) }
+                parts.append("[image: \(item["mimeType"] as? String ?? "image")]")
             case "resource":
                 let res = item["resource"] as? [String: Any] ?? [:]
                 parts.append((res["text"] as? String) ?? "[resource \(res["uri"] as? String ?? "")]")
@@ -164,7 +172,7 @@ final class MCPClient: @unchecked Sendable {
         }
         let text = parts.joined(separator: "\n")
         if r["isError"] as? Bool == true { throw MCPError.rpc(0, text.isEmpty ? "The tool reported an error." : text) }
-        return text.isEmpty ? "(no output)" : text
+        return (text.isEmpty ? "(no output)" : text, images)
     }
 
     func stop() {
@@ -518,4 +526,15 @@ final class MCPManager: ObservableObject {
         }
         return try await client.call(tool.name, arguments: arguments)
     }
+
+    func callWithImages(_ qualified: String, arguments: [String: Any]) async throws -> (text: String, images: [Data]) {
+        guard let tool = tool(named: qualified),
+              let client = servers.first(where: { $0.id == tool.server })?.client else {
+            throw MCPError.transport("\(qualified) isn't available (its MCP server isn't running).")
+        }
+        return try await client.callWithImages(tool.name, arguments: arguments)
+    }
+
+    /// Whether a server with this id is installed and running (used to avoid offering the same tools twice).
+    func isReady(_ id: String) -> Bool { servers.contains { $0.id == id && $0.status == .ready } }
 }

@@ -316,11 +316,15 @@ final class DesignRenderer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         let link = try! NSRegularExpression(pattern: #"<link[^>]+href="([^"]+\.css)"[^>]*>"#)
         for m in link.matches(in: html, range: NSRange(html.startIndex..., in: html)).reversed() {
             guard let r = Range(m.range, in: html), let h = Range(m.range(at: 1), in: html), let css = read(String(html[h])) else { continue }
-            html.replaceSubrange(r, with: "<style>\n\(css)\n</style>")
+            html.replaceSubrange(r, with: (html[h].hasSuffix("edits.css") ? "<style data-asteral-edits>\n" : "<style>\n") + "\(css)\n</style>")
         }
         // The runtime adds tweaks.css at load; inline it at the end of <head> so slider values survive the export.
         if let tweaks = read("tweaks.css"), let r = html.range(of: "</head>") {
             html.replaceSubrange(r, with: "<style>\n\(tweaks)\n</style>\n</head>")
+        }
+        // The canvas's style edits, when the page lost its link to them.
+        if !html.contains("data-asteral-edits"), let edits = read("edits.css"), let r = html.range(of: "</head>") {
+            html.replaceSubrange(r, with: "<style data-asteral-edits>\n\(edits)\n</style>\n</head>")
         }
         let script = try! NSRegularExpression(pattern: #"<script[^>]+src="([^"]+\.js)"[^>]*>\s*</script>"#)
         for m in script.matches(in: html, range: NSRange(html.startIndex..., in: html)).reversed() {

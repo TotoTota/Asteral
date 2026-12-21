@@ -138,10 +138,13 @@ enum Highlighter {
 struct DiffView: View {
     let lines: [DiffLine]
     var maxLines = 2000
+    /// The Changes view: a "+" on a hovered line adds a comment to it.
+    var onComment: ((DiffLine) -> Void)? = nil
+    @State private var hovered: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(lines.prefix(maxLines).enumerated()), id: \.offset) { _, l in
+            ForEach(Array(lines.prefix(maxLines).enumerated()), id: \.offset) { i, l in
                 HStack(alignment: .top, spacing: 0) {
                     Text(l.kind == .hunk ? "" : (l.oldLine.map(String.init) ?? ""))
                         .frame(width: 34, alignment: .trailing).foregroundStyle(Color(nsColor: Highlighter.lineNumber))
@@ -154,6 +157,16 @@ struct DiffView: View {
                 .font(.system(size: 11.5, design: .monospaced))
                 .padding(.vertical, 1)
                 .background(bg(l))
+                .overlay(alignment: .leading) {
+                    if let onComment, hovered == i, l.kind != .hunk {
+                        Button { onComment(l) } label: {
+                            Image(systemName: "plus").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.onPastel)
+                                .frame(width: 16, height: 16).background(RoundedRectangle(cornerRadius: 4).fill(Palette.lilacStrong))
+                        }
+                        .buttonStyle(.plain).help("Comment on this line").padding(.leading, 2)
+                    }
+                }
+                .onHover { inside in if onComment != nil { hovered = inside ? i : (hovered == i ? nil : hovered) } }
             }
             if lines.count > maxLines {
                 Text("… \(lines.count - maxLines) more lines").font(Typo.caption).foregroundStyle(Palette.ink3).padding(6)

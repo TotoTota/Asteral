@@ -1,20 +1,20 @@
 import Foundation
 
-/// The motion kit copied into every motion design (asteral-motion.js). Written for Asteral, no libraries:
-/// - a clock: `motion.render(t => …)` is called with the time in seconds; CSS and Web Animations are synced to it,
-///   so playback, scrubbing and frame-by-frame video export all show exactly the same frame for the same t;
+/// The motion player copied into every motion design (asteral-motion.js). Written for Asteral, no libraries:
+/// - a clock: the piece's `window.renderAt(t)` (the motion-design skill's contract, with `window.MOTION` describing
+///   duration, fps and scenes) or `motion.render(t => …)` is called with the time in seconds; CSS and Web Animations
+///   are synced to it, so playback, scrubbing and frame-by-frame video export all show exactly the same frame for t;
 /// - small helpers the model would otherwise retype (easing curves, tween, keyframes, text splitting, set);
 /// - the canvas timeline (play, scrub, scenes, loop) and the present/capture modes;
 /// - `motion.__inspect(beats)`: plays the piece frame by frame and measures what a motion director would check.
 enum MotionKit {
     static let fileName = "asteral-motion.js"
 
-    /// The kit followed by the reusable blocks (motion.blocks), in one file so every motion design gets both.
-    static var js: String { core + MotionBlocks.js }
+    static var js: String { core }
 
     static let core = #"""
-    /* Asteral Motion kit: clock, helpers, timeline and checks. Replaced when the design opens; don't edit.
-       Your animation lives in script.js:  motion.setup({ duration, fps, scenes });  motion.render(t => { … });  */
+    /* Asteral Motion player: clock, timeline, present mode, export and checks. Replaced when the design opens; don't edit.
+       Your piece defines  window.MOTION = { duration, fps, scenes }  and  window.renderAt = t => { … }  */
     (function () {
       if (window.motion && window.motion.__kit) return;
       const hash = location.hash;
@@ -223,11 +223,23 @@ enum MotionKit {
       }
       function play() { if (playing) return; if (now >= cfg.duration - 1e-3) now = 0; playing = true; startT = now; startedAt = performance.now(); ui.update(); requestAnimationFrame(tick); }
       function pause() { playing = false; ui.update(); remember(); }
+      // Player keys: space plays or pauses, ←/→ seek one second (⇧ one frame), 0 or Home restarts.
+      function keys(e) {
+        if (e.key === ' ') { e.preventDefault(); playing ? pause() : play(); return true; }
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault(); pause();
+          seek(Math.max(0, Math.min(cfg.duration, now + (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 1 / cfg.fps : 1))));
+          return true;
+        }
+        if (e.key === '0' || e.key === 'Home') { e.preventDefault(); if (playing) { startT = 0; startedAt = performance.now(); } seek(0); return true; }
+        return false;
+      }
       function remember() { try { sessionStorage.setItem('asteral-motion', JSON.stringify({ t: now, playing, loop })); } catch (_) {} }
 
       // ---------- canvas timeline ----------
       const css = `
         .stage { position: relative; overflow: hidden; box-sizing: border-box; }
+        .asteral-frame-wrap { position: relative; } .asteral-frame-wrap > .stage { transform-origin: top left; position: absolute; top: 0; left: 0; }
         html.asteral-motion-canvas body { padding-bottom: 104px !important; }
         .asteral-motion-bar { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); width: min(920px, calc(100% - 32px)); box-sizing: border-box;
           display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 12px; z-index: 2147483640;
@@ -266,7 +278,8 @@ enum MotionKit {
             bar.className = 'asteral-motion-ui asteral-motion-bar';
             bar.id = 'asteral-motion-bar';
             bar.innerHTML = '<button class="asteral-motion-play" title="Play or pause (space)"></button>' +
-              '<span class="asteral-motion-time"></span><div class="asteral-motion-track"><div class="asteral-motion-fill"></div><div class="asteral-motion-head"></div></div>' +
+              '<span class="asteral-motion-time" title="← → one second · ⇧← ⇧→ one frame · 0 restart"></span>' +
+              '<div class="asteral-motion-track" title="Drag to scrub"><div class="asteral-motion-fill"></div><div class="asteral-motion-head"></div></div>' +
               '<button class="asteral-motion-loop" title="Loop">' + icon.loop + '</button>';
             document.body.appendChild(bar);
             this.bar = bar;
@@ -724,6 +737,14 @@ enum MotionKit {
       function start() {
         if (started) return;
         started = true;
+        // Self-contained pieces (the motion-design skill): window.MOTION describes the piece, window.renderAt(t) draws it.
+        if (!renderFn && typeof window.renderAt === 'function') {
+          const m = window.MOTION || {};
+          const st = stage();
+          if (st && !st.dataset.size && +m.width > 0 && +m.height > 0) st.dataset.size = m.width + 'x' + m.height;
+          setup({ duration: m.duration, fps: m.fps, scenes: m.scenes || [], loop: !!m.loop, poster: m.poster === undefined ? null : m.poster });
+          renderFn = t => window.renderAt(t);
+        }
         const style = document.createElement('style');
         style.id = 'asteral-motion-style'; style.textContent = css;
         document.head.appendChild(style);
@@ -737,9 +758,9 @@ enum MotionKit {
           if (!saved || saved.playing !== false) play();
           window.addEventListener('keydown', e => {
             if (e.target && (e.target.isContentEditable || /INPUT|TEXTAREA/.test(e.target.tagName))) return;
-            if (e.key === ' ') { e.preventDefault(); playing ? pause() : play(); }
-            else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); pause(); seek(now + (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 1 : 1 / cfg.fps)); remember(); }
-            else if (e.key === 'Home') { e.preventDefault(); seek(0); remember(); }
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            if (!keys(e)) return;
+            remember();
           });
           window.addEventListener('pagehide', remember);
           // Commenting or editing text pauses playback, so the element stays put.
@@ -752,7 +773,7 @@ enum MotionKit {
             .observe(st, { childList: true, subtree: true });
         } else if (mode === 'present') {
           loop = true; seek(0); play();
-          window.addEventListener('keydown', e => { if (e.key === ' ') { e.preventDefault(); playing ? pause() : play(); } });
+          window.addEventListener('keydown', e => { if (!e.metaKey && !e.ctrlKey) keys(e); });
         } else if (mode === 'capture') {
           seek(cfg.poster !== null && cfg.poster !== undefined ? +cfg.poster : autoPoster());
         } else {

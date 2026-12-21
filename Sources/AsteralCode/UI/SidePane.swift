@@ -347,6 +347,7 @@ private struct ChangesTab: View {
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 Divider().overlay(Palette.hairline)
+                if !session.reviewComments.isEmpty { ReviewCommentsBar(session: session) }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(changes) { c in fileCard(c) }
@@ -396,7 +397,12 @@ private struct ChangesTab: View {
                 ForEach(session.hunks(for: c.path)) { h in
                     HunkView(hunk: h, sideBySide: sideBySide,
                              keep: { session.acceptHunk(h, in: c.path) },
-                             undo: { session.rejectHunk(h, in: c.path) })
+                             undo: { session.rejectHunk(h, in: c.path) },
+                             comments: session.reviewComments.filter { $0.path == c.path },
+                             addComment: { line, text in
+                                 session.reviewComments.append(.init(path: c.path, line: line.newLine ?? line.oldLine, code: line.text, text: text))
+                             },
+                             removeComment: { id in session.reviewComments.removeAll { $0.id == id } })
                 }
             }
         }
@@ -412,7 +418,12 @@ private struct HunkView: View {
     let sideBySide: Bool
     let keep: () -> Void
     let undo: () -> Void
+    /// Line comments (unified view): this file's, shown under the hunk they belong to.
+    var comments: [AgentSession.ReviewComment] = []
+    var addComment: ((DiffLine, String) -> Void)?
+    var removeComment: ((UUID) -> Void)?
     @State private var hover = false
+    @State private var commenting: DiffLine?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -426,7 +437,15 @@ private struct HunkView: View {
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(Palette.sidebar)
-            if sideBySide { splitView } else { DiffView(lines: unifiedLines).overlay(RoundedRectangle(cornerRadius: 0).stroke(.clear)) }
+            if sideBySide { splitView } else {
+                DiffView(lines: unifiedLines, onComment: addComment == nil ? nil : { commenting = $0 })
+                    .overlay(RoundedRectangle(cornerRadius: 0).stroke(.clear))
+            }
+            let mine = comments.filter { c in unifiedLines.contains { ($0.newLine ?? $0.oldLine) == c.line && $0.text == c.code } }
+            if let addComment, !mine.isEmpty || commenting != nil {
+                HunkComments(comments: mine, editing: $commenting, add: addComment, remove: { removeComment?($0) })
+                    .background(Palette.sidebar.opacity(0.5))
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.hairline))

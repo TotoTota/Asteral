@@ -212,6 +212,13 @@ final class CodeApp: ObservableObject {
                 self.sidePane = .preview
             }
         }
+        // Nova's browser in a Code session lives in the Preview tab: show it while Nova browses.
+        NotificationCenter.default.addObserver(forName: .asteralShowPreview, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let sid = note.object as? UUID, self.current?.id == sid, self.area == .code else { return }
+                self.sidePane = .preview
+            }
+        }
         NotificationCenter.default.addObserver(forName: .asteralOpenFile, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self, let path = note.object as? String else { return }
@@ -227,7 +234,7 @@ final class CodeApp: ObservableObject {
                 if let sid = note.userInfo?["session"] as? UUID, self.current?.id != sid { self.artifacts.reload(project: self.project); return }
                 self.artifacts.reload(project: self.project)
                 self.artifacts.open(id)
-                if self.mode == .code { self.page = .artifacts(.pages) }
+                if self.mode != .design { self.page = .artifacts(.pages) }
             }
         }
         if let last = settings.recentProjects.first, FileManager.default.fileExists(atPath: last) {
@@ -314,7 +321,7 @@ final class CodeApp: ObservableObject {
         area = .design
         designs = DesignStore.loadDesigns()
         systems = DesignStore.loadSystems()
-        if openDesign == nil && openSystem == nil, let first = designs.first { open(design: first) }
+        // Nothing open: the Design home (recent designs, examples, design systems).
     }
 
     /// The saved session with this id, or `fallback` (saved now) when there isn't one yet.
@@ -373,9 +380,11 @@ final class CodeApp: ObservableObject {
     }
 
     @discardableResult
-    func newDesign(title: String, kind: DesignKind, system: DesignSystem, prompt: String, files: [URL] = [], site: String? = nil) -> DesignProject {
+    func newDesign(title: String, kind: DesignKind, system: DesignSystem, prompt: String, files: [URL] = [], site: String? = nil,
+                   speakerNotes: Bool = false) -> DesignProject {
         let name = title.trimmingCharacters(in: .whitespaces).isEmpty ? String(prompt.split(separator: " ").prefix(6).joined(separator: " ")) : title
-        let d = DesignStore.create(title: name.isEmpty ? kind.title : name, kind: kind, system: system)
+        var d = DesignStore.create(title: name.isEmpty ? kind.title : name, kind: kind, system: system)
+        if speakerNotes && kind == .slides { d.speakerNotes = true; DesignStore.save(d) }
         designs.insert(d, at: 0)
         open(design: d)
         let site = site.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
@@ -400,6 +409,7 @@ final class CodeApp: ObservableObject {
         live[d.sessionID]?.stop()
         live.removeValue(forKey: d.sessionID)
         DesignStore.delete(d)
+        DesignHistory.delete(d)
         designs.removeAll { $0.id == d.id }
         if openDesign?.id == d.id { openDesign = nil; designSession = nil }
     }
@@ -416,25 +426,10 @@ final class CodeApp: ObservableObject {
         designSession = session
     }
 
+    /// Creates a design system from a codebase, notes and a website (the full setup is `newSystem(_:)` in
+    /// Design/DesignSystemViews.swift).
     func newSystem(name: String, source: URL?, notes: String, site: String? = nil) {
-        let s = DesignStore.createSystem(name: name, source: source?.path)
-        systems = DesignStore.loadSystems()
-        open(system: s)
-        let session = designSession
-        let canSee = engine.supportsImages
-        let siteURL = site.flatMap(SiteCapture.normalize)
-        if siteURL != nil { session?.preparing = "Capturing the website's look…" }
-        Task {
-            var look: (String, String)?
-            var images: [String] = []
-            if let siteURL, let input = await SiteCapture.capture(siteURL, into: s.folder.appendingPathComponent("source"), root: s.folder, canSee: canSee) {
-                look = (input.name, (try? String(contentsOf: s.folder.appendingPathComponent(input.path), encoding: .utf8)) ?? "")
-                images = input.visionImages
-            }
-            session?.preparing = nil
-            session?.send(DesignPrompt.systemBuilder(name: name, source: source?.path, notes: notes, site: look, screenshot: !images.isEmpty)
-                + "\n\nWrite the three files into this folder (absolute paths): \(s.folder.path)", images: images)
-        }
+        newSystem(SystemSetup(name: name, folder: source, website: site ?? "", notes: notes))
     }
 
     /// "Build in code": bundles the design, then opens a Code session in `project` that builds it.
@@ -493,6 +488,11 @@ final class CodeApp: ObservableObject {
             checking = false
         }
     }
+
+    /// The handoff bundle on its own, for coding agents outside Asteral.
+    func handoffBundle(_ d: DesignProject) async -> DesignHandoff.Bundle? {
+        await DesignHandoff.make(d, system: systems.first { $0.id == d.systemID }, session: live[d.sessionID]?.record)
+    }
 }
 
 @main
@@ -502,6 +502,8 @@ struct AsteralCodeApp: App {
     init() {
         // Everything macOS writes for the app (caches, web data, cookies, window state) stays in the Asteral folder.
         Containment.enter(root: CodePaths.root)
+        // `--figma-mcp`: the Figma MCP server on stdio (no window; see FigmaMCPServer).
+        if CommandLine.arguments.contains("--figma-mcp") { FigmaMCPServer.run() }
         Containment.cleanOutsideNowAndAtExit(names: ["app.asteral.AsteralCode", "AsteralCode"])
         // No window restoration; any state AppKit keeps goes to the contained home inside the Asteral folder.
         UserDefaults.standard.register(defaults: ["NSQuitAlwaysKeepsWindows": false])
@@ -516,9 +518,6 @@ struct AsteralCodeApp: App {
         }
         if let i = CommandLine.arguments.firstIndex(of: "--motion-test") {
             MainActor.assumeIsolated { MotionTest.run(Array(CommandLine.arguments[(i + 1)...])) }
-        }
-        if let i = CommandLine.arguments.firstIndex(of: "--blocks-test") {
-            MainActor.assumeIsolated { BlocksTest.run(Array(CommandLine.arguments[(i + 1)...])) }
         }
         if let i = CommandLine.arguments.firstIndex(of: "--m5-test") {
             MainActor.assumeIsolated { M5Test.run(Array(CommandLine.arguments[(i + 1)...])) }
@@ -541,6 +540,9 @@ struct AsteralCodeApp: App {
         }
         if CommandLine.arguments.contains("--mcp-auth-test") {
             MainActor.assumeIsolated { MCPAuthTest.run() }
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--browser-test") {
+            MainActor.assumeIsolated { BrowserTest.run(Array(CommandLine.arguments[(i + 1)...])) }
         }
         if let i = CommandLine.arguments.firstIndex(of: "--preview-test") {
             MainActor.assumeIsolated { PreviewTest.run(Array(CommandLine.arguments[(i + 1)...])) }
