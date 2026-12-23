@@ -291,6 +291,90 @@ enum MotionSkill {
     </html>
     ```
 
+    ## Art direction (what separates a good piece from a flat one)
+    - Big: the hero fills at least 40% of the frame's width or height. A title of 1-4 words uses 4x-8x. Check that it fits: `textWidth(s, k) <= W - 16`.
+    - Three layers: a background that drifts slowly, a midground that supports, one hero. The background stays low in contrast so the hero reads at once.
+    - Something new happens at least every 1.5 s: an entrance, an impact, a transition or a reveal. The only still moment is the reading hold.
+    - Every landing gets a reaction: shake, ring, burst or a 2-frame flash. Keep the biggest one for the payoff.
+    - Show the idea with a picture (a sprite or a dithered shape that acts it out), not only with words.
+    - Change the composition between scenes: center, then off-center, then close-up. Join scenes with `transition`, never a bare cut to the same layout.
+
+    ## Code: ready-made effects
+    Copy the ones you use. All are pure functions of `t`.
+
+    ```js
+    const center = (s, y, c, k = 1) => { const x = (W - textWidth(s, k)) / 2; text(s, x + k, y + k, 0, k); text(s, x, y, c, k); };
+
+    // Screen shake after an impact at `at`: add the result to x or y of foreground elements.
+    const shake = (t, at, amp = 3) => t < at || t > at + 0.3 ? 0 : px(Math.sin((t - at) * 90) * amp * (1 - (t - at) / 0.3));
+
+    // A big word that drops from above and lands exactly at `at`.
+    function slam(t, at, s, y, c, k = 5) {
+      if (t < at - 0.2) return;
+      center(s, tw(t, at - 0.2, 0.2, -8 * k, y, E.inCubic) + shake(t, at), c, k);
+    }
+
+    // Particles thrown out from (x, y) at `at`.
+    function burst(t, at, x, y, c, n = 40, seed = 1) {
+      const a = t - at; if (a < 0 || a > 0.8) return;
+      const r = rng(seed), size = a < 0.4 ? 2 : 1;
+      for (let i = 0; i < n; i++) { const ang = r() * Math.PI * 2, v = 40 + r() * 140;
+        rect(x + Math.cos(ang) * v * a, y + Math.sin(ang) * v * a + 90 * a * a, size, size, c); }
+    }
+
+    // Shockwave ring growing to radius R.
+    function ring(t, at, x, y, c, R = 90) {
+      if (t < at || t > at + 0.45) return;
+      const r = tw(t, at, 0.45, 4, R, E.outExpo), n = Math.ceil(r * 7);
+      for (let i = 0; i < n; i++) rect(x + Math.cos(i / n * Math.PI * 2) * r, y + Math.sin(i / n * Math.PI * 2) * r, 1, 1, c);
+    }
+
+    // Sprite from strings: '.' is transparent, a hex digit is a palette index. k = whole-number scale.
+    function sprite(rows, x, y, k = 1) {
+      rows.forEach((row, j) => [...row].forEach((ch, i) => {
+        if (ch !== '.') rect(px(x) + i * k, px(y) + j * k, k, k, parseInt(ch, 16)); }));
+    }
+
+    // Dither dissolve from scene a to scene b. Each scene paints the whole frame.
+    function transition(t, at, dur, a, b) {
+      if (t < at) return a(t);
+      if (t >= at + dur) return b(t);
+      a(t); const from = ctx.getImageData(0, 0, W, H).data;
+      b(t); const to = ctx.getImageData(0, 0, W, H), p = (t - at) / dur;
+      for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i += 4)
+        if (!dissolveMask(x, y, p)) for (let n = 0; n < 4; n++) to.data[i + n] = from[i + n];
+      ctx.putImageData(to, 0, 0);
+    }
+    ```
+
+    ## Worked example: three scenes, 8 s, looping
+    It shows the structure and the level of energy. Write your own concept, sprite, words and palette; don't copy these.
+
+    ```js
+    const STAR = ['...6...', '..666..', '6665666', '.66666.', '..666..', '.66.66.', '66...66'];
+    const D = 8;
+    const back = (t, base) => {
+      for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++)
+        lum[i] = base + 0.45 * (y / H) + 0.06 * Math.sin(t * Math.PI * 2 / D + x * 0.03);
+      ditherOrdered([0, 1, 2, 3]);
+    };
+    const hook = t => { back(t, 0.1); ring(t, 0.4, 160, 90, 6); burst(t, 0.4, 160, 90, 6); slam(t, 0.4, 'NOVA', 70, 5, 8); };
+    const build = t => { back(t, 0.25);
+      sprite(STAR, 132, tw(t, 2.1, 0.6, 190, 40, E.outBack) + Math.sin(t * Math.PI), 8);
+      slam(t, 3.2, 'THINKS LOCAL', 130, 5, 3); };
+    const payoff = t => { back(t, 0.05); ring(t, 6.2, 160, 80, 7, 140); burst(t, 6.2, 160, 80, 7, 60, 2);
+      slam(t, 6.2, 'ASTERAL', 62, 5, 6); if (t > 6.6) center('YOUR MAC. YOUR AI.', 124, 6, 2); };
+    window.renderAt = t => {
+      t = clamp(t, 0, D);
+      if (t < 4) transition(t, 2, 0.4, hook, build);
+      else if (t < D - 0.4) transition(t, 5.6, 0.4, build, payoff);
+      else transition(t, D - 0.4, 0.4, payoff, () => hook(0));   // loop back to the first frame
+    };
+    ```
+
+    ## Self-review (once, before you reply)
+    Look at the start, each beat, the middle of each transition and the hold (with `look_at_motion` when you have it). For each, ask: Is there one obvious focal point? Is it big enough to read on a phone? Does the text stand out from what is behind it? Is anything overlapping or cut off? Would a viewer keep watching? Fix the weakest answer, not just the errors.
+
     ## Story and timing
     - Hook (0-1.5 s): motion in the very first frames, one bold shape or word, high contrast. No slow fade from black.
     - Build (the middle): 2-3 beats, one idea on screen at a time, each beat starting before the previous settles \#
