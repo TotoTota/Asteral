@@ -219,7 +219,7 @@ enum MotionSkill {
       }
     }
     ```
-    Type rules: titles at 2x or 3x, body at 1x; a 1 px drop shadow in the darkest color under light text; reveal \#
+    Type rules: titles at 4x to 8x (long lines 3x), supporting text at 2x, small labels at 1x; a 1 px drop shadow in the darkest color under light text; reveal \#
     letter by letter at 20-40 characters a second (`s.slice(0, Math.floor(seg(t, start, dur, E.linear) * s.length))`) \#
     with a blinking block cursor; keep text 8 px or more from the edges (title-safe).
 
