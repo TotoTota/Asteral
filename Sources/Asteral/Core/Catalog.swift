@@ -449,13 +449,15 @@ enum Catalog {
         supportsAuto: false,
         // Token embedding (BF16, 2.69 GB) in system memory, memory-mapped; it is a lookup, so it costs no speed.
         llamaHostWeightBytes: 2_689_662_976,
-        // Meta's DFlash-2 drafter (about 2.8B, 5 layers) at Q4_K, from the same repo.
+        // Meta's DFlash-2 drafter as quantized by Coeloyannisairesearch (Super-YC M5-Prime). llama.cpp only:
+        // Splash keeps Meta's INT4 assistant below, because it can't load dflash-*.gguf.
         llamaDraft: RemoteFile(
-            repo: glimmerRepo, path: "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", size: 1_645_665_280,
-            sha256: "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076",
-            localPath: "\(glimmerFolder)/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
-            revision: glimmerRevision),
-        // Measured: weights 1.63 GB, compute 0.44 GB, the target hidden states it reads 0.27 GB and its own small KV
+            repo: "Coeloyannisairesearch/Muse-Glimmer-1.5-30B-Super-YC-GGUF", path: "dflash-Super-YC-M5-Prime.gguf",
+            size: 1_511_980_128,
+            sha256: "003c0b0c8d6519b0eaaec3f7c8d4a34b175fcff789d59cc8db5a0b1fce43c4bc",
+            localPath: "\(glimmerFolder)/dflash-Super-YC-M5-Prime.gguf",
+            revision: "ebe23503e1a6345fbc46fa753f09d3a1b24e1b2c"),
+        // Measured with Meta's Q4_K drafter, not remeasured for Super-YC (a smaller file): weights 1.63 GB, compute 0.44 GB, the target hidden states it reads 0.27 GB and its own small KV
         // (it attends over the drafted block, so nothing grows with the context).
         llamaDraftFixedBytes: 2_376_000_000,
         llamaDraftKVBytesPerToken: 0,

@@ -409,7 +409,7 @@ enum SelfTest {
             let gp = MemoryPlanner.plan(engine: .llama, context: 135_168, budgetBytes: 19 * gib, vision: false)
             check(Catalog.llama.folder == "llama-b4db4eb" && gl.contains("Muse Glimmer 1.5/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf")
                   && gl.contains("--temp 1.0 --top-p 0.95 --top-k 64") && gl.contains("-fa on -ctk q8_0 -ctv q8_0")
-                  && gl.contains("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf -ngld 99")
+                  && gl.contains("dflash-Super-YC-M5-Prime.gguf -ngld 99")
                   && gl.contains("--spec-draft-n-max 4 --spec-draft-sampling probabilistic") && !gln.contains("--spec-draft") && gl.contains(#""reasoning_effort":"high""#)
                   && !gl.contains("--n-cpu") && gls.hasSuffix("-ub 512 --n-cpu-ffn 8") && !gln.contains("-md ")
                   && Catalog.glimmer.streamLayers == 52 && Catalog.glimmer.streamsDenseFFN && !Catalog.glimmer.supportsAuto,
