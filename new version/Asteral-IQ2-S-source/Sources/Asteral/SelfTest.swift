@@ -314,7 +314,7 @@ enum SelfTest {
                   "engine picker: Auto uses Splash only when installed; Splash/llama.cpp pin; other models stay on llama.cpp")
             let spp = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: 17.5 * gib, vision: true)
             check(spp.fits && spp.streamedBytes > 10 * gib && Catalog.qwen4.splashSupported && Catalog.glimmer.splashSupported
-                  && !Catalog.inkling.splashSupported && !Catalog.qwen4Loop.splashSupported && KVStore.key(.splash).hasPrefix("splash-1.9.1-"),
+                  && !Catalog.inkling.splashSupported && !Catalog.qwen4Loop.splashSupported && KVStore.key(.splash).hasPrefix("splash-\(SplashEngine.activeVersion)-"),
                   String(format: "splash: 132K + vision fits 17.5 GB (floors %.2f GB, %.1f GB streams from the SSD); Qwen 4 and Glimmer only", spp.usedBytes / gib, spp.streamedBytes / gib))
             Catalog.model = Catalog.qwen4Loop
             let ql = EngineController.llamaArguments(EngineController.LaunchOptions(

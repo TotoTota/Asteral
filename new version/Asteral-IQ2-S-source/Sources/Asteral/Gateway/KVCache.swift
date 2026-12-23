@@ -28,7 +28,7 @@ enum KVStore {
     }
 
     static func key(_ kind: EngineKind) -> String {
-        if kind == .splash { return "splash-\(SplashEngine.version)-\(modelHash)" }
+        if kind == .splash { return "splash-\(SplashEngine.activeVersion)-\(modelHash)" }
         return "llama-\(Catalog.llama.version)-\(Catalog.model.llamaKVTag)-\(modelHash)"
     }
 

@@ -279,7 +279,7 @@ struct SettingsPage: View {
     /// The ceiling, and the GPU limit macOS sets: plans use the lower of the two.
     private var splashExplanation: String {
         let where_ = SplashEngine.binary().map { "Installed: \($0.path)." }
-            ?? "Not installed. Asteral downloads the official Splash \(SplashEngine.version) release (126 MB, checked by SHA-256) the first time you start it with this on. A Splash installed with Homebrew isn't used."
+            ?? "Not installed. Asteral downloads the official Splash \(SplashEngine.version) release (126 MB, checked by SHA-256) the first time you start it with this on. A Homebrew Splash \(SplashEngine.version) or newer is used instead when there is one."
         if settings.modelChoice == .glimmer || settings.modelChoice == .glimmerIQ2 {
             let kv = settings.splashCompactKV ? "4-bit" : "8-bit when it fits, or 4-bit"
             return "Splash (incoai/splash, Apache-2.0) runs Muse Glimmer 1.5 with its own Metal kernels. Speed depends on the model, memory budget and prompt. The model uses a \(kv) KV cache and Meta's INT4 DFlash2 draft. It loads a copy of the model whose token embedding is Q8_0, made on this Mac the first time. Reading images on Splash needs a raised GPU limit on a 24 GB Mac; without it, Splash and Auto start for text only, and llama.cpp can read images. " + where_ + " Takes effect when the engine next starts."

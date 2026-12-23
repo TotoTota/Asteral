@@ -615,6 +615,8 @@ enum SplashEngine {
             NSError(domain: "Asteral", code: 8, userInfo: [NSLocalizedDescriptionKey: "Couldn't prepare \(model.displayName) for Splash: \(why)"])
         }
         let python = Paths.engines.appendingPathComponent(folder).appendingPathComponent("python/bin/python3")
+        // The converter runs on the Python in Asteral's own copy, which isn't there yet when the user's Splash serves.
+        if !FileManager.default.isExecutableFile(atPath: python.path) { try await EngineController.buildLocally(buildScript) }
         guard FileManager.default.isExecutableFile(atPath: python.path) else { throw fail("Splash \(version) isn't in data/engines.") }
         let local = Paths.root.appendingPathComponent("scripts/engine-tools/gguf-embedding-q8.py")
         guard let script = FileManager.default.fileExists(atPath: local.path) ? local
@@ -630,8 +632,26 @@ enum SplashEngine {
         guard p.terminationStatus == 0, let size, size > 0, c.size == 0 || size == c.size else { throw fail("the converter stopped (exit \(p.terminationStatus)); is there 12 GB free on the drive?") }
     }
 
-    /// The splash executable, when Asteral's own copy is complete (nil: it still has to be installed).
-    static func binary(in engines: URL = Paths.engines) -> URL? {
+    /// The user's own Splash from Homebrew, when it is `version` or newer (older ones lack flags Asteral passes). Its
+    /// version is read from the Cellar folder the link points into.
+    static func userInstall(_ links: [String] = ["/opt/homebrew/bin/splash", "/usr/local/bin/splash"]) -> (url: URL, version: String)? {
+        for path in links where FileManager.default.isExecutableFile(atPath: path) {
+            let parts = URL(fileURLWithPath: path).resolvingSymlinksInPath().pathComponents
+            guard let i = parts.firstIndex(of: "Cellar"), parts.count > i + 2 else { continue }
+            let found = String(parts[i + 2].prefix { $0 != "_" })
+            if found.compare(version, options: .numeric) != .orderedAscending { return (URL(fileURLWithPath: path), found) }
+        }
+        return nil
+    }
+
+    /// The version that serves: the KV cache on disk is keyed by it.
+    static var activeVersion: String { userInstall()?.version ?? version }
+
+    /// The Splash to run: the user's own, else Asteral's copy (nil: it still has to be installed).
+    static func binary() -> URL? { userInstall()?.url ?? binary(in: Paths.engines) }
+
+    /// The splash executable, when Asteral's own copy is complete.
+    static func binary(in engines: URL) -> URL? {
         let dir = engines.appendingPathComponent(folder)
         let parts = ["splash", "engine/splash", "python/bin/python3"].map { dir.appendingPathComponent($0) }
         return parts.allSatisfy { FileManager.default.isExecutableFile(atPath: $0.path) } ? parts[0] : nil
