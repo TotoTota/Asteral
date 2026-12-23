@@ -131,7 +131,7 @@ enum MotionSkill {
 
     ```js
     const cv = document.getElementById('screen');
-    const ctx = cv.getContext('2d', { alpha: false });
+    const ctx = cv.getContext('2d', { alpha: false, willReadFrequently: true });
     ctx.imageSmoothingEnabled = false;
     const img = ctx.createImageData(W, H), buf = img.data;
     const lum = new Float32Array(W * H);            // the value field for dithering, 0..1
