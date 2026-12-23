@@ -1,1 +1,0 @@
-"""Pricing and collection policies."""

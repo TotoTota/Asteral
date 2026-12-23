@@ -95,7 +95,7 @@ extension CodeApp {
             space = nil
             area = .code
             page = nil
-            if let p = item.folder, project?.path != p { open(project: URL(fileURLWithPath: p)) }
+            if let p = item.folder, project?.path != p, !open(project: URL(fileURLWithPath: p)) { return }
             reloadSessions()
             select(item.ref)
         case .cowork:

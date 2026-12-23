@@ -22,16 +22,39 @@ enum SelfTest {
     final class Box<T>: @unchecked Sendable { var value: T? }
 
     static func run() -> Int32 {
+        let previousM4Layout = Catalog.m4Layout
+        Catalog.m4Layout = false
+        defer { Catalog.m4Layout = previousM4Layout }
         print("Asteral self-test")
         do {
             // Containment: every folder macOS frameworks write to points inside the Asteral folder.
-            let root = Paths.root.path
+            let root = Paths.root.resolvingSymlinksInPath().path
             let fm = FileManager.default
             // (macOS's temp folder can't be redirected; what lands there is removed when the app exits.)
             let dirs = [ProcessInfo.processInfo.environment["TMPDIR"] ?? "", NSHomeDirectory(), fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].path,
                         fm.urls(for: .libraryDirectory, in: .userDomainMask)[0].path]
-            check(Containment.isContained && dirs.allSatisfy { $0.hasPrefix(root) },
+            check(Containment.isContained && dirs.allSatisfy { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path.hasPrefix(root) },
                   "containment: temp, home, caches and preferences resolve inside the Asteral folder")
+        }
+        do {
+            // The gateway: requests that used to crash it, and web pages that may not use it.
+            func bad(_ s: String) -> Bool { do { _ = try ConnectionSession.dechunk(Data(s.utf8)); return false } catch { return true } }
+            let ok = (try? ConnectionSession.dechunk(Data("3\r\nabc\r\n0\r\n\r\n".utf8))) ?? nil
+            check(ok.map { String(decoding: $0.0, as: UTF8.self) } == "abc" && bad("-5\r\nabc\r\n") && bad("7fffffffffffffff\r\nabc\r\n") && bad("xyz\r\nabc\r\n"),
+                  "gateway: a wrong chunk size is an error, not a crash")
+            check(Gateway.allowsOrigin(nil, apiKey: nil) && Gateway.allowsOrigin("http://localhost:3000", apiKey: nil) && Gateway.allowsOrigin("http://127.0.0.1:5173", apiKey: nil)
+                  && !Gateway.allowsOrigin("https://example.com", apiKey: nil) && !Gateway.allowsOrigin("null", apiKey: nil)
+                  && !Gateway.allowsOrigin("http://localhost.example.com", apiKey: nil) && Gateway.allowsOrigin("https://example.com", apiKey: "key"),
+                  "gateway: without an API key, only local pages can use the model")
+            check(!EngineController.isEngine(getpid()) && !EngineController.isEngine(-1), "engine: only a process from Asteral's engines folder is ever stopped as a leftover")
+        }
+        do {
+            // A letter cut in half by the network arrives whole, in text and in tool arguments.
+            let g = ToolGuard(proto: .chat, catalog: [:], streaming: true)
+            let event = Data("data: {\"choices\":[{\"delta\":{\"content\":\"päivää 🙂\"}}]}\n\n".utf8)
+            var out = Data()
+            for b in event { out += g.feed(Data([b])) }
+            check(out + g.flush() == event, "gateway: streamed text keeps letters that arrive in pieces")
         }
         do {
             // Lean context: cleaning keeps file content exact and is stable.
@@ -244,14 +267,14 @@ enum SelfTest {
                                  p.usedBytes / gib, p.ubatch ?? 0, p.fits ? "yes" : "no", MemoryPlanner.formatTokens(p.maxContext)))
                 }
             }
-            let small = MemoryPlanner.plan(engine: .llama, context: 135_168, budgetBytes: 16 * gib, vision: true)
+            let small = MemoryPlanner.plan(engine: .llama, context: 135_168, budgetBytes: 14 * gib, vision: true)
             check(!small.fits && small.ubatch == 512 && small.maxContext > 0 && small.maxContext < 135_168,
                   "inkling: when 132K can't fit even at the smallest batch, the plan says so and names the largest context (\(MemoryPlanner.formatTokens(small.maxContext))) for the user to pick")
             let opts = EngineController.LaunchOptions(kind: .llama, port: 1, context: 135_168, memoryCeilingGB: 19,
                                                       effort: .medium, vision: false, keepWarm: true, ubatch: i19.ubatch)
             let line = EngineController.llamaArguments(opts).joined(separator: " ")
             check(line.contains("-fa on -ctk q8_0 -ctv q8_0") && line.contains("-ub 512") && line.contains("--cache-ram 0")
-                  && line.contains("--top-k 0") && line.contains("-c 135168") && line.contains(#""reasoning_effort":"high""#)
+                  && line.contains("--top-k 0") && line.contains("-c 135168") && line.contains(#""reasoning_effort":"medium""#)
                   && !line.contains("override-tensor") && !line.contains("moe-cache") && !line.contains("cpu-moe") && !line.contains("mlock"),
                   "inkling: everything on the GPU (no streaming flags), flash attention, q8_0 KV, 512 batch, no RAM prompt cache, 132K")
             // DSpark draft (on by default): its file, on the GPU, with q8_0 KV; counted in the plan; gone when turned off.
@@ -307,12 +330,24 @@ enum SelfTest {
                   && EngineChoice.splash.resolve(for: Catalog.qwen4, splashInstalled: false) == .splash
                   && EngineChoice.llama.resolve(for: Catalog.qwen4, splashInstalled: true) == .llama
                   && EngineChoice.auto.resolve(for: Catalog.glimmer, splashInstalled: true) == .splash
-                  && EngineChoice.splash.resolve(for: Catalog.inkling, splashInstalled: true) == .llama,
+                  && EngineChoice.splash.resolve(for: Catalog.inkling, splashInstalled: true) == .splash
+                  && EngineChoice.splash.resolve(for: Catalog.qwen4Loop, splashInstalled: true) == .llama,
                   "engine picker: Auto uses Splash only when installed; Splash/llama.cpp pin; other models stay on llama.cpp")
             let spp = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: 17.5 * gib, vision: true)
             check(spp.fits && spp.streamedBytes > 10 * gib && Catalog.qwen4.splashSupported && Catalog.glimmer.splashSupported
-                  && !Catalog.inkling.splashSupported && !Catalog.qwen4Loop.splashSupported && KVStore.key(.splash).hasPrefix("splash-1.9.1-"),
-                  String(format: "splash: 132K + vision fits 17.5 GB (floors %.2f GB, %.1f GB streams from the SSD); Qwen 4 and Glimmer only", spp.usedBytes / gib, spp.streamedBytes / gib))
+                  && Catalog.inkling.splashSupported && !Catalog.qwen4Loop.splashSupported && KVStore.key(.splash).hasPrefix("splash-1.9.1-"),
+                  String(format: "splash: 132K + vision fits 17.5 GB (floors %.2f GB, %.1f GB streams from the SSD); every model but the looped Qwen 4", spp.usedBytes / gib, spp.streamedBytes / gib))
+            check(abs(MemoryPlanner.comfortableBytes(limit: 17.8 * gib) - 16.8 * gib) < 1e6 && MemoryPlanner.comfortableBytes(limit: 0) == 0,
+                  "memory bar: the comfortable mark is 1 GB under the limit; the limit itself stays whole")
+            // Inkling on Splash: its download as it is, its own DFlash2 draft; whole in memory at 132K with images on a 24 GB Mac.
+            Catalog.model = Catalog.inkling
+            let inkSplash = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: 17.75 * gib, vision: true)
+            let inkArgs = EngineController.splashArguments(EngineController.LaunchOptions(
+                kind: .splash, port: 7, context: 65_536, memoryCeilingGB: 17.75, effort: .xhigh, vision: true, keepWarm: true)).joined(separator: " ")
+            check(inkSplash.fits && inkSplash.streamedBytes == 0 && inkArgs.contains("Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf") && inkArgs.contains("--kv-format int8")
+                  && inkArgs.contains("--default-reasoning-effort high") && inkArgs.contains("--draft-model ") && inkArgs.contains("Inkling-2-Mini-DFlash2")
+                  && inkArgs.contains("--max-context 64K") && inkArgs.contains("mmproj-Inkling-2-Mini-BF16.gguf"),
+                  "inkling on Splash: its own file and DFlash2 draft, 8-bit KV, all in memory at 132K with images in 17.8 GB")
             Catalog.model = Catalog.qwen4Loop
             let ql = EngineController.llamaArguments(EngineController.LaunchOptions(
                 kind: .llama, port: 1, context: 65_536, memoryCeilingGB: 19, effort: .xhigh, vision: false, keepWarm: true, ubatch: 512)).joined(separator: " ")
@@ -382,18 +417,18 @@ enum SelfTest {
             check(abs(gp.usedBytes / gib - 12.74) < 0.15 && abs(MemoryPlanner.kvBytesPerToken(.llama) - 7072) < 1,
                   String(format: "glimmer: 132K plan %.2f GB matches the measured 12.74 GB (KV 7,072 bytes per token)", gp.usedBytes / gib))
             // Splash for Glimmer: the copy with the Q8_0 embedding, 8-bit KV and Meta's INT4 draft, whatever the draft
-            // switch says; text fits a 24 GB Mac's default limit (16 GiB less Splash's 1) and vision needs it raised.
+            // switch says; text fits 15 GB and vision needs more.
             Catalog.draftEnabled = false
             let gs = EngineController.splashArguments(EngineController.LaunchOptions(
                 kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 15, effort: .xhigh, vision: false, keepWarm: true)).joined(separator: " ")
             Catalog.draftEnabled = true
-            let g15 = SplashEngine.budget(gpuLimit: 16 * gib)
+            let g15 = 15 * gib
             let gst = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: g15, vision: false)
             let gsv = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: g15, vision: true)
             check(gs.contains("IQ3_XXS-embd-Q8_0.gguf") && gs.contains("--kv-format int8") && gs.contains("--max-memory 15360M")
                   && gs.contains("--draft-model ") && gs.contains("Muse-Glimmer-1.5-30B-INT4-assistant") && !gs.contains("--mmproj"),
                   "glimmer on Splash: Q8_0-embedding copy, 8-bit KV, 15 GB budget, always the INT4 draft")
-            check(g15 == 15 * gib && gst.fits && !gsv.fits && gsv.withBudget(18 * gib).fits && gst.streamedBytes == 0
+            check(gst.fits && !gsv.fits && gsv.withBudget(18 * gib).fits && gst.streamedBytes == 0
                   && abs(Double(gst.maxContext) - 159_633) < 4_096,
                   String(format: "glimmer on Splash: 132K is %.2f GB and fits 15 GB (up to %@; Splash's own plan says 159,633 tokens); vision (%.2f GB) needs a raised limit",
                          gst.usedBytes / gib, MemoryPlanner.formatTokens(gst.maxContext), gsv.usedBytes / gib))
@@ -403,16 +438,57 @@ enum SelfTest {
             check(gStart?.vision == false && gStart?.plan.contextTokens == 135_168 && gRoomy?.vision == true
                   && MemoryPlanner.splashStart(context: 135_168, budgetBytes: 12 * gib, vision: true, autoContext: true) == nil,
                   "glimmer on Splash, 24 GB Mac: with Vision input on it starts without images, at 132K; with room it keeps them")
-            // The user's M4 Pro: macOS gives its GPU 17.8 GB, so Splash gets 16.8 and images fit with the 4-bit KV.
-            let m4 = SplashEngine.budget(gpuLimit: 17.75 * gib)
+            // The user's M4 Pro: macOS gives its GPU 17.8 GB, all of it Splash's. With the Q4 projector images fit
+            // beside the 8-bit KV at 132K (Splash's own plan allows 184K there).
+            let m4 = 17.75 * gib
             let gM4 = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: true, autoContext: true)
             let gText = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: false, autoContext: true)
-            var gOpt = EngineController.LaunchOptions(kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 16.75, effort: .xhigh, vision: true, keepWarm: true)
+            var gOpt = EngineController.LaunchOptions(kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 17.75, effort: .xhigh, vision: true, keepWarm: true)
             gOpt.kvFormat = gM4?.plan.kvFormat
             let gArgs = EngineController.splashArguments(gOpt).joined(separator: " ")
-            check(gM4?.vision == true && gM4?.plan.contextTokens == 135_168 && gM4?.plan.kvFormat == "q4_gs32_zpf16"
-                  && gText?.plan.kvFormat == "int8" && gArgs.contains("--kv-format q4_gs32_zpf16") && gArgs.contains("--mmproj"),
-                  "glimmer on Splash, 17.8 GB GPU limit: images at 132K with the 4-bit KV; text alone keeps the 8-bit KV")
+            check(gM4?.vision == true && gM4?.plan.contextTokens == 135_168 && gM4?.plan.kvFormat == "int8" && gM4?.plan.m4Copy == nil
+                  && gText?.plan.kvFormat == "int8" && gArgs.contains("--kv-format int8") && gArgs.contains("mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+                  "glimmer on Splash, 17.8 GB GPU limit: images (Q4 projector) at 132K with the 8-bit KV")
+            // On an M3 or M4: the copy for its GPU, the bigger one without images; the original where neither fits.
+            Catalog.m4Layout = true
+            let m4Images = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: true, autoContext: true)
+            let m4Text = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: false, autoContext: true)
+            let m4Small = MemoryPlanner.splashStart(context: 135_168, budgetBytes: g15, vision: false, autoContext: true)
+            Catalog.m4Layout = false
+            gOpt.m4Copy = m4Images?.plan.m4Copy
+            let m4Args = EngineController.splashArguments(gOpt).joined(separator: " ")
+            check(m4Images?.vision == true && m4Images?.plan.contextTokens == 135_168 && m4Images?.plan.kvFormat == "int8"
+                  && m4Args.contains("IQ3_XXS-M4-vision.gguf") && !m4Args.contains("embd-Q8_0")
+                  && m4Text?.plan.m4Copy?.file.path.hasSuffix("M4-text.gguf") == true && m4Text?.plan.kvFormat == "int8" && m4Text?.plan.contextTokens == 135_168
+                  && m4Small?.plan.m4Copy == nil && m4Small?.plan.contextTokens == 135_168,
+                  String(format: "glimmer on an M4, 17.8 GB GPU limit: its GPU's copy at 132K with the 8-bit KV, with images (%.2f GB) and without (%.2f GB); the original in 15 GB",
+                         (m4Images?.plan.usedBytes ?? 0) / gib, (m4Text?.plan.usedBytes ?? 0) / gib))
+            // The IQ2_S choice: DASLab's own file, the same drafter and projector, and its copies in the same limit.
+            let light = Catalog.glimmerIQ2
+            Catalog.model = light
+            Catalog.m4Layout = true
+            let lImages = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: true, autoContext: false)
+            let lText = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: false, autoContext: false)
+            Catalog.m4Layout = false
+            let lPlain = MemoryPlanner.splashPlan(context: 135_168, budgetBytes: 14 * gib, vision: false)
+            let lArgs = EngineController.splashArguments(EngineController.LaunchOptions(
+                kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 15, effort: .xhigh, vision: false, keepWarm: true)).joined(separator: " ")
+            let lLlama = EngineController.llamaArguments(go).joined(separator: " ")
+            Catalog.model = Catalog.glimmer
+            check(light.target.path.hasSuffix("IQ2_S.gguf") && light.target.size == 11_805_729_024 && light.target.sha256?.hasPrefix("fe871ecf") == true
+                  && light.projector == Catalog.glimmer.projector && light.splash?.draftFiles == Catalog.glimmer.splash?.draftFiles
+                  && ModelChoice.saved("glimmerIQ2") == .glimmerIQ2 && ModelBrand.of("glimmerIQ2").file == light.target.local
+                  && lArgs.contains("IQ2_S-embd-Q8_0.gguf") && lLlama.contains("IQ2_S.gguf") && lPlain.fits
+                  && lImages?.vision == true && lImages?.plan.m4Copy?.file.path.hasSuffix("IQ2_S-M4-vision.gguf") == true
+                  && lText?.plan.m4Copy?.file.path.hasSuffix("IQ2_S-M4-text.gguf") == true,
+                  String(format: "glimmer IQ2_S: its own files, the shared drafter and projector; 132K is %.2f GB, or %.2f GB with images in the M4 copy",
+                         lPlain.usedBytes / gib, (lImages?.plan.usedBytes ?? 0) / gib))
+            var gCPU = go
+            gCPU.vision = true
+            let gpuImages = EngineController.llamaArguments(gCPU).joined(separator: " ")
+            gCPU.visionOnCPU = true
+            check(!gpuImages.contains("--no-mmproj-offload") && EngineController.llamaArguments(gCPU).joined(separator: " ").contains("Q4_K_M.gguf --no-mmproj-offload"),
+                  "glimmer on llama.cpp: images on the CPU on request (--no-mmproj-offload)")
             check(!MemoryPlanner.struggling(pressure: 1, availableBytes: 2 * gib) && !MemoryPlanner.struggling(pressure: 2, availableBytes: 2 * gib)
                   && MemoryPlanner.struggling(pressure: 4, availableBytes: 2 * gib) && MemoryPlanner.struggling(pressure: 1, availableBytes: 0.4 * gib)
                   && MemoryPlanner.runningStrikes > 1,
@@ -517,7 +593,7 @@ enum SelfTest {
                   && (m1[1]["content"] as? String ?? "").contains("xhigh") && kw?["reasoning_effort"] as? String == llama.model.spec.templateEffort("medium")
                   && m1[0]["content"] as? String == m3[0]["content"] as? String,
                   "auto effort: the template stays at Medium (Qwen 4's high) and earlier messages stay byte-identical, so the prefix cache keeps hitting")
-            check(r3["thinking_budget_tokens"] as? Int == 2048 && r1["thinking_budget_tokens"] == nil, "auto effort: Cap thinking applies the chosen level's budget")
+            check(r3["thinking_budget_tokens"] as? Int == 2048 && r1["thinking_budget_tokens"] as? Int == 16_384, "auto effort: Cap thinking applies the chosen level's budget")
             let fail = "The project checks failed after your changes:\n\nerror: x"
             let (_, d4) = autoRequest([sys, u1, answer, ["role": "user", "content": fail], answer, ["role": "user", "content": fail + "!"]])
             check(d4.level == .xhigh && d4.source == .escalation, "auto effort: two failed check rounds escalate to XHigh")
@@ -821,12 +897,12 @@ enum SelfTest {
         dispatchMain()
     }
 
-    /// `Asteral --print-launch <inkling|qwen4|qwen4loop|glimmer> <context> <budget-GB> [port] [--vision] [--no-stream]`: prints the memory plan and the
+    /// `Asteral --print-launch <inkling|qwen4|qwen4loop|glimmer|glimmerIQ2> <context> <budget-GB> [port] [--vision] [--no-stream]`: prints the memory plan and the
     /// exact llama-server command the app would run, for running the engine by hand in tests.
     static func printLaunch(_ args: [String]) -> Never {
         guard args.count >= 3, let model = ModelChoice(rawValue: args[0]), let context = Int(args[1]),
               let budget = Double(args[2]) else {
-            print("usage: Asteral --print-launch <inkling|qwen4|qwen4loop|glimmer> <context> <budget-GB> [port] [--vision] [--no-stream]")
+            print("usage: Asteral --print-launch <inkling|qwen4|qwen4loop|glimmer|glimmerIQ2> <context> <budget-GB> [port] [--vision] [--no-stream]")
             exit(2)
         }
         Catalog.model = model.spec

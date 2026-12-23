@@ -124,7 +124,7 @@ final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         let port = host.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init)
         if let port, port.isEmpty || !port.allSatisfy(\.isNumber) { return search() }
         let labels = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-        let ipv4 = labels.count == 4 && labels.allSatisfy { !$0.isEmpty && $0.count <= 3 && $0.allSatisfy(\.isNumber) && Int($0)! <= 255 }
+        let ipv4 = labels.count == 4 && labels.allSatisfy { !$0.isEmpty && $0.count <= 3 && $0.allSatisfy(\.isNumber) && (Int($0) ?? 256) <= 255 }
         if local || ipv4 { return URL(string: "http://" + s) ?? search() }
         // A domain: two or more labels of letters, digits and hyphens, ending in a top-level domain of letters.
         let validLabels = labels.count >= 2 && labels.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" } }
@@ -221,7 +221,7 @@ struct PreviewTab: View {
             HStack(spacing: 6) {
                 Button { model.webView.goBack() } label: { Image(systemName: "chevron.left") }.buttonStyle(.plain).foregroundStyle(Palette.ink2)
                 Button { model.webView.goForward() } label: { Image(systemName: "chevron.right") }.buttonStyle(.plain).foregroundStyle(Palette.ink2)
-                Button { model.reload() } label: { Image(systemName: model.loading ? "xmark" : "arrow.clockwise") }
+                Button { if model.loading { model.webView.stopLoading() } else { model.reload() } } label: { Image(systemName: model.loading ? "xmark" : "arrow.clockwise") }
                     .buttonStyle(.plain).foregroundStyle(Palette.ink2)
                 TextField("Search Google or enter an address", text: $model.address)
                     .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
@@ -283,7 +283,7 @@ struct PreviewTab: View {
                     VStack(spacing: 8) {
                         Text("Couldn't load the page").font(Typo.title).foregroundStyle(Palette.ink)
                         Text(e).font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 320)
-                        Button("Try again") { model.reload() }.buttonStyle(SecondaryButtonStyle(height: 24))
+                        Button("Try again") { model.open(model.address) }.buttonStyle(SecondaryButtonStyle(height: 24))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity).background(Palette.surface)
                 }

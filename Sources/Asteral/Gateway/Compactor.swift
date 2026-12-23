@@ -90,6 +90,12 @@ final class Compactor {
                 return (candidate, CompactionEvent(protocolName: proto.rawValue, beforeTokens: before,
                                                    afterTokens: after, summarizedItems: covered, reused: true))
             }
+            // Everything but the newest turns is summarized already and those alone are too large (the same request sent
+            // again): trim their biggest blocks. Summarizing further would lose the message being answered.
+            if covered >= convo.items.count - 2, var c = Conversation(proto, body: candidate) {
+                c.shrinkItems(from: 0, maxChars: Int(Double(link.context) * Self.charsPerToken * 0.08))
+                return (c.body, nil)
+            }
         }
 
         // Choose the cut: keep the newest turns that fit in `keep` of the window, starting at a safe turn.

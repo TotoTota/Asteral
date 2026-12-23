@@ -12,7 +12,7 @@ final class Dictation: ObservableObject {
     @Published private(set) var state: State = .idle
     private var recorder: AVAudioRecorder?
     private var file: URL?
-    private static weak var active: Dictation?
+    private(set) static weak var active: Dictation?
 
     /// The app's Info.plist says what the microphone is for; without that macOS would end the app.
     static var available: Bool { Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil }

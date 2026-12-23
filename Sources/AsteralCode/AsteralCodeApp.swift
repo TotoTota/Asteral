@@ -68,6 +68,8 @@ final class CodeApp: ObservableObject {
     /// The Library pages (shown through the Artifacts and Dashboard pages).
     enum LibraryPage: String { case artifacts, dashboard }
     @Published var openFiles: [URL] = []
+    /// The open files' text, here so that hiding the pane or changing session keeps unsaved edits.
+    @Published private(set) var documents: [URL: EditorDocument] = [:]
     @Published var activeFile: URL?
     /// A line to reveal once the file's editor is showing (from Search and Problems).
     @Published var pendingLine: LineTarget?
@@ -269,7 +271,11 @@ final class CodeApp: ObservableObject {
         runNextQueued()
     }
 
+    /// For the app delegate, which macOS asks before quitting.
+    static private(set) weak var shared: CodeApp?
+
     init() {
+        Self.shared = self
         MCPManagerHolder.current = mcp
         // A model switch waits for work that's running, in any chat.
         engine.busy = { [weak self] in self?.isAnySessionRunning ?? false }
@@ -350,7 +356,11 @@ final class CodeApp: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url { open(project: url) }
     }
 
-    func open(project url: URL) {
+    /// False when the user chose to stay with their unsaved edits.
+    @discardableResult
+    func open(project url: URL) -> Bool {
+        guard settleUnsaved() else { return false }
+        documents = [:]
         project = nil // the old project's layout stays as it is
         focusedPane = nil; hiddenPanes = nil
         panes = PaneLayout.load(url.standardizedFileURL.path)
@@ -366,6 +376,7 @@ final class CodeApp: ObservableObject {
         simulator.refresh(project: project)
         reloadSessions()
         if let first = sessions.first { select(first.id) } else { newSession() }
+        return true
     }
 
     func reloadSessions() {
@@ -387,7 +398,14 @@ final class CodeApp: ObservableObject {
     func select(_ id: UUID) {
         let before = current?.workspace.root
         // A session's own copy has its own files.
-        defer { if let before, current?.workspace.root != before { openFiles = []; activeFile = nil } }
+        defer {
+            if let before, current?.workspace.root != before {
+                // Files with unsaved edits stay open.
+                openFiles = openFiles.filter { documents[$0]?.dirty == true }
+                documents = documents.filter { $0.value.dirty }
+                activeFile = openFiles.last
+            }
+        }
         if let s = live[id] { current = s; return }
         guard let record = sessions.first(where: { $0.id == id }) else { return }
         let s = liveSession(record)
@@ -549,7 +567,7 @@ final class CodeApp: ObservableObject {
         let prompt = DesignHandoff.prompt(bundle: bundle.folder, design: d, notes: notes, plan: plan)
         let images = engine.supportsImages ? bundle.screens.prefix(4).compactMap { NSImage(contentsOf: $0).flatMap(Attachments.save) } : []
         area = .code
-        open(project: project)
+        guard open(project: project) else { return }
         if let c = current, !c.record.items.isEmpty || c.running { newSession() }
         guard let s = current else { return }
         s.record.mode = plan ? .plan : .acceptEdits
@@ -566,7 +584,42 @@ final class CodeApp: ObservableObject {
         if openSystem?.id == s.id { openSystem = nil; designSession = nil }
     }
 
+    func document(_ url: URL) -> EditorDocument {
+        if let d = documents[url] { return d }
+        let d = EditorDocument(url: url)
+        // Not while SwiftUI is drawing.
+        DispatchQueue.main.async { if self.documents[url] == nil { self.documents[url] = d } }
+        return d
+    }
+
+    var unsavedDocuments: [EditorDocument] { documents.values.filter(\.dirty) }
+
+    /// Asks about unsaved edits (in one file, or all of them) before they would be lost. False: stay where you are.
+    func settleUnsaved(_ url: URL? = nil) -> Bool {
+        let dirty = url.map { u in unsavedDocuments.filter { $0.url == u } } ?? unsavedDocuments
+        guard !dirty.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.messageText = dirty.count == 1 ? "Save the changes to \(dirty[0].url.lastPathComponent)?" : "Save the changes to \(dirty.count) files?"
+        alert.informativeText = "Unsaved edits are lost if you don't save them."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Don't Save")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            for d in dirty where !d.save() {
+                openFile(d.url) // its banner says why
+                return false
+            }
+            return true
+        case .alertThirdButtonReturn: return true
+        default: return false
+        }
+    }
+
     func openFile(_ url: URL, line: Int? = nil) {
+        // The editor is part of Code: from other pages go there; without a project use the file's own app.
+        guard project != nil, current != nil else { NSWorkspace.shared.open(url); return }
+        if mode != .code || page != nil { switchMode(.code) }
         if let line { pendingLine = LineTarget(url: url, line: line) }
         if !openFiles.contains(url) { openFiles.append(url) }
         activeFile = url
@@ -574,6 +627,8 @@ final class CodeApp: ObservableObject {
     }
 
     func closeFile(_ url: URL) {
+        guard settleUnsaved(url) else { return }
+        documents[url] = nil
         openFiles.removeAll { $0 == url }
         if activeFile == url { activeFile = openFiles.last }
     }
@@ -605,8 +660,32 @@ final class CodeApp: ObservableObject {
     }
 }
 
+/// Quitting never silently ends a running task or drops unsaved edits.
+@MainActor
+final class CodeAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let app = CodeApp.shared else { return .terminateNow }
+        if app.isAnySessionRunning {
+            let alert = NSAlert()
+            alert.messageText = "A task is still running"
+            alert.informativeText = "Quitting stops it. What it has done so far is kept."
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() != .alertFirstButtonReturn { return .terminateCancel }
+        }
+        return app.settleUnsaved() ? .terminateNow : .terminateCancel
+    }
+
+    /// Closing the window leaves a running task running; the Dock icon brings the window back.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        guard let app = CodeApp.shared else { return true }
+        return !app.isAnySessionRunning && app.unsavedDocuments.isEmpty
+    }
+}
+
 @main
 struct AsteralCodeApp: App {
+    @NSApplicationDelegateAdaptor(CodeAppDelegate.self) private var delegate
     @StateObject private var app = CodeApp()
 
     init() {
@@ -723,22 +802,22 @@ struct AsteralCodeApp: App {
                 Button("Open project…") { app.chooseProject() }.keyboardShortcut("o")
             }
             CommandMenu("Session") {
-                Button("Stop") { app.current?.stop() }.keyboardShortcut(".", modifiers: .command)
+                Button("Stop") { app.modeSession?.stop() }.keyboardShortcut(".", modifiers: .command)
                 Divider()
                 Button("Undo Last Turn") {
-                    guard let s = app.area == .design ? app.designSession : app.current else { return }
+                    guard let s = app.modeSession else { return }
                     if let p = s.undoLastTurn() { s.draft = p.hasPrefix("/") ? "" : p }
                 }
                 .keyboardShortcut("z", modifiers: [.command, .option])
-                Button("Redo Turn") { (app.area == .design ? app.designSession : app.current)?.redoRewind() }
+                Button("Redo Turn") { app.modeSession?.redoRewind() }
                     .keyboardShortcut("z", modifiers: [.command, .option, .shift])
                 Divider()
                 ForEach(AgentMode.allCases) { m in
-                    Button("Mode: \(m.title)") { app.current?.record.mode = m }
+                    Button("Mode: \(m.title)") { app.modeSession?.record.mode = m }
                 }
                 Divider()
                 ForEach(Effort.allCases.filter { !$0.isAuto || app.engine.autoEffort }) { e in
-                    Button("Effort: \(e.title)") { app.current?.record.effort = e.rawValue }
+                    Button("Effort: \(e.title)") { app.modeSession?.record.effort = e.rawValue }
                 }
             }
             CommandMenu("Go") {

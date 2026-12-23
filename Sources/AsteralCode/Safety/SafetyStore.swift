@@ -82,6 +82,8 @@ enum SafetyStore {
         let code = canonical(CodePaths.data.path), r = canonical(CodePaths.root.path)
         return home + ["/Library/Keychains", "/private/var/db/SystemPolicyConfiguration",
                        "\(code)/safety", "\(code)/sessions", "\(code)/mcp-auth", "\(code)/mcp-home", "\(code)/settings.json",
+                       // Keys and tokens: web search, Figma, and the MCP servers' env and headers.
+                       "\(code)/websearch.json", "\(code)/figma-token", "\(code)/mcp.json",
                        "\(r)/data/settings.json", "\(r)/data/macos-home", "\(r)/data/tools/safeagents/home"]
     }
 

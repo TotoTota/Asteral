@@ -10,6 +10,8 @@ final class EditorDocument: ObservableObject {
     @Published private(set) var saved: String = ""
     @Published var conflict = false
     @Published var error: String?
+    /// The last save didn't work: the text stays in the editor.
+    @Published var saveError: String?
     let controller = EditorController()
     private var diskDate: Date?
 
@@ -25,11 +27,13 @@ final class EditorDocument: ObservableObject {
         do {
             let data = try Data(contentsOf: url)
             if data.prefix(8192).contains(0) { error = "Binary file"; return }
-            let t = String(decoding: data, as: UTF8.self)
+            // Shown with replacement characters and saved again, the file would lose its original bytes.
+            guard let t = String(data: data, encoding: .utf8) else { error = "This file isn't UTF-8 text, so it can't be edited here."; return }
             text = t; saved = t
             diskDate = Self.mtime(url)
             conflict = false
             error = nil
+            saveError = nil
         } catch {
             self.error = error.localizedDescription
         }
@@ -41,14 +45,25 @@ final class EditorDocument: ObservableObject {
         if dirty { conflict = true } else { load() }
     }
 
-    func save() {
+    /// Saves the text; false when it didn't. A file that changed on disk since it was read is only replaced when asked.
+    @discardableResult
+    func save(overwrite: Bool = false) -> Bool {
+        guard error == nil else { return false }
+        if !overwrite, let now = Self.mtime(url), now != diskDate { conflict = true; return false }
         do {
-            try text.write(to: url, atomically: true, encoding: .utf8)
+            // Through a link to the real file, keeping its permissions (an executable script stays one).
+            let data = Data(text.utf8), target = url.resolvingSymlinksInPath()
+            let mode = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
+            try data.write(to: target, options: .atomic)
+            if let mode { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: target.path) }
             saved = text
             diskDate = Self.mtime(url)
             conflict = false
+            saveError = nil
+            return true
         } catch {
-            self.error = error.localizedDescription
+            saveError = "Couldn't save: \(error.localizedDescription)"
+            return false
         }
     }
 

@@ -463,7 +463,7 @@ enum DocumentWriter {
     }
 
     static func pdf(_ html: String, to url: URL) async throws {
-        try await pdfData(html).write(to: url)
+        try await pdfData(html).write(to: url, options: .atomic)
     }
 
     /// HTML laid out at A4 width by WebKit, as PDF data (no website data kept).
@@ -477,6 +477,8 @@ enum DocumentWriter {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             loader.done = { c.resume() }
             web.loadHTMLString(html, baseURL: nil)
+            // Never hang on a page that doesn't finish.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { loader.finish() }
         }
         let config = WKPDFConfiguration()
         return try await web.pdf(configuration: config)
@@ -484,8 +486,11 @@ enum DocumentWriter {
 
     private final class Loader: NSObject, WKNavigationDelegate {
         var done: (() -> Void)?
-        func webView(_ w: WKWebView, didFinish n: WKNavigation!) { done?(); done = nil }
-        func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { done?(); done = nil }
+        func finish() { let d = done; done = nil; d?() }
+        func webView(_ w: WKWebView, didFinish n: WKNavigation!) { finish() }
+        func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { finish() }
+        func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { finish() }
+        func webViewWebContentProcessDidTerminate(_ w: WKWebView) { finish() }
     }
 
     nonisolated static func esc(_ s: String) -> String {
@@ -493,11 +498,17 @@ enum DocumentWriter {
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    nonisolated static func zip(_ stage: URL, to url: URL) throws {
-        try? FileManager.default.removeItem(at: url)
-        let items = (try FileManager.default.contentsOfDirectory(atPath: stage.path)).sorted()
-        let r = try Workspace.run("/usr/bin/zip", ["-X", "-D", "-r", "-q", url.path] + items, cwd: stage, timeout: 120)
+    /// Zips `items` of the folder (all by default) into a file next to `url`, then puts it in place: a failure (a full
+    /// disk, for example) leaves the file that was there.
+    nonisolated static func zip(_ stage: URL, items: [String]? = nil, to url: URL) throws {
+        let items = try items ?? FileManager.default.contentsOfDirectory(atPath: stage.path).sorted()
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".asteral-\(UUID().uuidString.prefix(8)).\(url.pathExtension.isEmpty ? "zip" : url.pathExtension)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let r = try Workspace.run("/usr/bin/zip", ["-X", "-D", "-r", "-q", tmp.path] + items, cwd: stage, timeout: 120)
         guard r.status == 0 else { throw NSError(domain: "cowork", code: 3, userInfo: [NSLocalizedDescriptionKey: "Couldn't package the file: \(r.text)"]) }
+        guard rename(tmp.path, url.path) == 0 else {
+            throw NSError(domain: "cowork", code: 3, userInfo: [NSLocalizedDescriptionKey: "Couldn't save \(url.lastPathComponent): \(String(cString: strerror(errno)))"])
+        }
     }
 
     /// A workbook from CSV, one sheet per `## Sheet: Name` part (see WorkbookBuilder).

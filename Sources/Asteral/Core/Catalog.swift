@@ -3,7 +3,7 @@ import Foundation
 
 /// The text models Asteral can serve. Only one runs at a time; every client still calls it `asteral`.
 enum ModelChoice: String, CaseIterable, Codable, Identifiable {
-    case inkling, qwen4, qwen4loop, glimmer
+    case inkling, qwen4, qwen4loop, glimmer, glimmerIQ2
     var id: String { rawValue }
     /// Settings saved before Qwen3.8-27B was removed (December 12, 2026) said "qwen"; they open on Qwen 4.
     static func saved(_ raw: String?) -> ModelChoice { raw.flatMap(ModelChoice.init(rawValue:)) ?? .qwen4 }
@@ -13,17 +13,18 @@ enum ModelChoice: String, CaseIterable, Codable, Identifiable {
         case .qwen4: return Catalog.qwen4
         case .qwen4loop: return Catalog.qwen4Loop
         case .glimmer: return Catalog.glimmer
+        case .glimmerIQ2: return Catalog.glimmerIQ2
         }
     }
 }
 
 /// Everything model-specific: files, architecture facts for the memory plan, and how llama.cpp runs it.
 struct ModelSpec {
-    let choice: ModelChoice
+    var choice: ModelChoice
     let displayName: String
-    let variant: String
+    var variant: String
     let repo: String
-    let target: Catalog.RemoteFile
+    var target: Catalog.RemoteFile
     let projector: Catalog.RemoteFile
     let nativeContext: Int
     /// Full-attention layers (cache slots) that keep a KV entry for every token, and their shape.
@@ -89,14 +90,17 @@ struct ModelSpec {
     var streamsDenseFFN = false
     /// How Splash serves this model (Settings → Engine); nil = llama.cpp only.
     var splash: SplashModel? = nil
-    var splashSupported: Bool { splash != nil }
+    /// Splash is built for macOS 26.4; on an older one only llama.cpp runs.
+    var splashSupported: Bool {
+        splash != nil && ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0))
+    }
     var streamFlag: String { streamsDenseFFN ? "--n-cpu-ffn" : "--n-cpu-moe" }
 
     /// The thinking ceiling for a level on this model (nil = no limit).
     func thinkingBudget(_ level: Effort) -> Int? { level == .xhigh ? xhighThinkingBudget : level.thinkingBudget }
 
     /// What the plan calls the draft: Inkling's is a DSpark draft, Glimmer's Meta's DFlash-2 drafter.
-    var draftLabel: String { choice == .glimmer ? "DFlash-2 draft" : "DSpark draft" }
+    var draftLabel: String { [.glimmer, .glimmerIQ2].contains(choice) ? "DFlash-2 draft" : "DSpark draft" }
     func templateEffort(_ level: String) -> String { effortMap[level] ?? level }
     /// The Asteral level for a template value (for the X-Asteral-Effort header).
     func asteralEffort(_ template: String) -> String { effortMap.first { $0.value == template }?.key ?? template }
@@ -115,7 +119,7 @@ struct SplashModel {
     /// A smaller KV format, used when a start doesn't fit with `kvFormat`.
     var smallKV: (format: String, bytesPerToken: Double)? = nil
     /// Weights that always stay in GPU memory.
-    let residentFloorBytes: Double
+    var residentFloorBytes: Double
     /// State, arenas and runtime reserves.
     let stateBytes: Double
     /// The DFlash2 draft. Splash always drafts: without `--draft-model` it looks for the family's default one.
@@ -128,6 +132,16 @@ struct SplashModel {
     var visionScratchBytes = 0.25 * 1_073_741_824
     /// A copy of the target made for Splash on this Mac (`gguf-embedding-q8.py`), loaded instead of the download.
     var converted: Catalog.RemoteFile? = nil
+    /// Copies laid out for M3 and M4 GPUs (`gguf-embedding-q8.py --m4`), the fastest and biggest first. The memory plan
+    /// takes the first that fits, else `converted`.
+    var m4Copies: [M4Copy] = []
+    struct M4Copy {
+        let file: Catalog.RemoteFile
+        /// What the converter may fill with tensors.
+        let tensorBytes: Int
+        /// The weights in GPU memory, from Splash's own plan.
+        let residentBytes: Double
+    }
     var draftURL: URL { Paths.models.appendingPathComponent(draftFolder) }
 }
 
@@ -160,6 +174,9 @@ enum Catalog {
     // Runs in GPU memory (its experts stream from the SSD only when it doesn't fit), on a local llama.cpp build with flash attention for its
     // relative-position bias (see llamaInkling), with DASLab's DSpark draft for speculative decoding.
     static let inklingRepo = "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
+    static let inklingDraftRepo = "incoai/Inkling-2-Mini-DFlash2"
+    static let inklingDraftRevision = "4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+    static let inklingDraftFolder = "Inkling-2-Mini-DFlash2"
 
     static let inkling = ModelSpec(
         choice: .inkling,
@@ -217,7 +234,24 @@ enum Catalog {
             sha256: "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48"),
         llamaDraftFixedBytes: 404_128_576 + 0.25 * 1_073_741_824,
         llamaDraftKVBytesPerToken: 2 * 8 * 128 * 34.0 / 32.0,
-        streamLayers: 24)
+        streamLayers: 24,
+        // Splash loads the same download. Measured on an M5 Pro at 64K with images: 114 tok/s, against 34 on llama.cpp.
+        // Sizes from its own plan (17.8 GB limit): the floor holds a third of the experts, and the budget left over takes
+        // the rest. At 132K with images all 9,285 MiB of them stay in memory there.
+        splash: SplashModel(
+            kvFormat: "int8", kvBytesPerToken: 16_896,
+            residentFloorBytes: 5_296_551_440,
+            stateBytes: 2_078_836_736,
+            draftFiles: [
+                RemoteFile(repo: inklingDraftRepo, path: "model.safetensors", size: 989_975_616,
+                           sha256: "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+                           localPath: "\(inklingDraftFolder)/model.safetensors", revision: inklingDraftRevision),
+                RemoteFile(repo: inklingDraftRepo, path: "config.json", size: 1_311, sha256: nil,
+                           localPath: "\(inklingDraftFolder)/config.json", revision: inklingDraftRevision),
+            ],
+            draftFolder: inklingDraftFolder,
+            draftBytes: 428_015_616,
+            visionScratchBytes: 0))
 
     // MARK: Qwen4-35B-A3B
 
@@ -376,11 +410,13 @@ enum Catalog {
             sha256: "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762",
             localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
             revision: glimmerRevision),
-        // Glimmer 1.5's perception encoder (ViT-G/14, 1.8B) at Q8_0; Meta ships it quantized (INT4/INT8 mixed) too.
+        // Glimmer 1.5's perception encoder (ViT-G/14, 1.8B) from Unsloth at Q4 (Q4_1 and Q8_0 inside): 0.39 GB less than
+        // Q8_0, which is what lets images, 132K and the 8-bit KV fit a 24 GB Mac's default GPU limit on Splash.
         projector: RemoteFile(
-            repo: glimmerProjectorRepo, path: "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", size: 2_055_298_080,
-            sha256: "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",
-            localPath: "\(glimmerFolder)/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"),
+            repo: glimmerProjectorRepo, path: "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", size: 1_664_293_824,
+            sha256: "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629",
+            localPath: "\(glimmerFolder)/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            revision: "3fd47b689ebdc2e160b537717cae869a85e1811a"),
         nativeContext: 1_048_576,
         attentionLayers: 13,
         kvHeads: 2,
@@ -458,7 +494,39 @@ enum Catalog {
             // by 0.2 GB. This copy has it at Q8_0 (1.43 GB); every other tensor is the download's, byte for byte.
             converted: RemoteFile(
                 repo: glimmerRepo, path: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-embd-Q8_0.gguf", size: 11_366_995_456,
-                sha256: nil, localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-embd-Q8_0.gguf")))
+                sha256: nil, localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-embd-Q8_0.gguf"),
+            // The same weights with the formats that are slow on M3 and M4 GPUs re-stored as Q4_K. Sized for a 24 GB
+            // M4 Pro's default limit (17.8 GB) at 132K with the 8-bit KV: without images, and with them.
+            m4Copies: [
+                .init(file: RemoteFile(repo: glimmerRepo, path: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-M4-text.gguf", size: 14_411_716_096,
+                                       sha256: nil, localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-M4-text.gguf"),
+                      tensorBytes: 14_400_000_000, residentBytes: 14_410_448_896),
+                .init(file: RemoteFile(repo: glimmerRepo, path: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-M4-vision.gguf", size: 12_669_894_144,
+                                       sha256: nil, localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-M4-vision.gguf"),
+                      tensorBytes: 12_660_000_000, residentBytes: 13_104_971_776),
+            ]))
+
+    /// Muse Glimmer 1.5 in DASLab's smaller IQ2_S (2.75 bits per weight): 0.8 GB less, 98.1% of the BF16 model's
+    /// average on their card against IQ3_XXS's 99.7%. Everything else, drafters and projector included, is shared.
+    /// It isn't faster on an M4: the GPU's math sets the time there, not the size. The copies' sizes were computed from
+    /// DASLab's list of each tensor's format, and their memory is from Splash's plan for files laid out the same way.
+    static let glimmerIQ2: ModelSpec = {
+        func file(_ name: String, _ size: Int64, sha256: String? = nil) -> RemoteFile {
+            let path = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S\(name).gguf"
+            return RemoteFile(repo: glimmerRepo, path: path, size: size, sha256: sha256, localPath: "\(glimmerFolder)/\(path)", revision: glimmerRevision)
+        }
+        var m = glimmer
+        m.choice = .glimmerIQ2
+        m.variant = "30B · GSQ-RCO IQ2_S"
+        m.target = file("", 11_805_729_024, sha256: "fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0")
+        m.splash?.residentFloorBytes = 10_765_271_040
+        m.splash?.converted = file("-embd-Q8_0", 10_544_949_504)
+        m.splash?.m4Copies = [
+            .init(file: file("-M4-text", 14_175_521_280), tensorBytes: 14_400_000_000, residentBytes: 14_174_470_144),
+            .init(file: file("-M4-vision", 13_051_163_136), tensorBytes: 13_040_000_000, residentBytes: 13_050_429_440),
+        ]
+        return m
+    }()
 
     struct RemoteFile: Hashable {
         let repo: String
@@ -536,6 +604,8 @@ enum Catalog {
     /// Speculative decoding with the model's draft on llama.cpp (Settings → Engine; on by default).
     nonisolated(unsafe) static var draftEnabled = true
     /// The draft in use, if the model has one and it's turned on.
+    /// Use a model's `m4Copies`: on when the GPU is an M3's or M4's and Settings allows it.
+    nonisolated(unsafe) static var m4Layout = false
     static var activeLlamaDraft: RemoteFile? { draftEnabled ? model.llamaDraft : nil }
 }
 
@@ -570,19 +640,17 @@ enum EngineChoice: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-/// Splash (Settings → Engine): the official 1.9.1 release, installed by `scripts/install-splash.sh` into
-/// data/engines/splash-1.9.1 with the Python it ships. A Splash from Homebrew isn't used: it can be another version, and
-/// it doesn't have the Python that prepares Muse Glimmer.
+/// Splash (Settings → Engine): 1.9.1 with Asteral's kernel for M3 and M4 GPUs, built by `scripts/build-splash.sh` into
+/// data/engines/splash-1.9.1-asteral from the official release, whose Python and Metal kernels it keeps. A Splash from
+/// Homebrew isn't used: it can be another version, and it doesn't have the Python that prepares Muse Glimmer.
 enum SplashEngine {
     static let version = "1.9.1"
-    static let folder = "splash-\(version)"
-    static let buildScript = "scripts/install-splash.sh"
-    /// Splash refuses a budget closer than this to the GPU limit macOS sets (1 GiB, or 2% of it when that's more).
-    static func budget(gpuLimit: Double) -> Double { gpuLimit - max(1_073_741_824, gpuLimit * 0.02) }
+    static let folder = "splash-\(version)-asteral"
+    static let buildScript = "scripts/build-splash.sh"
 
     /// Writes a model's Splash copy (`SplashModel.converted`) from its verified download, with Splash's own Python.
-    static func convert(_ model: ModelSpec) async throws {
-        guard let c = model.splash?.converted else { return }
+    static func convert(_ model: ModelSpec, m4: SplashModel.M4Copy? = nil) async throws {
+        guard let c = m4?.file ?? model.splash?.converted else { return }
         let out = Paths.modelFile(c)
         if (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? Int64) == c.size { return }
         func fail(_ why: String) -> NSError {
@@ -595,13 +663,13 @@ enum SplashEngine {
                 : Bundle.main.url(forResource: "gguf-embedding-q8", withExtension: "py") else { throw fail("its converter is missing.") }
         let p = Process()
         p.executableURL = python
-        p.arguments = ["-I", script.path, Paths.modelFile(model.target).path, out.path]
+        p.arguments = ["-I", script.path] + (m4.map { ["--m4", "\($0.tensorBytes)"] } ?? []) + [Paths.modelFile(model.target).path, out.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try p.run()
-        while p.isRunning { try await Task.sleep(nanoseconds: 200_000_000) }
+        do { while p.isRunning { try await Task.sleep(nanoseconds: 200_000_000) } } catch { p.terminate(); throw error }
         let size = try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? Int64
-        guard p.terminationStatus == 0, size == c.size else { throw fail("the converter stopped (exit \(p.terminationStatus)); is there 12 GB free on the drive?") }
+        guard p.terminationStatus == 0, size == c.size else { throw fail("the converter stopped (exit \(p.terminationStatus)); is there 15 GB free on the drive?") }
     }
 
     /// The splash executable, when Asteral's own copy is complete (nil: it still has to be installed).

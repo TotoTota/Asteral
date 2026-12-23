@@ -56,7 +56,13 @@ final class EngineController {
     }
 
     static func install(_ kind: EngineKind, progress: @escaping (Downloader.Progress) -> Void) async throws {
-        if kind == .splash { try await buildLocally(SplashEngine.buildScript); return }
+        if kind == .splash {
+            try await buildLocally(SplashEngine.buildScript)
+            guard isInstalled(kind) else {
+                throw NSError(domain: "Asteral", code: 2, userInfo: [NSLocalizedDescriptionKey: "The build finished but Splash isn't there."])
+            }
+            return
+        }
         let build = Catalog.llama
         if let script = build.buildScript {
             try await buildLocally(script)
@@ -103,12 +109,22 @@ final class EngineController {
         p.standardOutput = h
         p.standardError = h
         try p.run()
-        while p.isRunning { try await Task.sleep(nanoseconds: 500_000_000) }
+        do { while p.isRunning { try await Task.sleep(nanoseconds: 500_000_000) } } catch {
+            stopTree(p) // cancelled: a build left running would clash with the next one
+            throw error
+        }
         try? h.close()
         guard p.terminationStatus == 0 else {
             let tail = (try? String(contentsOf: log, encoding: .utf8)).map { String($0.suffix(500)) } ?? ""
             throw NSError(domain: "Asteral", code: 4, userInfo: [NSLocalizedDescriptionKey: "Building the engine failed (data/logs/engine-build.log): \(tail)"])
         }
+    }
+
+    /// Stops a script and what it started (compilers, downloads): its whole process group when it leads one.
+    static func stopTree(_ p: Process) {
+        guard p.isRunning else { return }
+        let pid = p.processIdentifier
+        if getpgid(pid) == pid { killpg(pid, SIGTERM) } else { p.terminate() }
     }
 
     // MARK: Launch
@@ -133,6 +149,10 @@ final class EngineController {
         var draft = true
         /// Splash's KV format from the memory plan (nil = the model's usual one).
         var kvFormat: String? = nil
+        /// The copy for M3 and M4 GPUs Splash loads (nil = the model's usual file).
+        var m4Copy: SplashModel.M4Copy? = nil
+        /// llama.cpp reads images on the CPU: the projector's memory stays off the GPU, and an image takes longer.
+        var visionOnCPU = false
     }
 
     static func arguments(_ o: LaunchOptions) -> (URL, [String], [String: String])? {
@@ -164,7 +184,7 @@ final class EngineController {
         let model = Catalog.model
         let gib = Int((o.memoryCeilingGB * 1024).rounded(.down))
         var args = [
-            "serve", "--model", "asteral/\(Catalog.servedName)", "--model-dir", (model.splash?.converted).map(Paths.modelFile)?.path ?? Paths.targetFile.path,
+            "serve", "--model", "asteral/\(Catalog.servedName)", "--model-dir", (o.m4Copy?.file ?? model.splash?.converted).map(Paths.modelFile)?.path ?? Paths.targetFile.path,
             "--host", "127.0.0.1", "--port", "\(o.port)",
             "--max-memory", "\(gib)M",
             "--kv-format", o.kvFormat ?? model.splash?.kvFormat ?? "int8",
@@ -211,7 +231,7 @@ final class EngineController {
         }
         if let ub = o.ubatch { args += ["-ub", "\(ub)"] }
         if o.streamedLayers > 0 { args += [model.streamFlag, "\(o.streamedLayers)"] }
-        if o.vision { args += ["--mmproj", Paths.projectorFile.path] }
+        if o.vision { args += ["--mmproj", Paths.projectorFile.path] + (o.visionOnCPU ? ["--no-mmproj-offload"] : []) }
         // Slot save and restore into the Asteral folder (the gateway decides when).
         if let kv = o.kvFolder { args += ["--slot-save-path", kv.path + "/"] }
         return args
@@ -240,13 +260,14 @@ final class EngineController {
         p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else { h.readabilityHandler = nil; return } // the end: it would be called again and again
             self?.append(String(decoding: data, as: UTF8.self))
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self else { return }
                 pipe.fileHandleForReading.readabilityHandler = nil
+                guard self.process === proc else { return } // `stopNow` already reported it, and another may be running
                 self.process = nil
                 try? FileManager.default.removeItem(at: Self.pidFile)
                 if self.stopping {
@@ -272,27 +293,42 @@ final class EngineController {
         guard let p = process, p.isRunning else { onPhase?(.stopped); return }
         stopping = true
         p.terminate()
-        let pid = p.processIdentifier
         DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
-            if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+            if p.isRunning { Self.killTree(p) }
         }
+    }
+
+    /// Ends the engine and what it started: Splash's Python server runs the program that holds the GPU memory.
+    private static func killTree(_ p: Process) {
+        let pid = p.processIdentifier
+        guard pid > 1 else { return }
+        if getpgid(pid) == pid { killpg(pid, SIGKILL) } else { kill(pid, SIGKILL) }
     }
 
     /// Stops the engine at once (SIGKILL), for the memory safety stop: no time to save anything while loading.
     func killNow() {
         guard let p = process, p.isRunning else { return }
         stopping = true
-        kill(p.processIdentifier, SIGKILL)
+        Self.killTree(p)
     }
 
-    /// Synchronous stop used when the app quits.
+    /// Synchronous stop, for quitting and for a restart: a new engine can start as soon as it returns.
     func stopNow() {
         guard let p = process, p.isRunning else { return }
+        defer {
+            process = nil
+            try? FileManager.default.removeItem(at: Self.pidFile)
+            onPhase?(.stopped)
+        }
         stopping = true
         p.terminate()
-        let deadline = Date().addingTimeInterval(5)
+        // Splash gives itself 5 seconds to end a request, so it needs a little more than that.
+        var deadline = Date().addingTimeInterval(8)
         while p.isRunning && Date() < deadline { usleep(100_000) }
-        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        guard p.isRunning else { return }
+        Self.killTree(p)
+        deadline = Date().addingTimeInterval(3)
+        while p.isRunning && Date() < deadline { usleep(50_000) }
     }
 
     private static var pidFile: URL { Paths.data.appendingPathComponent("engine.pid") }
@@ -300,14 +336,39 @@ final class EngineController {
     /// An engine left behind by a crash would hold the port and ~17 GB of memory.
     private static func killOrphan() {
         guard let text = try? String(contentsOf: pidFile, encoding: .utf8), let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
-              pid > 1, kill(pid, 0) == 0 else { return }
+              pid > 1, isEngine(pid) else { return }
         kill(pid, SIGTERM)
         usleep(1_500_000)
-        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        if isEngine(pid) { kill(pid, SIGKILL) }
+    }
+
+    /// Whether a process runs a program from Asteral's engines folder. After a reboot, or when the folder moved to another
+    /// Mac, the number in engine.pid can belong to any other program.
+    static func isEngine(_ pid: Int32, in engines: URL = Paths.engines) -> Bool {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+        func real(_ path: String) -> String {
+            guard let r = realpath(path, nil) else { return path }
+            defer { free(r) }
+            return String(cString: r)
+        }
+        return real(String(cString: buffer)).hasPrefix(real(engines.path) + "/")
+    }
+
+    /// Splash's step times on this Mac go to data/logs/speed.log too: engine.log starts over with each engine, and the
+    /// Asteral folder moves between Macs.
+    private static func keepSpeed(_ line: String) {
+        let url = Paths.logs.appendingPathComponent("speed.log")
+        let mac = Hardware.probe()
+        let power = ProcessInfo.processInfo.isLowPowerModeEnabled ? ", Low Power Mode" : ""
+        let entry = "\(ISO8601DateFormatter().string(from: Date())) \(mac.chip), \(mac.gpuCores ?? 0) GPU cores\(power) | \(Catalog.model.variant) | \(line)\n"
+        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+        if let h = try? FileHandle(forWritingTo: url) { _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(entry.utf8)); try? h.close() }
     }
 
     private func append(_ text: String) {
-        logFile?.write(Data(text.utf8))
+        try? logFile?.write(contentsOf: Data(text.utf8)) // `write(_:)` would crash the app on a full drive
+        for line in text.split(separator: "\n") where line.contains("Decode step costs") { Self.keepSpeed(String(line)) }
         let lines = text.replacingOccurrences(of: "\r", with: "\n").split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         logLock.lock()
         logLines.append(contentsOf: lines)

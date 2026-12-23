@@ -266,10 +266,12 @@ enum OfficeEdit {
     /// Works the sheet's formulas out again, so previews that don't calculate show the new results. What this can't
     /// work out (other sheets, rare functions) keeps its old result until Excel opens the file.
     private static func recalculate(_ cells: [CellRef: XMLElement], shared: [String], element: (String) -> XMLElement) {
-        let maxRow = min(cells.keys.map(\.row).max() ?? 0, 4999), maxCol = min(cells.keys.map(\.col).max() ?? 0, 199)
+        let maxRow = cells.keys.map(\.row).max() ?? 0, maxCol = cells.keys.map(\.col).max() ?? 0
+        // Working out only part of a sheet would write wrong totals: a larger one waits for Excel.
+        guard maxRow < 5_000, maxCol < 200 else { return }
         var rows = Array(repeating: Array(repeating: "", count: maxCol + 1), count: maxRow + 1)
         var formulas: [CellRef] = []
-        for (ref, c) in cells where ref.row <= maxRow && ref.col <= maxCol {
+        for (ref, c) in cells {
             if let f = children(c, "f").first, let s = f.stringValue, !s.isEmpty { rows[ref.row][ref.col] = "=" + s; formulas.append(ref); continue }
             let v = children(c, "v").first?.stringValue ?? ""
             switch attr(c, "t") {
@@ -281,10 +283,13 @@ enum OfficeEdit {
         }
         guard !formulas.isEmpty, formulas.count < 20_000 else { return }
         let ev = SheetFormula.Evaluator(rows)
-        for ref in formulas {
+        for ref in formulas.sorted() {
             guard let c = cells[ref] else { continue }
             var text: String?, type: String?
-            switch ev.value(ref) {
+            let result = ev.value(ref)
+            // IFERROR and COUNT hide an unknown function's error, so its cell is skipped even when the result looks fine.
+            guard !ev.unsure.contains(ref) else { continue }
+            switch result {
             case .number(let d) where d.isFinite: text = d == d.rounded() && abs(d) < 1e15 ? String(Int64(d)) : String(d)
             case .text(let s): text = s; type = "str"
             default: continue

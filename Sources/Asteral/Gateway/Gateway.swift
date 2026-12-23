@@ -68,7 +68,7 @@ final class Gateway {
     var onIgnite: (() -> Void)?
     /// Where the user's messages are kept for learning (set by the app).
     var learning: LearningStore?
-    /// Asteral Code asks to serve another model ("inkling", "qwen4", "qwen4loop" or "glimmer"); the engine restarts if it's running.
+    /// Asteral Code asks to serve another model ("inkling", "qwen4", "qwen4loop", "glimmer" or "glimmerIQ2"); the engine restarts if it's running.
     var onModel: ((String) -> Void)?
     /// Auto effort's choice for a new user turn (Activity, Nova, metrics).
     var onEffort: ((AutoEffort.Decision) -> Void)?
@@ -138,9 +138,10 @@ final class Gateway {
         set { lock.lock(); _config = newValue; lock.unlock() }
     }
 
-    func start(port: Int, lan: Bool) throws {
+    func start(port: Int, lan: Bool, onFailure: ((Error) -> Void)? = nil) throws {
         stop()
         let server = HTTPServer { [weak self] req, res in self?.handle(req, res) }
+        server.onFailure = onFailure
         try server.start(port: port, lan: lan)
         self.server = server
     }
@@ -180,12 +181,27 @@ final class Gateway {
         }] as [String: Any])
     }
 
+    /// Without an API key, a web page may only use the gateway when it's served from this Mac. Browsers send the page's
+    /// address in Origin; without this check any website could run the model, switch it, or put messages into what
+    /// Asteral learns. Apps (no Origin, or one like vscode-webview://) aren't affected, and an API key lifts it.
+    static func allowsOrigin(_ origin: String?, apiKey: String?) -> Bool {
+        guard let origin = origin?.lowercased(), !origin.isEmpty, apiKey?.isEmpty ?? true else { return true }
+        guard origin != "null" else { return false }
+        guard origin.hasPrefix("http://") || origin.hasPrefix("https://") else { return true }
+        guard let host = URLComponents(string: origin)?.host else { return false }
+        return ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host) || host.hasSuffix(".localhost")
+    }
+
     // MARK: Routing
 
     private func handle(_ req: HTTPRequest, _ res: HTTPResponder) {
         let path = req.path
         if req.method == "OPTIONS" {
             return res.send(status: 204, headers: corsHeaders, body: Data())
+        }
+        guard Self.allowsOrigin(req.header("origin"), apiKey: config.apiKey) else {
+            return res.sendJSON(status: 403, ["error": ["message": "Web pages from other sites can't use Asteral unless an API key is set in its settings.",
+                                                        "type": "forbidden"]])
         }
         if path == "/" || path == "/health" {
             var health: [String: Any] = ["status": link == nil ? "starting" : "ok", "name": "Asteral",
@@ -587,6 +603,7 @@ final class Gateway {
 
     private func forward(_ req: HTTPRequest, body: Data, link: EngineLink, res: HTTPResponder,
                          extra: [(String, String)] = [], guardian: ToolGuard? = nil, fingerprint: String? = nil) {
+        if res.aborted { return } // the client left while its request was being prepared
         var url = link.base
         let target = req.target.hasPrefix("/") ? req.target : "/" + req.target
         url = URL(string: link.base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + target) ?? url
@@ -615,7 +632,7 @@ final class Gateway {
                 if let error, !res.finished {
                     let message = (error as NSError).code == NSURLErrorCancelled ? "cancelled" : error.localizedDescription
                     res.begin(status: 502, headers: [("Content-Type", "application/json")])
-                    res.write(Data(#"{"error":{"message":"\#(message)","type":"engine_unreachable"}}"#.utf8))
+                    res.write((try? JSONSerialization.data(withJSONObject: ["error": ["message": message, "type": "engine_unreachable"]])) ?? Data())
                 }
                 let finish = {
                     res.end()
@@ -638,7 +655,7 @@ final class Gateway {
                         retry.httpBody = try? JSONSerialization.data(withJSONObject: json)
                     }
                     retry.setValue("application/json", forHTTPHeaderField: "Accept")
-                    let data = try? await URLSession.shared.data(for: retry).0
+                    let data = try? await Upstream.shared.fetch(retry).1
                     if let data, let fixed = guardian.replacement(from: data) {
                         res.write(fixed)
                         self?.onToolCalls?(.repaired, problem); self?.metrics.toolCalls(.repaired)
@@ -650,6 +667,7 @@ final class Gateway {
                 }
             }))
         res.onClientGone = { task.cancel() }
+        if res.aborted { task.cancel() } // it left just before the line above
     }
 
     private func bump(_ delta: Int) {

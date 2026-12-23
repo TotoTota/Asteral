@@ -238,7 +238,7 @@ Both run on a llama.cpp built here from source by `scripts/build-llama-qwen4.sh`
 
 Settings → Engine (or the engine menu on the Overview card) picks what serves the model: **Auto** (Splash when it is
 installed, llama.cpp otherwise; it never installs it by itself), **Splash** (installed the first time if needed) or
-**llama.cpp**. Qwen 4 and Muse Glimmer 1.5 can run on Splash; other models always use llama.cpp. A change applies when the
+**llama.cpp**. Qwen 4, Muse Glimmer 1.5 and Inkling 2 Mini can run on Splash; Tale 4 Deep always uses llama.cpp. A change applies when the
 engine restarts. The rest of this section is about Qwen 4, which Splash serves with Splash 1.9.1 (incoai/splash, Apache-2.0) instead of llama.cpp. Splash
 keeps attention and the shared weights in memory and streams the routed experts and the n-gram table from the SSD
 through whatever the budget leaves. It stores the KV cache as 4-bit nvfp4 (6.4 KB per token, against 13.6 KB at q8_0)
@@ -250,10 +250,13 @@ table linked as the last part.
   1 GB headroom and 1 GB for the RAM Splash uses outside that budget: its Python server and the engine's own buffers). Splash plans everything inside it. Auto context shrinks the context when its floors don't fit.
 - **Folders:** Splash's data, weight cache, Hugging Face cache, pip cache and prompt cache are pointed into
   `data/engine-home/splash` and `data/kvcache`, like the llama.cpp engines.
-- **Install:** `scripts/install-splash.sh` puts the official 1.9.1 release (126 MB, SHA-256 checked, with its own
-  Python) into `data/engines/splash-1.9.1`. It is the one engine that isn't built from source: that needs Xcode 26.3+
-  and Python 3.12+. A Splash installed with Homebrew is ignored: it can be another version
-  and lacks the Python that prepares Muse Glimmer.
+- **Install:** `scripts/build-splash.sh` makes `data/engines/splash-1.9.1-asteral`, the engine Asteral runs, in about a
+  minute with Apple's Command Line Tools. It takes the official 1.9.1 release (126 MB, SHA-256 checked, with its own
+  Python, kept unchanged in `data/engines/splash-1.9.1`) and rebuilds its engine from source with
+  `scripts/engine-tools/splash-m4.patch`: a faster kernel for M3 and M4 GPUs, and use of macOS's whole GPU limit.
+  Splash's own Metal kernels stay the release's, because compiling them needs Xcode; macOS compiles Asteral's when the
+  engine starts. A Splash installed with Homebrew is ignored: it can be another version and lacks the Python that
+  prepares Muse Glimmer.
 - **Status:** Splash runs Muse Glimmer 1.5 here. Qwen 4 on Splash has not been run yet; its draft downloads at its
   first start. Splash publishes no 24 GB figure for Qwen 4.
 
@@ -261,7 +264,7 @@ table linked as the last part.
 
 **Settings → Model** (and Asteral Code's model menu) also offers Meta's **Muse Glimmer 1.5** (30B dense, Apache-2.0, released December 18, 2026), from `models/Muse Glimmer 1.5/`:
 
-- [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) `IQ3_XXS` (12.6 GB, 3.00 bits per weight; it replaced Unsloth's `UD-Q4_K_XL` on December 22, 2026). DASLab reports 99.7% of the BF16 model's average on AIME25, GPQA-Diamond and LiveCodeBench v6. 9.9 GB goes to the GPU, against 14.9 GB before. The vision projector is still Unsloth's `mmproj-…-Q8_0.gguf` (2.1 GB).
+- [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) `IQ3_XXS` (12.6 GB, 3.00 bits per weight; it replaced Unsloth's `UD-Q4_K_XL` on December 22, 2026). DASLab reports 99.7% of the BF16 model's average on AIME25, GPQA-Diamond and LiveCodeBench v6. 9.9 GB goes to the GPU, against 14.9 GB before. The vision projector is Unsloth's `mmproj-…-Q4_K_M.gguf` (1.66 GB; the Q8_0 one before it was 2.06 GB).
 - **Engine.** Auto runs it on **Splash 1.9.1** when Splash is installed and the model fits its budget, else on llama.cpp. Each engine has its own DFlash-2 drafter: Splash uses Meta's [INT4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) (1.75 GB; its default BF16 one is 5.5 GB), llama.cpp DASLab's `dflash-…-Q4_K.gguf` (1.65 GB). Neither can load the other's file.
 - **Architecture.** It has 52 layers in a [local, local, local, global] pattern, so only the 13 global layers keep a KV entry for every token: 7,072 bytes per token at q8_0, or 0.96 GB at 132K. The other 39 layers attend over a 2,048-token window (59 MB in total). What decides whether it fits is the weights, not the context.
 - **Effort.** Low → `low`, Medium → `high`, XHigh → `xhigh`. The template's own levels are low/medium/high/xhigh ("Reasoning strength" 8/32/256/512). Its template has no off switch, so thinking-off requests get `low`. There is no Auto: Auto requests run at XHigh, the model's default.
@@ -277,16 +280,34 @@ table linked as the last part.
 | IQ3_XXS on llama.cpp, drafting 4 tokens, probabilistic | 33–34 |
 | **IQ3_XXS on Splash, 132K context in a 15 GB budget** | **60** |
 
-llama.cpp decodes about as fast with the M4's Metal kernels as with the M5's (34.4 against 35.3 drafting 7 tokens, `GGML_METAL_TENSOR_DISABLE=1`). Splash has no such switch, so its lead on an M4 Pro is an expectation, not a measurement.
+llama.cpp decodes about as fast with the M4's Metal kernels as with the M5's (34.4 against 35.3 drafting 7 tokens, `GGML_METAL_TENSOR_DISABLE=1`). Splash loses most of its lead there: made to use its M3/M4 kernels on the M5 Pro, it ran the same file at 34 tok/s instead of 55. Its M5 kernels use the GPU's neural accelerators, which an M4 doesn't have.
+
+**Asteral's kernel and copy for M3 and M4 GPUs (December 23, 2026).** Splash checks eight drafted tokens at a time, and 97% of that time is multiplying by the model's weights. An M4's GPU has no neural accelerators, so the work runs on its ordinary math units, and Splash's kernels for that are slow in the 2- and 3-bit formats DASLab's file is mostly made of. Two things help:
+- **The kernel** (`chain.metal` in `splash-m4.patch`). It unpacks and scales each weight once for all eight tokens. One feed-forward layer takes 0.45 ms instead of 0.74 in Q3_K, 0.40 instead of 0.70 in Q2_K and 0.49 instead of 0.81 in IQ2_S. It gives the same results: Splash's own accuracy tests pass for all five formats it takes. The other formats keep Splash's kernels, which are faster there. `ASTERAL_KERNELS=off` in the environment turns it off.
+- **The copy** (`gguf-embedding-q8.py --m4 <bytes>`). DASLab's weights with the slowest formats re-stored as Q4_K, as many as fit. Asteral makes it the first time (3 to 8 minutes on the M5 Pro) and picks it by memory. Settings → Splash turns it off.
+
+Time for one draft-and-check cycle, on the M5 Pro with its neural accelerators kept out of the weight kernels, as a stand-in for an M4's GPU (it has more and faster cores than an M4 Pro):
+
+| File | Size | Splash 1.9.1 | With Asteral's kernel | Difference from DASLab's file |
+|---|---|---|---|---|
+| DASLab's (`…-embd-Q8_0`) | 11.4 GB | 128 ms | 101 ms | – |
+| `…-M4-vision`, with images | 12.7 GB | 104 ms | 92 ms | perplexity +0.3%, same top word 97.1% |
+| `…-M4-text`, without images | 14.4 GB | 95 ms | 86 ms | perplexity +0.4%, same top word 96.7% |
+
+Multiplying alone needs about 68 ms of that cycle at any format, so kernels and formats can't take it much lower. An M4 Pro ran Splash 1.9.1 at 20.5 tok/s with the earlier 11.6 GB copy (121 ms here). Over six 400-token answers at 132K with images on, the same stand-in went from 29.0 to 35.5 tok/s (118 to 93 ms a cycle, the same share of drafted tokens accepted), which suggests about 26 tok/s on that M4 Pro. **The new engine and copy have not been measured on an M4 Pro yet.** Every start writes the Mac's real cycle times to `data/logs/speed.log` ("8:8:" is the one that matters).
+
+**First run on the M4 Pro (December 23, 2026).** 142 ms for a draft-and-check cycle of eight tokens ("8:8:" in `speed.log`), and 24, 27 and 17 tok/s in three answers, against about 20.5 with Splash 1.9.1. The third is the longest conversation.
+
+**IQ2_S (Novel 1.5 Light, December 23, 2026).** DASLab's 2.75-bit file, added as a second choice. **It isn't faster on an M4**, where the GPU's math sets the time and not the size of the weights. Same stand-in as above, timed with empty files that have IQ2_S's exact layout (its answers haven't been tried): 106 ms per cycle for the plain copy against 101 for IQ3_XXS, 91 against 93 with the M4 copy and images, 87 against 86 without images. What it saves is memory: about 1 GB at 132K. DASLab reports 98.1% of the BF16 model's average against 99.7% for IQ3_XXS, and 62 against 69 on DeepSWE (one run each).
 
 **Other Splash settings (December 22, 2026, 64K context, one run each).** The int8 KV format and temperature 0.6 make no difference beyond the noise on code and prose (50–61 tok/s). `--weights auto` has nothing to do: this file has no large 16-bit weights. What does change the wait is effort. Two small coding tasks took 4 s at the template's low, 11 s at medium, 18 s at high (Asteral's Medium) and 19 s at xhigh.
 
 **llama.cpp drafting.** `--spec-draft-n-max 4 --spec-draft-sampling probabilistic`. Four tokens is your choice; it measured 33.5 tok/s against 34.3 at 7 (code, prose, edit, two seeds, M4 kernels), with 55% of the drafted tokens accepted against 35%. In an earlier, shorter test 11 and 15 dropped to 16 tok/s: checking more than 8 tokens at once is much slower on Metal. Splash picks how many drafted tokens to check itself, at every step, and has no fixed setting.
 
-**On a 24 GB Mac.** macOS's default GPU limit differs by Mac: about 17.8 GB was seen on an M4 Pro, and 16 GB is the older two-thirds rule. Splash stays 1 GB below it. Raise GPU limit (Overview page) sets the limit to the memory ceiling, 19 GB, which gives Splash 18 GB.
+**On a 24 GB Mac.** macOS's default GPU limit differs by Mac: about 17.8 GB was seen on an M4 Pro, and 16 GB is the older two-thirds rule. Splash 1.9.1 stays 1 GB below it; Asteral's build uses all of it, at most your memory ceiling.
 - **Splash, text:** 14.9 GB at 132K with the 8-bit KV cache, so it fits the default limit (up to about 155K). 8-bit replaced the model's 4-bit KV on December 22: with a 13K-token prompt more drafted tokens were accepted (4.3 against 3.6 per step, 9 seeds, M5 Pro). It also takes about 1 GB of ordinary RAM.
-- **Splash with Vision:** 16.8 GB at 132K with the 8-bit KV, 16.5 GB with the model's 4-bit KV, which Asteral picks when the 8-bit one doesn't fit. That fits a 17.8 GB limit (tested at 16.8 GB with a screenshot). Where not even that fits, Splash and Auto start without image input and say so.
-- **llama.cpp:** 12.7 GB at 132K with the drafter, 14.9 GB with Vision too. Nothing runs on the CPU.
+- **Splash with Vision:** 16.4 GB at 132K with the 8-bit KV, or 17.6 GB with the M4 copy (up to 159K), so both fit a 17.8 GB limit. The Q4 projector is what makes the 8-bit KV fit (Splash allows up to 184K with DASLab's file). Where images don't fit, Splash and Auto start without them and say so.
+- **llama.cpp:** 12.7 GB at 132K with the drafter, about 14.5 GB with Vision too. Settings → Engine → Read images on the CPU (`--no-mmproj-offload`) keeps the projector off the GPU: the first image then took 55 s instead of 16 on the M5 Pro. Splash has no such option.
 - **The Splash copy.** Splash keeps the token embedding on the GPU, and as BF16 (2.69 GB) the model misses the default budget by 0.2 GB. `scripts/engine-tools/gguf-embedding-q8.py` writes a copy with only that table at Q8_0 (`…-embd-Q8_0.gguf`, 11.4 GB); every other tensor is byte-for-byte the download's. Asteral makes it the first time it's needed. llama.cpp loads the original.
 - **Safety stop.** While the engine runs, Asteral reads the Mac's memory twice a second and kills the engine after about two seconds of critical pressure or under 0.5 GB available (at once while it loads).
 
@@ -313,6 +334,8 @@ If the chosen context doesn't fit under the Mac's GPU limit, the engine doesn't 
 **Measured, not estimated (every model).** The engine build also makes `asteral-measure` (scripts/engine-tools/asteral-measure.cpp): given llama-server's exact arguments, it sets the model, context, DSpark draft and vision projector up with llama.cpp's own code in no-allocation mode (no weights read, no GPU memory reserved, about 2 s) and reports every buffer. Asteral measures whenever a setting changes and again right before starting, tries batch sizes 512, 256 and 128 (the compute buffer grows with the batch), and starts only with one whose measured GPU memory fits the limit and whose GPU + RAM fits what's available. While the engine loads, a safety stop kills it if memory pressure turns critical or under 0.5 GB stays available. The measurement found that the b12720+#32808 build reserved a dense relative-position bias (13 GB of compute at 132K with a 512 batch), which is what froze the Mac at 256K: master merged only the ggml operation of #32740, not Inkling's graph side. `scripts/engine-tools/inkling-indexed-bias.patch` (from the 167ad27 branch) restores it and the build script applies it: compute is 1.1 GB at 132K again, and the whole engine measures 15.3 GB at 132K with vision and DSpark (19.0 GB at 256K).
 
 **Memory is planned for the whole Mac** (every model, since December 22, 2026). The engine may use your memory ceiling, as long as macOS keeps 4 GB of the Mac's RAM and the plan fits the GPU limit. What other apps hold at that moment isn't counted: Asteral assumes they're closed, or that macOS compresses or swaps them. If they aren't, the start can slow the Mac down, so while the engine loads a watchdog stops it if less than 0.5 GB stays available or memory pressure turns critical. Weights llama.cpp memory-maps and keeps off the GPU (token embeddings, Qwen 4's n-gram table) are file-backed and aren't counted. If that doesn't fit, experts stream from the SSD (above) until it does; with streaming off, or when even that isn't enough, the engine doesn't start, or starts with a shorter context when Auto context is on. The Overview page shows the same warning, and its **Memory on this Mac** card shows the Mac's memory live (every 2 s): Locked, Apps in use, Apps idle, Compressed, Cached files and Free, plus swap and memory pressure. Hovering Apps lists the eight apps using the most (helper processes counted under their app); it stays open while the pointer is on it, and a click keeps it open. While the engine is off, a dashed block shows what it would need (plan + 1 GB headroom) and how much app memory macOS would have to compress or move to disk; while it runs, the card shows its Activity Monitor footprint next to the plan. The check came after a start at 256K with DSpark and vision, with many apps open, froze the Mac's screen until macOS restarted (GPU memory can't be compressed or swapped).
+
+**Two engines (December 23, 2026).** Inkling also runs on Splash, from the same download, with [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (0.99 GB) as its draft. Until then the Engine setting didn't apply to it. Measured on an M5 Pro at 64K with images on, six 400-token answers: **114 tok/s on Splash** (78 for prose to 148 for editing code), against 34 in one answer on llama.cpp. Asteral's launch settings at 132K were checked with an image, a tool call, all four effort levels and a 20,000-token prompt. Under a 17.8 GB limit everything stays in memory at 132K with images. **Not tried on an M3 or M4:** simulated on the M5 Pro, Splash's M4 attention kernel for Inkling writes gibberish, with the official release too. That kernel is written for the M4's own data layout, so the simulation can't show whether it's right on a real M4. If answers there are nonsense, set the engine to llama.cpp.
 
 **Engine: a local llama.cpp build with flash attention for Inkling.** Released llama.cpp (up to b12633) has no Metal flash attention for Inkling's relative-position bias. It builds the bias as a dense table every token, which makes long conversations slow and memory-hungry. Asteral runs Inkling on llama.cpp with the open pull requests [#32740](https://github.com/ggml-org/llama.cpp/pull/32740) and [#32808](https://github.com/ggml-org/llama.cpp/pull/32808), which apply the bias inside the flash-attention kernels.
 

@@ -28,6 +28,8 @@ final class HTTPResponder {
     private let onFinish: (Bool) -> Void
     private var streaming = false
     private(set) var finished = false
+    /// The client left before its response was complete.
+    private(set) var aborted = false
     var onClientGone: (() -> Void)?
 
     init(connection: NWConnection, queue: DispatchQueue, keepAlive: Bool, onFinish: @escaping (Bool) -> Void) {
@@ -99,7 +101,7 @@ final class HTTPResponder {
 
     func clientGone() {
         queue.async { [self] in
-            if !finished { finished = true; onClientGone?() }
+            if !finished { finished = true; aborted = true; onClientGone?() }
         }
     }
 }
@@ -108,21 +110,34 @@ final class HTTPResponder {
 final class HTTPServer {
     typealias Handler = (HTTPRequest, HTTPResponder) -> Void
 
+    enum Failure: LocalizedError {
+        case badPort(Int)
+        var errorDescription: String? {
+            switch self { case .badPort(let p): return "\(p) isn't a port number (1 to 65535)." }
+        }
+    }
+
     private var listener: NWListener?
+    /// The port couldn't be opened, or was lost later (Network.framework reports this after `start` returns).
+    var onFailure: ((Error) -> Void)?
     private let handler: Handler
-    private let maxBody = 256 * 1024 * 1024
+    fileprivate static let maxBody = 256 * 1024 * 1024
 
     init(handler: @escaping Handler) { self.handler = handler }
 
     func start(port: Int, lan: Bool) throws {
+        guard (1...65_535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { throw Failure.badPort(port) }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         if !lan {
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(integerLiteral: UInt16(port)))
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
         }
-        let listener = lan ? try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: UInt16(port)))
+        let listener = lan ? try NWListener(using: params, on: nwPort)
                            : try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+        listener.stateUpdateHandler = { [weak self] state in
+            if case .failed(let error) = state { self?.onFailure?(error) }
+        }
         listener.start(queue: DispatchQueue(label: "asteral.listener"))
         self.listener = listener
     }
@@ -134,19 +149,20 @@ final class HTTPServer {
 
     private func accept(_ connection: NWConnection) {
         let queue = DispatchQueue(label: "asteral.conn")
-        let session = ConnectionSession(connection: connection, queue: queue, maxBody: maxBody, handler: handler)
+        let session = ConnectionSession(connection: connection, queue: queue, handler: handler)
         session.start()
     }
 }
 
-private final class ConnectionSession {
+final class ConnectionSession {
     let connection: NWConnection
     let queue: DispatchQueue
-    let maxBody: Int
     let handler: HTTPServer.Handler
     var buffer = Data()
     var current: HTTPResponder?
     var busy = false
+    /// The client closed its side: no other request comes on this connection.
+    var peerClosed = false
 
     static func isThisMac(_ e: NWEndpoint) -> Bool {
         guard case .hostPort(let host, _) = e else { return false }
@@ -157,10 +173,9 @@ private final class ConnectionSession {
         }
     }
 
-    init(connection: NWConnection, queue: DispatchQueue, maxBody: Int, handler: @escaping HTTPServer.Handler) {
+    init(connection: NWConnection, queue: DispatchQueue, handler: @escaping HTTPServer.Handler) {
         self.connection = connection
         self.queue = queue
-        self.maxBody = maxBody
         self.handler = handler
     }
 
@@ -181,8 +196,10 @@ private final class ConnectionSession {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [self] data, _, complete, error in
             if let data, !data.isEmpty { buffer.append(data); process() }
             if complete || error != nil {
+                peerClosed = true
                 current?.clientGone()
-                if !busy { connection.cancel() }
+                // After `clientGone`: a response cut short never finishes, so nothing else would close the connection.
+                queue.async { [self] in if !busy || current?.aborted == true { connection.cancel() } }
                 return
             }
             receive()
@@ -209,12 +226,17 @@ private final class ConnectionSession {
         var body = Data()
         var consumed = 0
         if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
-            guard let (decoded, used) = Self.dechunk(buffer[bodyStart...]) else { return } // need more bytes
+            let result: (Data, Int)?
+            do { result = try Self.dechunk(buffer[bodyStart...]) } catch { return fail(400) }
+            guard let (decoded, used) = result else { // need more bytes
+                if buffer.count > HTTPServer.maxBody { fail(413) }
+                return
+            }
             body = decoded
             consumed = bodyStart - buffer.startIndex + used
         } else {
-            let length = Int(headers["content-length"] ?? "0") ?? 0
-            if length > maxBody { return fail(413) }
+            guard let length = Int(headers["content-length"] ?? "0"), length >= 0 else { return fail(400) }
+            if length > HTTPServer.maxBody { return fail(413) }
             guard buffer.count - (bodyStart - buffer.startIndex) >= length else { return }
             body = buffer[bodyStart..<(bodyStart + length)]
             consumed = bodyStart - buffer.startIndex + length
@@ -229,26 +251,30 @@ private final class ConnectionSession {
             guard let self else { return }
             self.busy = false
             self.current = nil
-            if reuse { self.process() } else { self.connection.cancel() }
+            if reuse, !self.peerClosed { self.process() } else { self.connection.cancel() }
         }
         current = responder
         handler(request, responder)
     }
 
     private func fail(_ status: Int) {
+        busy = true // nothing after a bad request is read
         let text = "HTTP/1.1 \(status) Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(text.utf8), completion: .contentProcessed { [self] _ in connection.cancel() })
     }
 
-    /// Decodes a complete chunked body; nil while more bytes are needed.
-    static func dechunk(_ data: Data) -> (Data, Int)? {
+    struct BadChunk: Error {}
+
+    /// Decodes a complete chunked body; nil while more bytes are needed. Throws when a chunk's size isn't valid.
+    static func dechunk(_ data: Data) throws -> (Data, Int)? {
         var out = Data()
         var index = data.startIndex
         while true {
             guard let lineEnd = data[index...].range(of: Data("\r\n".utf8)) else { return nil }
             let sizeText = String(data: data[index..<lineEnd.lowerBound], encoding: .ascii)?
                 .split(separator: ";").first.map(String.init) ?? ""
-            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16) else { return nil }
+            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16),
+                  (0...HTTPServer.maxBody).contains(size) else { throw BadChunk() }
             let chunkStart = lineEnd.upperBound
             if size == 0 {
                 guard let trailerEnd = data[chunkStart...].range(of: Data("\r\n".utf8)) else { return nil }

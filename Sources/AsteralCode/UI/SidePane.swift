@@ -10,7 +10,7 @@ struct FilesTab: View {
     @EnvironmentObject var app: CodeApp
     @EnvironmentObject var settings: CodeSettings
     @State private var showTree = true
-    @State private var documents: [URL: EditorDocument] = [:]
+    private var documents: [URL: EditorDocument] { app.documents }
 
     var body: some View {
         GeometryReader { geo in
@@ -20,6 +20,10 @@ struct FilesTab: View {
                 .frame(width: geo.size.width, height: geo.size.height)
         }
         .onChange(of: session.filesVersion) { _, _ in documents.values.forEach { $0.refreshFromDisk() } }
+        .onAppear { documents.values.forEach { $0.refreshFromDisk() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            documents.values.forEach { $0.refreshFromDisk() }
+        }
     }
 
     @State private var treeForced = false
@@ -38,7 +42,7 @@ struct FilesTab: View {
                     if DocumentViewer.binaryTypes.contains(url.pathExtension.lowercased()) {
                         DocumentViewer(url: url, editable: !session.running) { s in session.pointed = Pointed(thing: .file(url), name: url.lastPathComponent, selection: s) }.id(url)
                     } else if let doc = document(url) {
-                        EditorArea(document: doc, fontSize: settings.editorFontSize)
+                        EditorArea(document: doc, fontSize: settings.editorFontSize).id(url)
                     }
                 }
             }
@@ -46,10 +50,7 @@ struct FilesTab: View {
     }
 
     private func document(_ url: URL) -> EditorDocument? {
-        if let d = documents[url] { return d }
-        let d = EditorDocument(url: url)
-        DispatchQueue.main.async { documents[url] = d }
-        return d
+        app.document(url)
     }
 
     private var tabs: some View {
@@ -63,7 +64,7 @@ struct FilesTab: View {
                         HStack(spacing: 6) {
                             Text(url.lastPathComponent).font(Typo.caption.weight(active ? .semibold : .regular))
                             if documents[url]?.dirty == true { Circle().fill(Palette.lilacStrong).frame(width: 6, height: 6) }
-                            Button { app.closeFile(url); documents.removeValue(forKey: url) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                            Button { app.closeFile(url) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
                                 .buttonStyle(.plain).foregroundStyle(Palette.ink3)
                         }
                         .foregroundStyle(active ? Palette.ink : Palette.ink2)
@@ -102,8 +103,15 @@ private struct EditorArea: View {
     var body: some View {
         VStack(spacing: 0) {
             if document.conflict {
-                Banner(text: "This file changed on disk while you had unsaved edits.", action: ("Reload", { document.load() }))
-                    .padding(8)
+                HStack(spacing: 8) {
+                    Banner(text: "This file changed on disk while you had unsaved edits.", action: ("Reload", { document.load() }))
+                    Button("Keep mine") { document.save(overwrite: true) }.buttonStyle(SecondaryButtonStyle(height: 24))
+                        .help("Save your text over the version on disk")
+                }
+                .padding(8)
+            }
+            if let e = document.saveError {
+                Banner(text: e, kind: .error, action: ("Try again", { document.save() }), dismiss: { document.saveError = nil }).padding(8)
             }
             if let e = document.error {
                 Text(e).font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center)
@@ -116,8 +124,13 @@ private struct EditorArea: View {
                             InlineEditBar(edit: edit,
                                           generate: { edit.generate(client: client, document: document) },
                                           accept: { result in
-                                              controller.replace(edit.range, with: result)
-                                              closeInlineEdit()
+                                              // The text may have moved while the model was writing: replace the same lines, or nothing.
+                                              if let range = edit.currentRange(in: document.text) {
+                                                  controller.replace(range, with: result)
+                                                  closeInlineEdit()
+                                              } else {
+                                                  edit.phase = .failed("These lines changed while the edit was being written, so nothing was replaced. Select them and try again.")
+                                              }
                                           },
                                           close: closeInlineEdit)
                         }

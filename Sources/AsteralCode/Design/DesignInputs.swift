@@ -45,7 +45,7 @@ enum DesignInputs {
         let base = url.deletingPathExtension().lastPathComponent.safeFileName.replacingOccurrences(of: " ", with: "-")
         if imageTypes.contains(ext) { return importImage(url, into: folder, base: base, canSee: canSee) }
         let tmp = CodePaths.data.appendingPathComponent("imports-tmp/\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: CodePaths.data.appendingPathComponent("imports-tmp")) }
+        defer { try? FileManager.default.removeItem(at: tmp) }
         var markdown: String
         var kind: String
         var detail: String

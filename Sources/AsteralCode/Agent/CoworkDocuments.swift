@@ -622,8 +622,6 @@ enum DocxBuilder {
         try put("word/document.xml", #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#
             + body(md, theme: theme)
             + #"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>"#)
-        try? FileManager.default.removeItem(at: url)
-        let r = try Workspace.run("/usr/bin/zip", ["-X", "-D", "-r", "-q", url.path, "[Content_Types].xml", "_rels", "word"], cwd: stage, timeout: 60)
-        guard r.status == 0 else { throw NSError(domain: "cowork", code: 6, userInfo: [NSLocalizedDescriptionKey: "Couldn't package the Word file: \(r.text)"]) }
+        try DocumentWriter.zip(stage, items: ["[Content_Types].xml", "_rels", "word"], to: url)
     }
 }

@@ -53,7 +53,12 @@ enum DuoStore {
 
     private static func load<T: Decodable>(_ name: String) -> T? {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        return try? dec.decode(T.self, from: Data(contentsOf: folder.appendingPathComponent(name)))
+        let url = folder.appendingPathComponent(name)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let v = try? dec.decode(T.self, from: data) { return v }
+        // Unreadable: kept aside, or the next save would replace every agent with an empty list.
+        try? FileManager.default.moveItem(at: url, to: folder.appendingPathComponent("\(name).bad-\(Int(Date().timeIntervalSince1970))"))
+        return nil
     }
 
     private static func save<T: Encodable>(_ value: T, _ name: String) {

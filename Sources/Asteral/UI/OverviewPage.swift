@@ -285,6 +285,15 @@ struct MemoryBar: View {
     let plan: MemoryPlan
     /// The memory ceiling, the whole width of the bar; the GPU's share of it is marked when macOS gives less.
     let ceilingBytes: Double
+    /// Up to here the Mac keeps a margin (`MemoryPlanner.comfortableBytes`): a dashed mark, not a limit.
+    private var comfortableBytes: Double { MemoryPlanner.comfortableBytes(limit: plan.budgetBytes) }
+
+    private var limitText: String {
+        let limit = plan.budgetBytes < ceilingBytes - 0.05 * MemoryPlanner.gib
+            ? "│ GPU limit \(MemoryPlanner.formatGiB(plan.budgetBytes)) · Ceiling \(MemoryPlanner.formatGiB(ceilingBytes))"
+            : "│ Ceiling \(MemoryPlanner.formatGiB(ceilingBytes))"
+        return "┆ Comfortable \(MemoryPlanner.formatGiB(comfortableBytes)) · " + limit
+    }
 
     /// With llama.cpp some weights stay in system RAM, not GPU memory (Inkling's BF16 token embedding), so the
     /// bar's Weights is less than the file; the legend says how much more there is.
@@ -333,6 +342,10 @@ struct MemoryBar: View {
                                 .frame(width: max(2, geo.size.width * s.bytes / scale - 2))
                         }
                     }
+                    Path { p in p.move(to: CGPoint(x: 1, y: 0)); p.addLine(to: CGPoint(x: 1, y: 16)) }
+                        .stroke(Palette.ink2, style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+                        .frame(width: 2, height: 16)
+                        .offset(x: geo.size.width * comfortableBytes / scale - 1)
                     Rectangle().fill(Palette.ink2).frame(width: 1.5, height: 16)
                         .offset(x: geo.size.width * plan.budgetBytes / scale - 1)
                 }
@@ -346,11 +359,10 @@ struct MemoryBar: View {
                             .help(s.id == "weights" ? Self.weightsHelp(plan: plan) : "")
                     }
                 }
-                Spacer()
-                Text(plan.budgetBytes < ceilingBytes - 0.05 * MemoryPlanner.gib
-                     ? "Ceiling \(MemoryPlanner.formatGiB(ceilingBytes)) · │ GPU's share \(MemoryPlanner.formatGiB(plan.budgetBytes))"
-                     : "│ Ceiling \(MemoryPlanner.formatGiB(ceilingBytes))").font(Typo.caption).foregroundStyle(Palette.ink3)
             }
+            Text(limitText).font(Typo.caption).foregroundStyle(Palette.ink3)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .help("Comfortable is 1 GB below the limit, so there is room to spare. Asteral can still use everything up to the limit.")
         }
     }
 }

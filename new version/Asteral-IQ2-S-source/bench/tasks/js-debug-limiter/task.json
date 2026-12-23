@@ -1,7 +1,0 @@
-{
-  "title": "Make failing tests pass",
-  "category": "Debugging",
-  "language": "JavaScript",
-  "timeoutMinutes": 20,
-  "prompt": "The test suite fails (run `node --test`). Find and fix the bugs in the library code. The tests are correct, so don't change them."
-}

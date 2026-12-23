@@ -266,18 +266,49 @@ enum SheetFormula {
             return raw[r.row][r.col]
         }
 
+        /// Cells whose result depends on something this can't work out (a function or reference it doesn't know).
+        private(set) var unsure: Set<CellRef> = []
+        private var sawUnknown = false
+        private var depth = 0
+        private var tooDeep: CellRef?
+
+        /// Long chains (each row adding to the next) are worked out from their far end in steps, not by recursion:
+        /// thousands of nested calls would run out of stack and end the app.
         func value(_ r: CellRef) -> CellValue {
-            if let v = cache[r] { return v }
+            if depth > 0 { return compute(r) }
+            var stack = [r], waiting: Set<CellRef> = [r]
+            while let next = stack.last {
+                tooDeep = nil
+                let v = compute(next)
+                if let deeper = tooDeep {
+                    if waiting.insert(deeper).inserted { stack.append(deeper) } else { cache[deeper] = .error("#CYCLE!") }
+                    continue
+                }
+                stack.removeLast(); waiting.remove(next)
+                if stack.isEmpty { return v }
+            }
+            return .empty
+        }
+
+        private func compute(_ r: CellRef) -> CellValue {
+            if let v = cache[r] { if unsure.contains(r) { sawUnknown = true }; return v }
+            if tooDeep != nil { return .empty }
             let text = rawText(r)
             let t = text.trimmingCharacters(in: .whitespaces)
             let v: CellValue
             if t.hasPrefix("="), t.count > 1 {
                 if visiting.contains(r) { return .error("#CYCLE!") }
-                visiting.insert(r)
+                if depth >= 100 { tooDeep = r; return .empty }
+                visiting.insert(r); depth += 1
+                let outer = sawUnknown
+                sawUnknown = false
                 let tree = trees[r] ?? SheetFormula.parse(String(t.dropFirst()))
                 trees[r] = tree
                 let out = eval(tree)
-                visiting.remove(r)
+                visiting.remove(r); depth -= 1
+                if tooDeep != nil { sawUnknown = outer; return .empty }
+                if sawUnknown { unsure.insert(r) }
+                sawUnknown = sawUnknown || outer
                 // A reference to an empty cell shows 0, as in spreadsheets.
                 v = out == .empty ? .number(0) : out
             } else if t.isEmpty {
@@ -355,7 +386,7 @@ enum SheetFormula {
             case .number(let d): return .number(d)
             case .text(let s): return .text(s)
             case .bool(let b): return .bool(b)
-            case .bad(let e): return .error(e)
+            case .bad(let e): sawUnknown = true; return .error(e) // another sheet, or a syntax this doesn\'t know
             case .ref(let r): return value(r)
             case .range(let a, let b):
                 // A range outside a function: a single cell works, more is an error.
@@ -506,7 +537,7 @@ enum SheetFormula {
             case "LEN": guard need(1...1) else { return .error("#N/A") }; return .number(Double(text(arg(0)).count))
             case "UPPER": guard need(1...1) else { return .error("#N/A") }; return .text(text(arg(0)).uppercased())
             case "LOWER": guard need(1...1) else { return .error("#N/A") }; return .text(text(arg(0)).lowercased())
-            default: return .error("#NAME?")
+            default: sawUnknown = true; return .error("#NAME?")
             }
         }
     }
@@ -536,6 +567,14 @@ enum SheetFormula {
         check(v("B8") == .error("#CYCLE!") || v("B8").isError, "sheet: a cell referring to itself is a cycle error")
         check(v("C8") == .number(25) && v("D8") == .number(-2.9), "sheet: precedence, powers, unary minus and percent")
         check(v("B9") == .error("#NAME?") && v("C9") == .error("#ERROR!") && v("D9") == .number(5), "sheet: unknown functions and broken formulas are errors; COUNTA")
+        // A chain of 5,000 cells, each adding to the one below: no stack overflow, right result.
+        let chain = Evaluator((0..<5_000).map { ["=A\($0 + 2)+1"] } + [["1"]])
+        check(chain.value(CellRef("A1")!) == .number(5_001), "sheet: long chains of formulas")
+        let loop = Evaluator((0..<1_000).map { ["=A\($0 == 999 ? 1 : $0 + 2)+1"] })
+        check(loop.value(CellRef("A1")!).isError, "sheet: a long circle of formulas is an error")
+        let odd = Evaluator([["=IFERROR(XLOOKUP(1,B1,B1),7)", "2"], ["=A1+1", "=B1+1"], ["=IFERROR(Other!A1,0)", ""]])
+        for c in ["A2", "B2", "A3"] { _ = odd.value(CellRef(c)!) }
+        check(odd.unsure == [CellRef("A1")!, CellRef("A2")!, CellRef("A3")!], "sheet: results built on unknown functions are marked")
         check(e.errors().map(\.0.name) == ["B8", "D6", "B9", "C9"].sorted { CellRef($0)! < CellRef($1)! }, "sheet: errors are listed in reading order")
         check(CellRef("$AB$12") == CellRef(row: 11, col: 27) && CellRef(row: 0, col: 26).name == "AA1" && CellRef("A0") == nil, "sheet: A1 references")
         check(format(1234567) == "1,234,567" && format(3.14159) == "3.14" && format(0.12346) == "0.1235", "sheet: number display")

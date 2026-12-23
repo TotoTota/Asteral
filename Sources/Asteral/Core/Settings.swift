@@ -52,6 +52,11 @@ final class AppSettings: ObservableObject {
     /// Which engine serves the model: Auto (Splash when the model supports it and Splash is installed, else llama.cpp),
     /// Splash, or llama.cpp. Takes effect when the engine next starts.
     @Published var engineChoice: EngineChoice { didSet { save("engineChoice", engineChoice.rawValue) } }
+    /// On an M3 or M4, let Splash load the model's copy laid out for those GPUs (`SplashModel.m4Copies`).
+    @Published var m4Layout: Bool { didSet { Catalog.m4Layout = m4Layout && Self.isApple9GPU; save("m4Layout", m4Layout) } }
+    static let isApple9GPU = Hardware.probe().isApple9GPU
+    /// llama.cpp reads images on the CPU (`--no-mmproj-offload`).
+    @Published var visionOnCPU: Bool { didSet { save("visionOnCPU", visionOnCPU) } }
     @Published var draftDecoding: Bool { didSet { Catalog.draftEnabled = draftDecoding; save("draftDecoding", draftDecoding) } }
     /// Stream MoE experts from the SSD when the model doesn't fit in memory otherwise (Inkling, Qwen 4).
     @Published var streamExperts: Bool { didSet { save("streamExperts", streamExperts) } }
@@ -72,8 +77,8 @@ final class AppSettings: ObservableObject {
         contextTokens = d["contextTokens"] as? Int ?? 135_168 // 132K
         autoContext = d["autoContext"] as? Bool ?? true
         memoryCeilingGB = d["memoryCeilingGB"] as? Double ?? 19
-        gatewayPort = d["gatewayPort"] as? Int ?? 7777
-        enginePort = d["enginePort"] as? Int ?? 7778
+        gatewayPort = Self.port(d["gatewayPort"], 7777)
+        enginePort = Self.port(d["enginePort"], 7778)
         lanAccess = d["lanAccess"] as? Bool ?? false
         apiKey = d["apiKey"] as? String ?? ""
         compactionEnabled = d["compactionEnabled"] as? Bool ?? true
@@ -92,12 +97,19 @@ final class AppSettings: ObservableObject {
         kvDiskCache = d["kvDiskCache"] as? Bool ?? true
         kvCacheCapGB = d["kvCacheCapGB"] as? Double ?? 16
         draftDecoding = d["draftDecoding"] as? Bool ?? true
+        m4Layout = d["m4Layout"] as? Bool ?? true
+        visionOnCPU = d["visionOnCPU"] as? Bool ?? false
         // Older settings had a Splash on/off switch.
         engineChoice = EngineChoice(rawValue: d["engineChoice"] as? String ?? "") ?? ((d["useSplash"] as? Bool ?? false) ? .splash : .auto)
         streamExperts = d["streamExperts"] as? Bool ?? true
         learning = d["learning"] as? Bool ?? true
         Catalog.draftEnabled = draftDecoding
+        Catalog.m4Layout = m4Layout && Self.isApple9GPU
         if d["effortAutoDefault"] == nil { save("effortAutoDefault", true); save("effort", effort.rawValue) }
+    }
+
+    private static func port(_ value: Any?, _ usual: Int) -> Int {
+        (value as? Int).flatMap { (1...65_535).contains($0) ? $0 : nil } ?? usual
     }
 
     var leanPolicy: LeanPolicy { LeanPolicy(enabled: leanContext, concise: conciseAnswers) }

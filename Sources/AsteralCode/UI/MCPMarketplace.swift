@@ -107,6 +107,19 @@ enum MCPCatalog {
         return j
     }
 
+    /// mcp.json exists but can't be read as JSON (a typo while editing it by hand). Writing would replace the user's
+    /// servers and tokens with only the new one, so nothing is written and the user is told.
+    @MainActor
+    static func configIsBroken() -> Bool {
+        guard let data = try? Data(contentsOf: configFile), !data.isEmpty,
+              (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) == nil else { return false }
+        let alert = NSAlert()
+        alert.messageText = "mcp.json has a mistake in it"
+        alert.informativeText = "It isn't valid JSON, so nothing was changed, to keep the servers in it. Fix it first (Settings → MCP servers → Edit global servers)."
+        alert.runModal()
+        return true
+    }
+
     static func writeConfig(_ j: [String: Any]) {
         if let data = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: configFile, options: .atomic) }
     }
@@ -136,6 +149,7 @@ enum MCPCatalog {
 
     @MainActor
     static func install(_ e: MCPEntry, values: [String: String], option: Bool) {
+        if configIsBroken() { return }
         var values = values
         if e.id == "figma" {
             // The Figma token goes to data/code/figma-token (owner-only), shared with Settings → Figma, not into mcp.json.
@@ -163,6 +177,7 @@ enum MCPCatalog {
 
     @MainActor
     static func remove(_ e: MCPEntry) {
+        if configIsBroken() { return }
         var j = readConfig()
         var servers = j["mcpServers"] as? [String: Any] ?? [:]
         if case .remote(let url, _) = e.kind { MCPAuth.signOut(url) }

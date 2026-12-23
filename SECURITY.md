@@ -315,6 +315,8 @@ These hold as long as macOS's sandbox works as documented and you don't approve 
   - through allowlisted hosts, although credentials are unreachable, so pushing or publishing fails;
   - through `fetch_url`, through approved MCP servers, or through model-written HTML/JS in Asteral's own web views
     (the design canvas, artifacts, preview), which run in the app with network access.
+- **Web pages and the gateway:** without an API key, the gateway refuses requests that a browser sends from a website
+  (an `Origin` that isn't this Mac). With a key set, any page that has the key can use it.
 - **Localhost is reachable from the sandbox:** dev servers, databases, the Asteral gateway, and other local services.
   The model could talk to a local service that has its own write powers.
 - **Code that runs later outside the sandbox:** `.envrc`, `package.json` scripts, `Makefile`, `.vscode/tasks.json`,

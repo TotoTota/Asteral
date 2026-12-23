@@ -38,7 +38,9 @@ if [[ ! -x "$TOOLS/ffmpeg" || ! -x "$TOOLS/ffprobe" ]]; then
   tar -xf "$TARBALL" -C "$WORK"
   cd "$WORK/ffmpeg-$FFMPEG_VERSION"
   # Only built-in codecs and Apple's frameworks: no third-party libraries are picked up from the system.
-  ./configure --prefix="$WORK/ffmpeg-out" --disable-doc --disable-ffplay --disable-debug --disable-autodetect \
+  # configure and its prefix can't handle spaces in a path, so both stay relative to this folder.
+  mkdir -p conf-tmp
+  TMPDIR=conf-tmp ./configure --prefix=out --disable-doc --disable-ffplay --disable-debug --disable-autodetect \
     --enable-videotoolbox --enable-audiotoolbox --enable-zlib --enable-bzlib > "$WORK/configure.log" 2>&1 \
     || { tail -30 "$WORK/configure.log"; exit 1; }
   make -j"$(sysctl -n hw.ncpu)" > "$WORK/make.log" 2>&1 || { tail -40 "$WORK/make.log"; exit 1; }
@@ -69,10 +71,9 @@ else
 fi
 
 # The model: downloaded by Whisper itself from OpenAI's server, which verifies its SHA-256.
-if [[ ! -f "$MODELS/$MODEL.pt" ]]; then
-  say "Downloading the Whisper $MODEL model from OpenAI"
-  "$VENV/bin/python" -c "import whisper; whisper.load_model('$MODEL', device='cpu', download_root='$MODELS')" > /dev/null
-fi
+# Run even when the file is there: a download that was cut off is found by its checksum and fetched again.
+say "Checking the Whisper $MODEL model (downloaded from OpenAI if needed)"
+"$VENV/bin/python" -c "import sys, whisper; whisper.load_model(sys.argv[1], device='cpu', download_root=sys.argv[2])" "$MODEL" "$MODELS" > /dev/null
 say "Whisper model ready: $MODEL"
 rm -rf "$WORK/tmp" "$WORK/whisper-dl"
 say "Done"

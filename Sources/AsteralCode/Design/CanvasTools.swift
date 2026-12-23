@@ -604,22 +604,41 @@ enum DesignHistory {
     private static func kept(_ name: String) -> Bool { name.hasPrefix(".") || name == "design.json" }
 
     /// Copies the design's files (not Asteral's working files) from one folder to another.
-    private static func copy(_ from: URL, to: URL) {
+    private static func copy(_ from: URL, to: URL) throws {
         let fm = FileManager.default
-        try? fm.createDirectory(at: to, withIntermediateDirectories: true)
-        for name in (try? fm.contentsOfDirectory(atPath: from.path)) ?? [] where !kept(name) {
-            try? fm.copyItem(at: from.appendingPathComponent(name), to: to.appendingPathComponent(name))
+        try fm.createDirectory(at: to, withIntermediateDirectories: true)
+        for name in try fm.contentsOfDirectory(atPath: from.path) where !kept(name) {
+            try fm.copyItem(at: from.appendingPathComponent(name), to: to.appendingPathComponent(name))
         }
     }
 
-    /// Replaces the design's files with a saved version.
-    private static func restore(_ version: URL, into folder: URL) {
+    static let failed = "That version couldn't be restored (is the disk full?). Nothing was changed."
+
+    /// Replaces the design's files with a saved version: copied in full first, so a failure leaves the design as it is.
+    private static func restore(_ version: URL, into folder: URL) -> Bool {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: version.path) else { return }
-        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where !kept(name) {
-            try? fm.removeItem(at: folder.appendingPathComponent(name))
+        let id = UUID().uuidString.prefix(8)
+        let new = folder.appendingPathComponent(".restore-\(id)"), old = folder.appendingPathComponent(".replaced-\(id)")
+        defer { try? fm.removeItem(at: new) }
+        guard fm.fileExists(atPath: version.path), (try? copy(version, to: new)) != nil,
+              (try? fm.createDirectory(at: old, withIntermediateDirectories: true)) != nil else { return false }
+        var out: [String] = [], placed: [String] = []
+        do {
+            for name in try fm.contentsOfDirectory(atPath: folder.path) where !kept(name) {
+                try fm.moveItem(at: folder.appendingPathComponent(name), to: old.appendingPathComponent(name)); out.append(name)
+            }
+            for name in try fm.contentsOfDirectory(atPath: new.path) {
+                try fm.moveItem(at: new.appendingPathComponent(name), to: folder.appendingPathComponent(name)); placed.append(name)
+            }
+        } catch {
+            for name in placed { try? fm.moveItem(at: folder.appendingPathComponent(name), to: new.appendingPathComponent(name)) }
+            var back = true
+            for name in out where (try? fm.moveItem(at: old.appendingPathComponent(name), to: folder.appendingPathComponent(name))) == nil { back = false }
+            if back { try? fm.removeItem(at: old) } // otherwise the files stay in the hidden folder
+            return false
         }
-        copy(version, to: folder)
+        try? fm.removeItem(at: old)
+        return true
     }
 
     /// Before a message: saves the design as it is. After an undo, the versions past the restored one are dropped.
@@ -638,7 +657,12 @@ enum DesignHistory {
         m.next += 1
         let target = dir.appendingPathComponent(String(n))
         try? fm.removeItem(at: target)
-        copy(d.rootFolder, to: target)
+        do { try copy(d.rootFolder, to: target) } catch {
+            // Half a version would lose files when restored: none is better.
+            try? fm.removeItem(at: target)
+            save(m, d)
+            return
+        }
         let line = prompt.split(separator: "\n").first.map(String.init) ?? prompt
         m.entries.append(Entry(n: n, prompt: line.trimmingCharacters(in: .whitespaces)))
         while m.entries.count > keep {
@@ -655,10 +679,10 @@ enum DesignHistory {
         if m.position == nil {
             // Keep the latest version, so Redo can bring it back.
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("head"))
-            copy(d.rootFolder, to: dir.appendingPathComponent("head"))
+            do { try copy(d.rootFolder, to: dir.appendingPathComponent("head")) } catch { return failed }
         }
         let p = (m.position ?? m.entries.count) - 1
-        restore(dir.appendingPathComponent(String(m.entries[p].n)), into: d.rootFolder)
+        guard restore(dir.appendingPathComponent(String(m.entries[p].n)), into: d.rootFolder) else { return failed }
         m.position = p
         save(m, d)
         return "Restored the version before ‘\(short(m.entries[p].prompt))’"
@@ -670,11 +694,11 @@ enum DesignHistory {
         let dir = root(d)
         let note: String
         if p + 1 < m.entries.count {
-            restore(dir.appendingPathComponent(String(m.entries[p + 1].n)), into: d.rootFolder)
+            guard restore(dir.appendingPathComponent(String(m.entries[p + 1].n)), into: d.rootFolder) else { return failed }
             m.position = p + 1
             note = "Restored the version before ‘\(short(m.entries[p + 1].prompt))’"
         } else {
-            restore(dir.appendingPathComponent("head"), into: d.rootFolder)
+            guard restore(dir.appendingPathComponent("head"), into: d.rootFolder) else { return failed }
             m.position = nil
             note = "Restored the latest version, after ‘\(short(m.entries[p].prompt))’"
         }

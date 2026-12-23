@@ -10,15 +10,95 @@ enum CodeSelfTest {
         if !ok { failures += 1 }
     }
 
+    /// Processes, git, checkpoints and project memory on real files, in a folder of their own.
+    private static func safety() {
+        let fm = FileManager.default
+        // Not in data/code: that folder is protected from the agent's tools, which these checks use.
+        let base = CodePaths.dir(fm.temporaryDirectory.appendingPathComponent("selftest-\(UUID().uuidString)", isDirectory: true))
+        defer { try? fm.removeItem(at: base) }
+        func folder(_ n: String) -> URL { CodePaths.dir(base.appendingPathComponent(n, isDirectory: true)) }
+        func put(_ s: String, _ u: URL) { try? Data(s.utf8).write(to: u) }
+
+        var start = Date()
+        let left = try? Workspace.run("/bin/zsh", ["-c", "sleep 15 & echo started"], timeout: 10)
+        check(left?.status == 0 && left?.text == "started\n" && Date().timeIntervalSince(start) < 5, "commands: a server left in the background doesn't hold the command up")
+        start = Date()
+        let slow = try? Workspace.run("/bin/zsh", ["-c", "(trap '' TERM; sleep 15) & wait"], timeout: 1)
+        check(slow?.status == 124 && Date().timeIntervalSince(start) < 5, "commands: a timeout ends the command's children too")
+        let long = OutputCollector()
+        for _ in 0..<60 { long.append(Data(repeating: 65, count: 1 << 20)) }
+        long.append(Data("the end".utf8))
+        check(long.text.utf8.count < 34 << 20 && long.text.hasSuffix("the end"), "commands: endless output keeps its start and end, not all of it")
+
+        // Git: a rename that is already staged can be committed.
+        let repo = folder("repo")
+        func git(_ a: String...) { _ = try? Workspace.run("/usr/bin/git", ["-C", repo.path, "-c", "user.name=t", "-c", "user.email=t@example.com"] + a, timeout: 20) }
+        git("init", "-q"); git("config", "user.name", "t"); git("config", "user.email", "t@example.com")
+        put("a\n", repo.appendingPathComponent("a.txt")); git("add", "."); git("commit", "-qm", "one"); git("mv", "a.txt", "b.txt")
+        do {
+            guard let s = GitWork.state(repo) else { throw CocoaError(.fileNoSuchFile) }
+            _ = try GitWork.commit(s, files: ["a.txt", "b.txt"], message: "two")
+            check(GitWork.state(repo)?.files.isEmpty == true, "git: a staged rename commits")
+        } catch { check(false, "git: a staged rename commits (\(error.localizedDescription))") }
+
+        // The sandbox: hooks can't be changed, not even by swapping the whole .git folder.
+        let profile = Sandbox.Policy(workspace: repo, strict: false, proxyPort: nil, proxyToken: nil)
+        if let c = try? Sandbox.command("cd '\(repo.path)' && mv .git old; echo x > .git/hooks/pre-commit; echo ok > c.txt; git status --short", policy: profile) {
+            _ = try? Workspace.run(c.0, c.1, timeout: 20)
+            check(fm.fileExists(atPath: repo.path + "/.git/config") && !fm.fileExists(atPath: repo.path + "/old")
+                  && !fm.fileExists(atPath: repo.path + "/.git/hooks/pre-commit") && fm.fileExists(atPath: repo.path + "/c.txt"),
+                  "sandbox: git hooks stay as they are, and the project stays writable")
+        } else { check(false, "sandbox: available") }
+
+        // Undo: a file the checkpoint has no copy of (too large) that was renamed goes back to its place.
+        let project = folder("project")
+        put("large", project.appendingPathComponent("movie.bin")); put("v1", project.appendingPathComponent("note.txt"))
+        do {
+            let sid = UUID()
+            let cp = try Checkpoints.take(root: project, session: sid, label: "test")
+            try fm.removeItem(at: cp.filesDir.appendingPathComponent("movie.bin"))
+            try fm.moveItem(at: project.appendingPathComponent("movie.bin"), to: project.appendingPathComponent("renamed.bin"))
+            put("v2", project.appendingPathComponent("note.txt")); put("new", project.appendingPathComponent("new.txt"))
+            try Checkpoints.restore(cp, root: project, session: sid)
+            let names = Set(try fm.contentsOfDirectory(atPath: project.path))
+            check(names == ["movie.bin", "note.txt"] && (try? String(contentsOf: project.appendingPathComponent("note.txt"), encoding: .utf8)) == "v1",
+                  "undo: a renamed file without a saved copy is moved back, not trashed (\(names.sorted()))")
+        } catch { check(false, "undo: a renamed file without a saved copy is moved back (\(error.localizedDescription))") }
+
+        // Project memory: no files from outside through a link, and a note never replaces a file it can't decode.
+        let outside = folder("outside"), linked = folder("linked"), latin = folder("latin")
+        put("private words", outside.appendingPathComponent("secret.md"))
+        try? fm.createSymbolicLink(at: linked.appendingPathComponent("ASTERAL.md"), withDestinationURL: outside.appendingPathComponent("secret.md"))
+        ProjectMemory.userFileOverride = base.appendingPathComponent("none.md")
+        defer { ProjectMemory.userFileOverride = nil }
+        check(ProjectMemory.initial(linked)?.section.contains("private words") != true, "memory: a link to a file outside the project isn't read")
+        let old = Data([0x63, 0x61, 0x66, 0xE9, 0x0A]) // "café" in Latin-1
+        try? old.write(to: latin.appendingPathComponent("ASTERAL.md"))
+        _ = try? ProjectMemory.remember("use tabs", root: latin)
+        check((try? Data(contentsOf: latin.appendingPathComponent("ASTERAL.md"))) == old + Data("- use tabs\n".utf8), "memory: a note is added to the file as it is")
+        let doc = MainActor.assumeIsolated { EditorDocument(url: latin.appendingPathComponent("ASTERAL.md")) }
+        check(MainActor.assumeIsolated { doc.error != nil && !doc.save() }, "editor: a file that isn't UTF-8 can't be saved over")
+        let edited = base.appendingPathComponent("edited.txt")
+        put("one", edited)
+        MainActor.assumeIsolated {
+            let d = EditorDocument(url: edited)
+            d.text = "mine"
+            try? "theirs, later".write(to: edited, atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: edited.path)
+            check(!d.save() && d.conflict && (try? String(contentsOf: edited, encoding: .utf8)) == "theirs, later" && d.save(overwrite: true)
+                  && (try? String(contentsOf: edited, encoding: .utf8)) == "mine", "editor: a file that changed on disk is only replaced when asked")
+        }
+    }
+
     static func run() -> Never {
         // Containment: every folder macOS frameworks write to points inside the Asteral folder.
         do {
-            let root = CodePaths.root.path
+            let root = CodePaths.root.resolvingSymlinksInPath().path
             let fm = FileManager.default
             // (macOS's temp folder can't be redirected; what lands there is removed when the app exits.)
             let dirs = [ProcessInfo.processInfo.environment["TMPDIR"] ?? "", NSHomeDirectory(), fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].path,
                         fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].path, fm.urls(for: .libraryDirectory, in: .userDomainMask)[0].path]
-            check(Containment.isContained && dirs.allSatisfy { $0.hasPrefix(root) },
+            check(Containment.isContained && dirs.allSatisfy { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path.hasPrefix(root) },
                   "containment: temp, home, caches, application support and preferences resolve inside the Asteral folder")
         }
         // Preview address bar: addresses load, anything else searches Google.
@@ -76,7 +156,7 @@ enum CodeSelfTest {
         let ws = Workspace(root: URL(fileURLWithPath: "/tmp/proj"))
         check(Permission.check(tool: "edit_file", args: ["path": "a.swift"], mode: .plan, workspace: ws, sessionAllows: [], verifyCommands: []) != .allow,
               "permission: plan mode blocks edits")
-        check(Permission.check(tool: "edit_file", args: ["path": "/etc/hosts"], mode: .acceptEdits, workspace: ws, sessionAllows: [], verifyCommands: []) == .ask(reason: "Writes outside the project"),
+        check(Permission.check(tool: "edit_file", args: ["path": "/etc/hosts"], mode: .acceptEdits, workspace: ws, sessionAllows: [], verifyCommands: []) == .askOnce(reason: "Writes outside the project folder (a backup is kept)"),
               "permission: writes outside the project always ask")
 
         // Highlighting and diffs.
@@ -332,6 +412,7 @@ enum CodeSelfTest {
               "artifact sheet: = followed by words is a description, a formula is not")
         check(SheetAI.extract("Here it is:\n```\n=SUM(D2:D6)\n```") == "=SUM(D2:D6)" && SheetAI.extract("`=ROUND(B2*C2, 1)`.") == "=ROUND(B2*C2, 1)"
               && SheetAI.extract("I can't do that") == nil, "artifact sheet: the formula is read out of Nova's reply")
+        safety()
         print(failures == 0 ? "All checks passed." : "\(failures) check(s) failed.")
         exit(failures == 0 ? 0 : 1)
     }

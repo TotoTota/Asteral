@@ -115,7 +115,10 @@ final class QuickEntry: ObservableObject {
         p.makeKeyAndOrderFront(nil)
     }
 
-    func close() { panel?.orderOut(nil) }
+    func close() {
+        Dictation.active?.cancel() // the microphone never stays on behind a closed panel
+        panel?.orderOut(nil)
+    }
 
     func submit() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -27,7 +27,12 @@ if [[ ! -x "$CMAKE_DIR/CMake.app/Contents/bin/cmake" ]]; then
   echo "Fetching CMake 4.5.1…"
   curl -L --fail -s -S -o "$ROOT/data/tools/cmake.tar.gz" "$CMAKE_URL"
   echo "$CMAKE_SHA  $ROOT/data/tools/cmake.tar.gz" | shasum -a 256 -c - >/dev/null
-  tar -xzf "$ROOT/data/tools/cmake.tar.gz" -C "$ROOT/data/tools" && rm "$ROOT/data/tools/cmake.tar.gz"
+  # Unpacked aside and moved into place whole, so a stopped install can't leave half of it behind.
+  PART="$ROOT/data/tools/.cmake.partial"
+  rm -rf "$PART" && mkdir -p "$PART"
+  tar -xzf "$ROOT/data/tools/cmake.tar.gz" -C "$PART"
+  rm -rf "$CMAKE_DIR" && mv "$PART/${CMAKE_DIR:t}" "$CMAKE_DIR"
+  rm -rf "$PART" "$ROOT/data/tools/cmake.tar.gz"
 fi
 CMAKE="$CMAKE_DIR/CMake.app/Contents/bin/cmake"
 
@@ -42,6 +47,7 @@ if [[ ! -d "$SRC/.git" ]]; then
   git clone --quiet --filter=blob:none --no-checkout "${REF[@]}" https://github.com/ggml-org/llama.cpp.git "$SRC"
 fi
 cd "$SRC"
+rm -f .git/index.lock # left by a build that was stopped; git refuses to work while it's there
 git cat-file -e "$COMMIT^{commit}" 2>/dev/null || git fetch --quiet origin master
 if [[ $(git rev-parse HEAD 2>/dev/null) != "$COMMIT" ]]; then
   git checkout --quiet --force --detach "$COMMIT"
@@ -52,8 +58,10 @@ git checkout --quiet --force "$COMMIT" -- .
 echo "Building llama-server (pinned ${COMMIT:0:9})…"
 "$CMAKE" -S . -B build-asteral -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON \
   -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF \
-  -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF > "$OUT/build.log" 2>&1
-"$CMAKE" --build build-asteral --config Release -j "$(sysctl -n hw.ncpu)" --target llama-server >> "$OUT/build.log" 2>&1
+  -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF > "$OUT/build.log" 2>&1 \
+  || { tail -30 "$OUT/build.log"; exit 1; }
+"$CMAKE" --build build-asteral --config Release -j "$(sysctl -n hw.ncpu)" --target llama-server >> "$OUT/build.log" 2>&1 \
+  || { tail -30 "$OUT/build.log"; exit 1; }
 cp build-asteral/bin/llama-server "$OUT/llama-server"
 
 # The memory measurer, linked against the same libraries.

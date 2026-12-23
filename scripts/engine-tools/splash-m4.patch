@@ -1,0 +1,408 @@
+diff --git a/runtime/engine/MemoryPlan.hpp b/runtime/engine/MemoryPlan.hpp
+index 974f703..3f2fe9c 100644
+--- a/runtime/engine/MemoryPlan.hpp
++++ b/runtime/engine/MemoryPlan.hpp
+@@ -249,8 +249,9 @@ struct EngineMemoryPolicy {
+     const uint64_t recommended = recommendedWorkingSetBytes > margin
+                                      ? recommendedWorkingSetBytes - margin
+                                      : 0;
++    // Asteral: a maximum the user set may take the whole recommendation.
+     if (maximumMemoryBytes)
+-      return maximumMemoryBytes < recommended ? maximumMemoryBytes : recommended;
++      return maximumMemoryBytes < recommendedWorkingSetBytes ? maximumMemoryBytes : recommendedWorkingSetBytes;
+     const uint64_t floored = physicalMemoryBytes - physicalMemoryBytes / 100 * unwiredFloorPercent;
+     return floored < recommended ? floored : recommended;
+   }
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index 13620bc..d91c6ed 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -25,6 +25,7 @@
+ #include <filesystem>
+ #include <iomanip>
+ #include <limits>
++#include <map>
+ #include <mutex>
+ #include <new>
+ #include <optional>
+@@ -330,6 +331,38 @@ throw MetalBackendError(
+     return library;
+ }
+ 
++// Asteral: kernels compiled at start from source beside the metallib, which macOS caches, a library a kernel and its
++// macros. A pipeline name <function>@<file>[;MACRO=value...] names one.
++id<MTLLibrary> sourceLibrary(id<MTLDevice> device, const std::filesystem::path &folder, std::string_view spec) {
++    static std::mutex mutex;
++    static std::map<std::string, id<MTLLibrary>, std::less<>> libraries;
++    {
++        const std::lock_guard lock(mutex);
++        if (const auto found = libraries.find(spec); found != libraries.end()) return found->second;
++    }
++    std::vector<std::string> parts;
++    std::stringstream text{std::string(spec)};
++    for (std::string part; std::getline(text, part, ';');) parts.push_back(part);
++    const std::string path = (folder / (parts.front() + ".metal")).string();
++    NSError *error = nil;
++    NSString *source = [NSString stringWithContentsOfFile:checkedNSString(path, "kernel source path")
++                                                 encoding:NSUTF8StringEncoding error:&error];
++    if (!source) throw MetalBackendError("unable to read " + path + ": " + errorDescription(error));
++    NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary new];
++    for (size_t part = 1; part < parts.size(); ++part) {
++        const size_t equals = parts[part].find('=');
++        macros[checkedNSString(parts[part].substr(0, equals), "macro")] =
++            checkedNSString(parts[part].substr(equals + 1), "macro value");
++    }
++    MTLCompileOptions *options = [MTLCompileOptions new];
++    options.languageVersion = MTLLanguageVersion4_0;
++    options.preprocessorMacros = macros;
++    id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
++    if (!library) throw MetalBackendError("unable to compile " + path + ": " + errorDescription(error));
++    const std::lock_guard lock(mutex);
++    return libraries.emplace(std::string(spec), library).first->second;
++}
++
+ // The pipeline of function `name` of `source` at these function constants,
+ // and with `stagedExpertTiles` (an instrumented backend's,
+ // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
+@@ -1568,6 +1601,13 @@ void resolvePipelines(std::span<PreparedDispatch> dispatches) {
+     // Creates the pipelines of `keys`, none of them cached, together
+     // (kPipelinesCreatedAtOnce), and caches each one created; then throws the
+     // first failure.
++    // Asteral: a name with an @ is a kernel's of sourceLibrary.
++    id<MTLLibrary> libraryOf(std::string_view name) const {
++        const size_t at = name.find('@');
++        return at == std::string_view::npos ? library : sourceLibrary(device, sourceFolder, name.substr(at + 1));
++    }
++    static std::string_view functionOf(std::string_view name) { return name.substr(0, name.find('@')); }
++    std::filesystem::path sourceFolder;
+     void createPipelines(std::span<const PipelineKeyView> keys) {
+         struct Creation {
+             __strong id<MTLComputePipelineState> pipeline = nil;
+@@ -1590,7 +1630,7 @@ void createPipelines(std::span<const PipelineKeyView> keys) {
+                 @autoreleasepool {
+                     const auto started = AwakeClock::now();
+                     try {
+-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
++                        created[index].pipeline = createPipeline(device, libraryOf(requested[index].name), functionOf(requested[index].name),
+                                                                  requested[index].constants, staged);
+                     } catch (...) {
+                         created[index].failure = std::current_exception();
+@@ -2681,6 +2721,7 @@ void settleTail() {
+                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
+ 
+         impl_->library = loadLibrary(impl_->device, metallibPath);
++        impl_->sourceFolder = std::filesystem::path(metallibPath).parent_path();
+         impl_->hostStepLibraryPath =
+             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
+         // Ending residency dispatches a kernel built here, so no pipeline or
+diff --git a/runtime/metal/kernels/asteral/chain.metal b/runtime/metal/kernels/asteral/chain.metal
+new file mode 100644
+index 0000000..b0c705a
+--- /dev/null
++++ b/runtime/metal/kernels/asteral/chain.metal
+@@ -0,0 +1,198 @@
++// Asteral: the register tile for GPUs whose matrix operations run on the ALUs (Apple9: M3, M4). It takes the
++// register tile's operands (kernels/decode/linear_gguf_sgmatrix.metal: the Table16 table, the image's planes, the
++// split partials and counters) and grid, but applies each weight's scale (and min) as it decodes it, once however
++// many rows share it. Every row is then one 8x8x8 MMA chain in fp32 over its whole K partition: no
++// epilogue, sum or seed per 16 or 32 inputs, which is what the register tile's time went to in the formats of
++// 16-input scales. Weights and activations enter as the fp32 values of what the image and the bf16 rows hold.
++//
++// Compiled at start, a library a kernel: ASTERAL_FORMAT its format type, ASTERAL_LANES its table tiles.
++#pragma clang fp reassociate(off)
++#include "metal/abi/Gguf.h"
++#include "metal/kernels/common/gguf_segments.h"
++#include "metal/kernels/common/gguf_sgmatrix.h"
++#include "metal/kernels/common/gguf_tile.h"
++#include "metal/kernels/common/quant_formats.h"
++#include "metal/kernels/common/sgmatrix.h"
++#include "metal/kernels/common/split_reduce.h"
++
++#define ASTERAL_FORMAT_NAME(F, f) typedef F asteral_format_##f;
++QUANT_FORMATS(ASTERAL_FORMAT_NAME)
++#undef ASTERAL_FORMAT_NAME
++
++namespace asteral_chain {
++
++template <class F> struct Shape {
++  enum : uint {
++    CG = F::Group == 16 ? 2 : 1,                         // coefficients per 32 inputs
++    HasMin = F::Kind == QuantLinear && F::Zero == 0,
++    UnitGroups = F::MetaGroups == 1 ? 1 : F::MetaGroups,  // 32-input groups per meta unit
++  };
++};
++template <class F> using Coef = metal::conditional_t<Shape<F>::HasMin != 0, float2, float>;
++constant constexpr uint NC = GGUF_REGISTER_COLUMNS, SG = GGUF_REGISTER_THREADS / 32;
++
++// The coefficients of 32-input group g of a column: one, or one per 16 inputs.
++template <class F> inline QuantCoef coefs_of(typename F::Meta meta, typename F::Chunk chunk0, uint g) {
++  if constexpr (F::ScaleInChunk) return F::coef(meta, chunk0);
++  else return F::coef(meta, ushort(g % F::MetaGroups));
++}
++template <class F> inline Coef<F> pack(QuantCoef k, uint h) {
++  if constexpr (Shape<F>::HasMin) return float2(h ? k.s.y : k.s.x, h ? k.m.y : k.m.x);
++  else return h ? k.s.y : k.s.x;
++}
++// The weights of pair f of a chunk.
++template <class F> inline float2 weight(typename F::Chunk ch, uint f, Coef<F> k, threadgroup const half2 *lut) {
++  if constexpr (F::Kind == QuantLinear) {
++    const half2 code = half2(as_type<ushort2>(uint(F::codes(ch)[f])));
++    if constexpr (Shape<F>::HasMin) return fma(float2(code), float2(k.x), float2(k.y));
++    else return float2(code - half(F::Zero)) * k;
++  } else if constexpr (F::Kind == QuantCodebook) {
++    return float2(lut[(F::indices(ch) >> (8 * f)) & 0xFFu]) * k;
++  } else if constexpr (F::Kind == QuantInt8) {
++    const uint2 v = F::values(ch);
++    return float2(as_type<char2>(ushort((f < 2 ? v.x : v.y) >> (16 * (f & 1))))) * k;
++  } else {
++    const uint2 g = F::grid(ch);
++    const uchar4 m = as_type<uchar4>(f < 2 ? g.x : g.y);
++    const uint s = F::signs(ch) >> (2 * f);
++    // The sign bits go straight onto the magnitudes, small integers.
++    const ushort2 sign = ushort2(ushort(s << 15), ushort((s << 14) & 0x8000u));
++    const half2 v = half2(m[2 * (f & 1)], m[2 * (f & 1) + 1]);
++    return float2(as_type<half2>(as_type<ushort2>(v) ^ sign)) * k;
++  }
++}
++
++template <class F, uint L>
++inline void decode(device const bfloat *table, device uchar *w0, device uchar *w1, device uchar *meta,
++                   device bfloat *out, device coherent(device) float *partials, device atomic_uint *counters,
++                   device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
++                   uint lane, threadgroup const half2 *lut, threadgroup Coef<F> *coefs, threadgroup uint *arrival) {
++  typedef Shape<F> S;
++  constexpr uint U = 8;   // 32-input groups a coefficient unit
++  const uint K = p.input_size, groups = K / 32, splits = p.splits;
++  // Partitions of whole 256 inputs, or of the register tile's fewest where K does not hold them.
++  const uint unitGroups = groups % (U * splits) == 0 ? U : 2, units = groups / unitGroups;
++  const uint g0 = tg.y * units / splits * unitGroups, g1 = (tg.y + 1) * units / splits * unitGroups;
++  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
++  const uint fm = l.fm, fn = l.fn, c = fn / 2;
++  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * NC, plane_tile = base / QUANT_TILE_ROWS,
++             plane_row = base % QUANT_TILE_ROWS;
++  threadgroup Coef<F> *cu = coefs + sg * NC * U * S::CG;
++  const ulong tile = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
++  const uint metaUnits = groups / F::MetaGroups;
++  device uchar *m0 = meta + (ulong(plane_tile) * metaUnits * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
++
++  float2 acc[L][2];
++#pragma unroll
++  for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
++  typename F::Chunk cur[2], nxt[2];
++  const auto load = [&](uint g, thread typename F::Chunk (&ch)[2]) __attribute__((always_inline)) {
++#pragma unroll
++    for (uint nf = 0; nf < 2; ++nf) {
++      const ulong at = tile + ulong(g) * QUANT_TILE_ROWS + nf * 8 + fm;
++      ch[nf] = F::loadChunk(w0 + at * F::P0, w1 + at * F::P1, c);
++    }
++  };
++  load(g0, cur);
++  for (uint gu = g0; gu < g1; gu += U) {
++    const uint count = min(U, g1 - gu);
++    // The unit's NC x U groups' coefficients, four a lane.
++#pragma unroll
++    for (uint i = 0; i < NC * U / 32; ++i) {
++      const uint e = lane + 32 * i, column = e % NC, g = gu + e / NC;
++      if (e / NC >= count) break;
++      const typename F::Meta mt = F::loadMeta(m0 + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + column) * F::MetaBytes);
++      typename F::Chunk ch{};
++      if constexpr (F::ScaleInChunk) {
++        const ulong at = tile + ulong(g) * QUANT_TILE_ROWS + column;
++        ch = F::loadChunk(w0 + at * F::P0, w1 + at * F::P1, 0);
++      }
++      const QuantCoef k = coefs_of<F>(mt, ch, g);
++#pragma unroll
++      for (uint h = 0; h < S::CG; ++h) cu[(e / NC * S::CG + h) * NC + column] = pack<F>(k, h);
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++#pragma unroll
++    for (uint i = 0; i < U; ++i) {
++      if (i >= count) break;
++      const uint g = gu + i;
++      if (g + 1 < g1) load(g + 1, nxt);
++      float2 a[2][4];
++#pragma unroll
++      for (uint nf = 0; nf < 2; ++nf)
++#pragma unroll
++        for (uint f = 0; f < 4; ++f)
++          a[nf][f] = weight<F>(cur[nf], f, cu[(i * S::CG + f * S::CG / 4) * NC + nf * 8 + fm], lut);
++      // The group's fragments of the table: spans of 64 inputs of eight rows, their quads by (q, k', m / 2).
++#pragma unroll
++      for (uint r = 0; r < L; ++r) {
++        device const vec<bfloat, 8> *xt = reinterpret_cast<device const vec<bfloat, 8> *>(table) +
++                                          ulong(r) * K + ulong(g / 2) * (GGUF_TABLE16_SPAN_VALUES / 8);
++        const vec<bfloat, 8> bq = xt[(8 * (g & 1) + fm) * 4 + c];
++        const ushort4 b0 = as_type<ushort4>(bq.lo), b1 = as_type<ushort4>(bq.hi);
++        const float2 b[4] = {as_type<float2>(ushort4(0, b0.x, 0, b0.y)), as_type<float2>(ushort4(0, b0.z, 0, b0.w)),
++                             as_type<float2>(ushort4(0, b1.x, 0, b1.y)), as_type<float2>(ushort4(0, b1.z, 0, b1.w))};
++#pragma unroll
++        for (uint nf = 0; nf < 2; ++nf)
++#pragma unroll
++          for (uint f = 0; f < 4; ++f) sgmatrix::mma_acc<float>(acc[r][nf], a[nf][f], b[f]);
++      }
++      cur[0] = nxt[0], cur[1] = nxt[1];
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  if (splits > 1) {
++    const uint stride = p.out_stride;
++    device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
++#pragma unroll
++    for (uint r = 0; r < L; ++r)
++#pragma unroll
++      for (uint nf = 0; nf < 2; ++nf) {
++        device coherent(device) float *slot =
++            partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
++        slot[0] = acc[r][nf].x;
++        slot[stride] = acc[r][nf].y;
++      }
++    if (!split_arrive_last(counter, splits, tid, arrival)) return;
++#pragma unroll
++    for (uint r = 0; r < L; ++r)
++#pragma unroll
++      for (uint nf = 0; nf < 2; ++nf)
++        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
++          device coherent(device) float *slot =
++              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
++          return float2(slot[0], slot[stride]);
++        });
++    split_release(counter, tid);
++  }
++#pragma unroll
++  for (uint r = 0; r < L; ++r)
++#pragma unroll
++    for (uint nf = 0; nf < 2; ++nf) {
++      const uint column = p.out_offset + base + nf * 8 + fm;
++#pragma unroll
++      for (uint i = 0; i < 2; ++i) {
++        const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
++        gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
++      }
++    }
++}
++} // namespace asteral_chain
++
++constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
++kernel void asteral_chain_decode(
++    device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],
++    device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],
++    device bfloat *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],
++    device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],
++    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  typedef ASTERAL_FORMAT F;
++  threadgroup half2 lut[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];
++  threadgroup asteral_chain::Coef<F> coefs[asteral_chain::SG * asteral_chain::NC * 8 * asteral_chain::Shape<F>::CG];
++  threadgroup uint arrival;
++  quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
++  asteral_chain::decode<F, ASTERAL_LANES>(table, w0, w1, meta, out, partials, counters, aux, p, kDecodeEpilogue, tg, tid,
++                                          sg, lane, lut, coefs, &arrival);
++}
+diff --git a/runtime/ops/KernelSelection.cpp b/runtime/ops/KernelSelection.cpp
+index 718ff04..182f68d 100644
+--- a/runtime/ops/KernelSelection.cpp
++++ b/runtime/ops/KernelSelection.cpp
+@@ -6,6 +6,8 @@
+ #include "metal/abi/Trellis.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <string_view>
+ #include <array>
+ #include <cmath>
+ #include <variant>
+@@ -239,9 +241,12 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
+   const bool gateUp = w.epilogue == LinearEpilogue::GateUp,
+              onePass = gateUp && unit.oneFormat && unit.decodeInt8Takes && cores >= p.onePassFromCores &&
+                        w.rows <= kMaximumPairRows;
++  // ASTERAL_STAGED=off, for timings on a later family's GPU: no staged tile, which would run on its accelerators.
++  static const bool alone = std::getenv("ASTERAL_STAGED") != nullptr;
++  const bool chains = (unit.chains || alone) && calibration.matmulLanes == MatmulLanes::Pairs && tiles <= 4;
+   if (unit.registerTakes &&
+-      registers(p.decodeRegister, unit.formatClass, tiles, (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS},
+-                cores))
++      (chains || registers(p.decodeRegister, unit.formatClass, tiles,
++                           (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS}, cores)))
+     return {.tile = LinearTile::GgufRegister,
+             .splits = splitsFor(p.registerSplits, n, k, w.rows, unit.weightBits16, cores).splits};
+   LinearConfig config = staged(p, n, k, w.rows, unit.weightBits16, cores, onePass ? Passes::Either : Passes::Two);
+@@ -363,6 +368,18 @@ bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
+   return k % GGUF_ROTATION_BLOCK == 0 && splits && (k / 32) % (splits * kQuantFormats[GGUF_FMT_PQ20].meta_groups) == 0;
+ }
+ 
++// Asteral: 19968 x 6656 at 8 rows on a 20-core GPU, without its neural accelerators, against the register tile: Q3_K
++// 0.45 ms for 0.74, Q2_K 0.41 for 0.70, IQ2_S 0.49 for 0.81, IQ2_XS 0.50 for 0.82, IQ1_M 0.51 for 0.79.
++// ASTERAL_KERNELS=off keeps Splash's kernels.
++bool chainFormat(uint32_t formatId) noexcept {
++  static const bool off = [] {
++    const char *value = std::getenv("ASTERAL_KERNELS");
++    return value && std::string_view(value) == "off";
++  }();
++  return !off && (formatId == GGUF_FMT_Q3K || formatId == GGUF_FMT_Q2K || formatId == GGUF_FMT_IQ2S ||
++                  formatId == GGUF_FMT_IQ2XS || formatId == GGUF_FMT_IQ1M);
++}
++
+ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept {
+   UnitFormats unit;
+   FormatClassifier classes;
+@@ -376,6 +393,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
+       if (s.isFloat()) continue;
+       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
+       classes.add(s.formatId);
++      unit.chains |= chainFormat(s.formatId);
+       unit.lightDecode &= lightDecode(s.formatId);
+       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
+       prefillInt8 &= quant_prefill_int8_format(s.formatId);
+diff --git a/runtime/ops/KernelSelection.hpp b/runtime/ops/KernelSelection.hpp
+index 0290ceb..08b9ae2 100644
+--- a/runtime/ops/KernelSelection.hpp
++++ b/runtime/ops/KernelSelection.hpp
+@@ -16,6 +16,10 @@ namespace splash::ops {
+ 
+ // What selection reads of the quantized segments of a weight unit: one
+ // projection or a gate/up pair's two.
++// Asteral: whether the chain kernel (metal/kernels/asteral/chain.metal), where the register tile runs on Apple9, takes
++// a tensor of this format in its place: the formats it runs in less time.
++[[nodiscard]] bool chainFormat(uint32_t formatId) noexcept;
++
+ struct UnitFormats final {
+   FormatClass formatClass = FormatClass::FourBitsOrMore;
+   // Every quantized segment's weights decode for next to nothing (lightDecode).
+@@ -46,6 +50,8 @@ struct UnitFormats final {
+   // Projection::keepDecodeMatrix. Shape-only scratch planning already
+   // covers both tiles past the first matrix group (decodeConfigurations).
+   bool keepDecodeMatrix = false;
++  // Asteral: a quantized segment of a format of the chain kernel (chainFormat).
++  bool chains = false;
+   bool operator==(const UnitFormats &) const = default;
+ };
+ // The formats of the projections of a plan (a gate/up plan's up and gate).
+diff --git a/runtime/ops/LinearGguf.cpp b/runtime/ops/LinearGguf.cpp
+index ef6ce4b..3ebe11f 100644
+--- a/runtime/ops/LinearGguf.cpp
++++ b/runtime/ops/LinearGguf.cpp
+@@ -750,7 +750,11 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
+   const auto [partials, counters] = splitScratch(b, config.splits);
+   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
+   // tensors run each tensor's own fp32 dispatch.
+-  if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
++  // Asteral: a tensor of a chain kernel's format runs that, a dispatch a tensor.
++  const auto chains = [&](const QuantizedSegment &s) {
++    return calibration_.matmulLanes == MatmulLanes::Pairs && !s.isFloat() && chainFormat(s.formatId);
++  };
++  if (std::ranges::none_of(segments, chains) && segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
+     SegmentOrder order;
+     for (const QuantizedSegment &s : segments) order.push_back(&s);
+     metal::BufferList bindings{b.scratch.input, b.scratch.sums};
+@@ -763,7 +767,9 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
+   }
+   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
+                           const metal::MetalBuffer &aux) {
+-    graph.add(std::string("gguf_decode_sg_") + s.name() + suffix,
++    graph.add(chains(s) ? std::string("asteral_chain_decode@chain;ASTERAL_FORMAT=asteral_format_") + s.name() +
++                           ";ASTERAL_LANES=" + std::to_string(lanes)
++                     : std::string("gguf_decode_sg_") + s.name() + suffix,
+               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
+               GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
+               {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});

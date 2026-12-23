@@ -33,7 +33,7 @@ enum PPTXExport {
         let fm = FileManager.default
         let stagingRoot = CodePaths.data.appendingPathComponent("exports-tmp", isDirectory: true)
         let stage = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? fm.removeItem(at: stagingRoot) }
+        defer { try? fm.removeItem(at: stage) } // only its own: another export may be running
         let scale = emuPerPx(kind)
         let size = frames[0].size
         let cx = Int((size.width * scale).rounded()), cy = Int((size.height * scale).rounded())
@@ -89,9 +89,7 @@ enum PPTXExport {
             put("ppt/slides/_rels/slide\(i + 1).xml.rels", rels([("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"), ("rId2", "image", "../media/slide\(i + 1).png")]))
         }
 
-        try? fm.removeItem(at: dest)
-        let r = try? Workspace.run("/usr/bin/zip", ["-X", "-D", "-r", "-q", dest.path, "[Content_Types].xml", "_rels", "docProps", "ppt"], cwd: stage, timeout: 120)
-        return r?.status == 0 && fm.fileExists(atPath: dest.path)
+        return (try? DocumentWriter.zip(stage, items: ["[Content_Types].xml", "_rels", "docProps", "ppt"], to: dest)) != nil
     }
 
     // MARK: Slide XML

@@ -36,6 +36,8 @@ public struct ModelBrand: Identifiable, Equatable, Sendable {
                    file: "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", gigabytes: 13, more: false, autoEffort: false),
         ModelBrand(id: "qwen4loop", name: "Tale", version: "4 Deep", tagline: "Tale with three passes: slower, deeper", model: "Looped Qwen4-35B-A3B",
                    file: "Qwen 4/looped-qwen4-loop.gguf", gigabytes: 39, more: true, autoEffort: true),
+        ModelBrand(id: "glimmerIQ2", name: "Novel", version: "1.5 Light", tagline: "Novel in smaller weights: less memory, a little less accurate", model: "Muse Glimmer 1.5",
+                   file: "Muse Glimmer 1.5/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf", gigabytes: 16, more: true, autoEffort: false),
     ]
 
     /// The brand for one of Asteral's model ids; an unknown id (an old setting) is Qwen 4, as in Asteral.

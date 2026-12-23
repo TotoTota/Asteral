@@ -10,6 +10,9 @@ enum Snapshot {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         MainActor.assumeIsolated {
+            if let i = args.firstIndex(of: "--gpu-limit"), i + 1 < args.count, let gb = Double(args[i + 1]) {
+                Hardware.pretendGPULimit = UInt64(gb * MemoryPlanner.gib)
+            }
             let state = AppState()
             let dark = args.contains("--dark")
             RAMCard.startWithApps = args.contains("--apps")
@@ -37,6 +40,13 @@ enum Snapshot {
                 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 host.layoutSubtreeIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(page == .launch ? 7 : 1.2))
+                // --model <id>: switch to it with the page already drawn, as a click would; the setting is put back.
+                let saved = state.settings.modelChoice
+                if let i = args.firstIndex(of: "--model"), i + 1 < args.count, let other = ModelChoice(rawValue: args[i + 1]) {
+                    state.settings.modelChoice = other
+                    RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+                }
+                defer { if state.settings.modelChoice != saved { state.settings.modelChoice = saved } }
                 host.layoutSubtreeIfNeeded()
                 guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
                 host.cacheDisplay(in: host.bounds, to: rep)

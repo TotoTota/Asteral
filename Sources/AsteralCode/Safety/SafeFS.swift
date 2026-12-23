@@ -137,7 +137,12 @@ enum SafeFS {
         if (st.st_mode & S_IFMT) == S_IFDIR { throw Failure(message: "\(url.lastPathComponent) is a folder.") }
         if (st.st_mode & S_IFMT) != S_IFREG { throw Failure(message: "\(url.lastPathComponent) isn't a regular file.") }
         let h = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        let data = (try? h.read(upToCount: maxBytes)) ?? Data()
+        // Never a part of the file: an edit of it would drop the rest.
+        guard st.st_size <= maxBytes else {
+            throw Failure(message: "\(url.lastPathComponent) is too large (\(st.st_size >> 20) MB; the limit is \(maxBytes >> 20) MB). Use a command to work with it.")
+        }
+        let data: Data
+        do { data = try h.read(upToCount: maxBytes) ?? Data() } catch { throw Failure(message: "Can't read \(url.lastPathComponent): \(error.localizedDescription)") }
         return ReadInfo(data: data, canonical: real, links: Int(st.st_nlink))
     }
 
@@ -166,10 +171,14 @@ enum SafeFS {
             existed = true
             mode = st.st_mode & 0o7777
             let ofd = openat(dir, t.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            if ofd >= 0 {
-                old = (try? FileHandle(fileDescriptor: ofd, closeOnDealloc: false).readToEnd()) ?? Data()
-                backup = try? saveBackup(fd: ofd, data: old, rel: t.rel, session: session)
-                close(ofd)
+            // No copy, no overwrite: Undo and the Changes tab depend on it.
+            guard ofd >= 0 else { throw Failure(message: "Can't read \(t.rel) to keep a copy of it (\(String(cString: strerror(errno)))), so it wasn't changed.") }
+            defer { close(ofd) }
+            do {
+                old = try FileHandle(fileDescriptor: ofd, closeOnDealloc: false).readToEnd() ?? Data()
+                backup = try saveBackup(fd: ofd, data: old, rel: t.rel, session: session)
+            } catch {
+                throw Failure(message: "Couldn't keep a copy of \(t.rel) (\(error.localizedDescription)), so it wasn't changed.")
             }
         }
         let tmp = ".\(t.name.prefix(80)).asteral-\(UUID().uuidString.prefix(8)).tmp"

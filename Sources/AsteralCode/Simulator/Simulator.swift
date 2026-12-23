@@ -389,7 +389,7 @@ final class SimulatorModel: ObservableObject {
         buildLog = []
         buildErrors = []
         defer { busy = nil }
-        let derived = Self.buildRoot.appendingPathComponent(String(container.path.hashValue.magnitude, radix: 36), isDirectory: true)
+        let derived = Self.buildRoot.appendingPathComponent(String(Journal.sha(Data(container.path.utf8)).prefix(16)), isDirectory: true)
         let flag = container.pathExtension == "xcworkspace" ? "-workspace" : "-project"
         let args = ["xcodebuild", flag, container.path, "-scheme", scheme, "-configuration", "Debug", "-sdk", "iphonesimulator",
                     "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived.path, "build"]
@@ -432,7 +432,7 @@ final class SimulatorModel: ObservableObject {
         p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let text = String(decoding: h.availableData, as: UTF8.self)
-            guard !text.isEmpty else { return }
+            guard !text.isEmpty else { h.readabilityHandler = nil; return } // ended: without this the handler spins
             let lines = text.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("Filtering the log data") }
             Task { @MainActor in
                 guard let self else { return }

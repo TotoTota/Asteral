@@ -81,7 +81,21 @@ enum Sandbox {
         var deniedWrites = SafetyStore.protectedWrite() + p.extraReadOnly
         // An existing repo's hooks and config run later in the user's own git, outside any sandbox.
         let git = real(p.workspace) + "/.git"
-        if FileManager.default.fileExists(atPath: git + "/config") { deniedWrites += [git + "/hooks", git + "/config"] }
+        var isFolder: ObjCBool = false
+        if FileManager.default.fileExists(atPath: git + "/config") {
+            deniedWrites += [git + "/hooks", git + "/config"]
+        } else if FileManager.default.fileExists(atPath: git, isDirectory: &isFolder), !isFolder.boolValue {
+            deniedWrites.append(git) // a worktree's or submodule's pointer to its real git folder
+        }
+        // The folders above a protected path can't be renamed or removed either: swapping `.git` for a copy with
+        // other hooks would get around the rule above.
+        let root = real(p.workspace)
+        var pinned = Set<String>()
+        for d in deniedWrites where SafetyStore.within(d, root) {
+            var up = (d as NSString).deletingLastPathComponent
+            while up.count > root.count, SafetyStore.within(up, root) { pinned.insert(up); up = (up as NSString).deletingLastPathComponent }
+        }
+        let keepInPlace = pinned.isEmpty ? "" : "(deny file-write-unlink \(pinned.sorted().map { "(literal \"\(esc($0))\")" }.joined(separator: " ")))"
         let reads: String
         if p.strict {
             let toolchains = [".nvm", ".volta", ".bun", ".cargo", ".rustup", ".pyenv", ".local/bin", ".local/share/uv", ".local/share/mise",
@@ -110,6 +124,7 @@ enum Sandbox {
           (require-all (subpath "\(p.readOnly ? esc(real(home(p.workspace))) : ws)") \(notList(deniedWrites)))
           (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper") (literal "/dev/ptmx")
           (regex #"^/dev/fd/") (regex #"^/dev/ttys"))
+        \(keepInPlace)
         \(network)
         (allow network-inbound (local ip "localhost:*"))
         (allow network-bind (local ip "localhost:*"))
@@ -119,11 +134,12 @@ enum Sandbox {
 
     /// MCP stdio servers: they need the internet and their own home, so the network is open, but writes are limited
     /// to the server's home, the MCP caches and the project, and credential stores stay unreadable.
-    static func mcpProfile(home: URL, cache: URL, project: URL?) -> String {
+    /// `readable`: protected files this server needs (Asteral's own Figma server and its token).
+    static func mcpProfile(home: URL, cache: URL, project: URL?, readable: [String] = []) -> String {
         let writable = [real(home), real(cache)] + (project.map { [real($0)] } ?? [])
         return """
         \(base)
-        (allow file-read* (require-all (subpath "/") \(notList(SafetyStore.protectedRead().filter { !SafetyStore.within(real(home), $0) }))))
+        (allow file-read* (require-all (subpath "/") \(notList(SafetyStore.protectedRead().filter { !SafetyStore.within(real(home), $0) && !readable.contains($0) }))))
         (allow file-write*
           (require-all (require-any \(writable.map { "(subpath \"\(esc($0))\")" }.joined(separator: " "))) \(notList(SafetyStore.protectedWrite().filter { !SafetyStore.within(real(home), $0) && !SafetyStore.within(real(cache), $0) })))
           (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/fd/"))

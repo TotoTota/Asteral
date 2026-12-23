@@ -116,7 +116,10 @@ enum GitWork {
         guard !text.isEmpty else { throw Failure(message: "Write a message first.") }
         guard !files.isEmpty else { throw Failure(message: "Choose at least one file.") }
         let at = try place(s)
-        try write(s.main, at + ["--literal-pathspecs", "add", "-A", "--"] + files)
+        // `add` refuses a path that is gone from both the disk and the index (a deletion or rename that is already
+        // staged); `commit --only` records deletions by itself.
+        let present = files.filter { (try? FileManager.default.attributesOfItem(atPath: s.top + "/" + $0)) != nil }
+        if !present.isEmpty { try write(s.main, at + ["--literal-pathspecs", "add", "-A", "--"] + present) }
         try write(s.main, at + ["--literal-pathspecs", "commit", "-m", text, "--only", "--"] + files, timeout: 600)
         return line(URL(fileURLWithPath: s.top), ["rev-parse", "--short", "HEAD"]) ?? ""
     }

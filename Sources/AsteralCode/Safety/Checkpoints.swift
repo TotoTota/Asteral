@@ -320,26 +320,47 @@ enum Checkpoints {
             return (result.0, result.1, pre)
         } catch {
             Journal.shared.log("restore.failed", session: session, ["target": cp.id, "error": error.localizedDescription])
-            if let pre {
-                _ = try? apply(pre, root: root, session: session)
+            guard let pre else { throw Failure(message: "Undo failed: \(error.localizedDescription)") }
+            do {
+                _ = try apply(pre, root: root, session: session)
                 Journal.shared.log("restore.rollback", session: session, ["to": pre.id])
+            } catch let second {
+                // The intent stays, so the next launch offers to finish the undo or go back.
+                Journal.shared.log("restore.rollback.failed", session: session, ["to": pre.id, "error": second.localizedDescription])
+                throw Failure(message: "Undo failed partway and couldn't be rolled back: \(error.localizedDescription) Nothing is lost: the files are in Asteral's checkpoint and trash. Fix the cause (a full or read-only disk, for example), then restart Asteral Code to finish the undo or go back.")
             }
-            if !nested { try? FileManager.default.removeItem(at: intentURL) }
+            try? FileManager.default.removeItem(at: intentURL)
             throw Failure(message: "Undo failed and was rolled back: \(error.localizedDescription)")
         }
     }
 
     private static func apply(_ cp: ProjectCheckpoint, root: URL, session: UUID) throws -> (Int, Int) {
         guard let want = loadManifest(cp) else { throw Failure(message: "The checkpoint's manifest is missing.") }
-        let (have, _, _) = manifest(root)
+        var (have, _, _) = manifest(root)
         let base = SafetyStore.canonical(root.path)
         var trashed = 0, restored = 0
+        // 0. A file the checkpoint has no copy of (too large) that was only renamed or moved goes back to its place:
+        //    otherwise step 1 would put the only copy in the trash and nothing could bring it back.
+        let lost = want.filter { $0.value.kind == 0 && have[$0.key] == nil && !FileManager.default.fileExists(atPath: cp.filesDir.appendingPathComponent($0.key).path) }
+        if !lost.isEmpty {
+            var byIno: [UInt64: String] = [:]
+            for (rel, h) in have where h.kind == 0 && want[rel] == nil { byIno[h.ino] = rel }
+            for (rel, e) in lost {
+                guard let from = byIno[e.ino], let h = have[from] else { continue }
+                func target(_ r: String) -> SafeFS.Target { SafeFS.Target(root: base, components: r.split(separator: "/").map(String.init)) }
+                do { try SafeFS.move(target(from), to: target(rel), session: session) } catch { continue }
+                have[from] = nil; have[rel] = h; byIno[e.ino] = nil
+                restored += 1
+            }
+        }
         // 1. Anything that didn't exist then, or is a different kind now, goes to the trash (shallowest first, so a
         //    trashed folder takes its children with it). This also removes symlinks planted on the way.
         var gone = Set<String>()
         for rel in have.keys.sorted(by: { $0.split(separator: "/").count < $1.split(separator: "/").count }) {
             if gone.contains(where: { rel.hasPrefix($0 + "/") }) { continue }
             let w = want[rel], h = have[rel]!
+            // A checkpoint that stopped at its file limit doesn't know every file, so an unknown one may be old: it stays.
+            if w == nil, cp.truncated { continue }
             if w == nil || w!.kind != h.kind || (h.kind == 2 && w!.link != h.link) {
                 try SafeFS.trash(SafeFS.Target(root: base, components: rel.split(separator: "/").map(String.init)), session: session)
                 gone.insert(rel); trashed += 1

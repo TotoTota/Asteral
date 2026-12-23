@@ -1,5 +1,9 @@
 #!/bin/zsh
-# Builds Asteral.app and Asteral Code.app into ./dist (release build, icons, ad-hoc signatures).
+# Builds Asteral.app and Asteral Code.app into ./dist (release build, icons, signatures).
+# For your own Mac the signatures are ad-hoc. To give the apps to other people, sign them with an Apple Developer ID
+# and have Apple notarize them, or macOS refuses to open them:
+#   ASTERAL_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)"   the certificate in your keychain
+#   ASTERAL_NOTARY_PROFILE=name     saved once with: xcrun notarytool store-credentials name
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Keep every build byproduct inside this folder: SwiftPM writes to ~/.swiftpm and ~/Library otherwise,
@@ -47,23 +51,43 @@ for d in "${SWIFTPM_DIRS[@]}"; do
   if [[ -z "${PREEXISTING[$d]:-}" && -d "$d" && -z "$(find "$d" -type f)" ]]; then rm -r "$d"; fi
 done
 
+SIGN_ID=${ASTERAL_SIGN_IDENTITY:-}
+[[ -n "${ASTERAL_NOTARY_PROFILE:-}" && -z "$SIGN_ID" ]] && { echo "ASTERAL_NOTARY_PROFILE needs ASTERAL_SIGN_IDENTITY: Apple only notarizes apps signed with a Developer ID."; exit 1; }
+# Each commit gets its own build number, so macOS and the user can tell two builds of a version apart.
+BUILD_NUMBER=$(git rev-list --count HEAD 2>/dev/null || echo 1)
+sign() { # app [entitlements]
+  if [[ -z "$SIGN_ID" ]]; then codesign --force --sign - "$1"; return; fi
+  local EXTRA=()
+  [[ -n "${2:-}" ]] && EXTRA=(--entitlements "$2")
+  # The keychain is in the real home.
+  HOME="$REAL_HOME" codesign --force --options runtime --timestamp "${EXTRA[@]}" --sign "$SIGN_ID" "$1"
+}
+notarize() { # app
+  [[ -n "${ASTERAL_NOTARY_PROFILE:-}" ]] || return 0
+  local ZIP=".build/notarize-${1:t:r}.zip"
+  ditto -c -k --keepParent "$1" "$ZIP"
+  HOME="$REAL_HOME" xcrun notarytool submit "$ZIP" --keychain-profile "$ASTERAL_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$1"
+  rm -f "$ZIP"
+}
+
 bundle() { # name executable plist icon-variant
   local APP="dist/$1.app"
   rm -rf "$APP"
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
   cp ".build/release/$2" "$APP/Contents/MacOS/$2"
   cp "$3" "$APP/Contents/Info.plist"
+  plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Contents/Info.plist"
   local ICONSET=".build/icons/$4/AppIcon.iconset"
   rm -rf "$ICONSET"
   swift -module-cache-path "$CLANG_MODULE_CACHE_PATH" scripts/make-icon.swift "$ICONSET" "$4"
   iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-  codesign --force --sign - "$APP"
   echo "Built $APP"
 }
 bundle "Asteral" Asteral Resources/Info.plist app
 bundle "Asteral Code" AsteralCode Resources/AsteralCode-Info.plist code
 # The apps carry the scripts they run, so a copy of just the two apps can still set everything up
-# (each script works on the Asteral folder the app passes in ASTERAL_ROOT). Signed again with them inside.
+# (each script works on the Asteral folder the app passes in ASTERAL_ROOT). Signed last, with them inside.
 cp scripts/build-llama-inkling.sh "dist/Asteral.app/Contents/Resources/build-llama-inkling.sh"
 cp scripts/engine-tools/asteral-measure.cpp "dist/Asteral.app/Contents/Resources/asteral-measure.cpp"
 cp scripts/engine-tools/inkling-indexed-bias.patch "dist/Asteral.app/Contents/Resources/inkling-indexed-bias.patch"
@@ -71,9 +95,15 @@ cp scripts/build-llama-qwen4.sh "dist/Asteral.app/Contents/Resources/build-llama
 cp scripts/engine-tools/qwen4exp-loop.patch "dist/Asteral.app/Contents/Resources/qwen4exp-loop.patch"
 cp scripts/build-llama-glimmer.sh "dist/Asteral.app/Contents/Resources/build-llama-glimmer.sh"
 cp scripts/install-splash.sh "dist/Asteral.app/Contents/Resources/install-splash.sh"
+cp scripts/build-splash.sh "dist/Asteral.app/Contents/Resources/build-splash.sh"
+cp scripts/engine-tools/splash-m4.patch "dist/Asteral.app/Contents/Resources/splash-m4.patch"
 cp scripts/engine-tools/gguf-embedding-q8.py "dist/Asteral.app/Contents/Resources/gguf-embedding-q8.py"
-codesign --force --sign - "dist/Asteral.app"
+sign "dist/Asteral.app"
 cp scripts/install-video-tools.sh "dist/Asteral Code.app/Contents/Resources/install-video-tools.sh"
 cp scripts/install-safeagents.sh "dist/Asteral Code.app/Contents/Resources/install-safeagents.sh"
 cp scripts/safeagents/asteral_rules.py "dist/Asteral Code.app/Contents/Resources/asteral_rules.py"
-codesign --force --sign - "dist/Asteral Code.app"
+sign "dist/Asteral Code.app" Resources/AsteralCode.entitlements
+for APP in "dist/Asteral.app" "dist/Asteral Code.app"; do
+  codesign --verify --strict "$APP"
+  notarize "$APP"
+done

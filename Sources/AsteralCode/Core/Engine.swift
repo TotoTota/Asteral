@@ -84,7 +84,7 @@ final class EngineConnection: ObservableObject {
         if name != modelName { modelName = name }
     }
 
-    /// Switches the model Asteral serves ("inkling", "qwen4", "qwen4loop" or "glimmer"). With Asteral open it restarts its engine on it;
+    /// Switches the model Asteral serves ("inkling", "qwen4", "qwen4loop", "glimmer" or "glimmerIQ2"). With Asteral open it restarts its engine on it;
     /// otherwise the choice goes into Asteral's settings for its next start.
     func switchModel(to model: String) async {
         switchingTo = model

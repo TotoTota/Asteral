@@ -194,11 +194,11 @@ final class AppState: ObservableObject {
     func engineKind(for choice: EngineChoice) -> EngineKind {
         let kind = choice.resolve(for: Catalog.model)
         guard choice == .auto, kind == .splash, Catalog.model.splash?.streams == false else { return kind }
-        return MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budgetBytes(.splash), vision: settings.vision,
+        return MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budgetBytes, vision: settings.vision,
                                          autoContext: settings.autoContext) == nil ? .llama : .splash
     }
 
-    var budgetBytes: Double { budgetBytes(engineKind) }
+    var budgetBytes: Double { min(settings.memoryCeilingGB * MemoryPlanner.gib, Double(hardware.gpuBudgetBytes)) }
 
     /// Image input as the engine will run it: Splash starts without it when the model only fits without it under the
     /// GPU limit macOS sets. The setting itself isn't changed.
@@ -214,11 +214,6 @@ final class AppState: ObservableObject {
         return "Image input is off on Splash here: with it \(Catalog.displayName) needs \(MemoryPlanner.formatGiB(need)) of GPU memory, and macOS leaves Splash \(MemoryPlanner.formatGiB(budgetBytes)). To read images, set the engine to llama.cpp (slower) or raise the GPU limit."
     }
 
-    private func budgetBytes(_ kind: EngineKind) -> Double {
-        let gpu = Double(hardware.gpuBudgetBytes)
-        return min(settings.memoryCeilingGB * MemoryPlanner.gib, kind == .splash ? SplashEngine.budget(gpuLimit: gpu) : gpu)
-    }
-
     var plan: MemoryPlan {
         if let m = measuredPlan, measuredSignature == measureSignature { return m }
         return MemoryPlanner.plan(engine: engineKind, context: settings.contextTokens, budgetBytes: budgetBytes, vision: visionOn)
@@ -231,7 +226,7 @@ final class AppState: ObservableObject {
 
     /// What a measurement depends on.
     private var measureSignature: String {
-        "\(settings.modelChoice.rawValue)|\(engineKind.rawValue)|\(settings.contextTokens)|\(budgetBytes)|\(settings.vision)|\(settings.draftDecoding)|\(settings.kvDiskCache)|\(settings.streamExperts)"
+        "\(settings.modelChoice.rawValue)|\(engineKind.rawValue)|\(settings.contextTokens)|\(budgetBytes)|\(settings.vision)|\(settings.draftDecoding)|\(settings.kvDiskCache)|\(settings.streamExperts)|\(settings.visionOnCPU)"
     }
 
     /// The launch options for a context and batch size (shared by the start and the measurer).
@@ -242,7 +237,14 @@ final class AppState: ObservableObject {
             memoryCeilingGB: min(settings.memoryCeilingGB, Double(hardware.gpuBudgetBytes) / MemoryPlanner.gib),
             effort: settings.effort, vision: visionOn, keepWarm: settings.keepWarm,
             kvFolder: settings.kvDiskCache ? KVStore.folder(kind) : nil, kvCapGB: settings.kvCacheCapGB,
-            ubatch: ubatch, streamedLayers: streamedLayers, draft: draft)
+            ubatch: ubatch, streamedLayers: streamedLayers, draft: draft, visionOnCPU: settings.visionOnCPU)
+    }
+
+    /// How Splash starts now (`MemoryPlanner.splashStart`) and the budget: the ceiling, macOS's GPU limit or what the Mac
+    /// has beyond macOS's share and Splash's own RAM, whichever is lowest.
+    private func splashStartNow() -> (start: (plan: MemoryPlan, vision: Bool)?, budget: Double) {
+        let budget = max(0, min(budgetBytes, MemoryPlanner.roomNow(availableBytes: MemoryPlanner.plannedAvailableBytes) - MemoryPlanner.splashHostBytes))
+        return (MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budget, vision: visionOn, autoContext: settings.autoContext), budget)
     }
 
     /// Batch sizes the measurer tries, largest first: the compute buffer grows with the batch, so a smaller one can
@@ -464,6 +466,11 @@ final class AppState: ObservableObject {
             return "Not enough memory free right now. \(name) needs \(need) plus \(MemoryPlanner.formatGiB(MemoryPlanner.startHeadroomBytes)) of headroom, and \(MemoryPlanner.formatGiB(available)) is available (macOS and the apps you're using hold the rest). Close apps to free \(MemoryPlanner.formatGiB(max(0.1 * MemoryPlanner.gib, short))) more, or \(lower), and start again."
         }
     }
+    /// A file is on its way, so it can be paused and resumed (building, copying and measuring only stop).
+    var isDownloading: Bool {
+        if case .transfer(_, _, let total, _) = activity { return total > 0 }
+        return false
+    }
     var isBusy: Bool {
         if case .starting = phase { return true }
         return activity != .idle
@@ -474,7 +481,7 @@ final class AppState: ObservableObject {
     }
 
     private var launchSignature: String {
-        "\(settings.modelChoice.rawValue)|\(engineKind.rawValue)|\(settings.contextTokens)|\(settings.memoryCeilingGB)|\(settings.vision)|\(settings.keepWarm)|\(settings.draftDecoding)|\(settings.streamExperts)|\(settings.autoContext)"
+        "\(settings.modelChoice.rawValue)|\(engineKind.rawValue)|\(settings.contextTokens)|\(settings.memoryCeilingGB)|\(settings.vision)|\(settings.keepWarm)|\(settings.draftDecoding)|\(settings.streamExperts)|\(settings.autoContext)|\(settings.m4Layout)|\(settings.visionOnCPU)"
     }
 
     var needsRestart: Bool { isReady && runningSignature != nil && runningSignature != launchSignature }
@@ -517,12 +524,23 @@ final class AppState: ObservableObject {
 
     // MARK: Gateway
 
-    func startGateway() {
+    func startGateway() { startGateway(retry: true) }
+
+    private func startGateway(retry: Bool) {
+        let port = settings.gatewayPort
         do {
-            try gateway.start(port: settings.gatewayPort, lan: settings.lanAccess)
+            guard port != settings.enginePort else { throw CocoaError(.coderInvalidValue, userInfo: [NSLocalizedDescriptionKey: "the engine uses it too. Choose two different ports."]) }
+            try gateway.start(port: port, lan: settings.lanAccess) { [weak self] error in
+                Task { @MainActor in
+                    guard let self, self.settings.gatewayPort == port else { return }
+                    // The port may only just have been let go (Apply network changes, or a relaunch): try once more.
+                    if retry { try? await Task.sleep(nanoseconds: 1_000_000_000); self.startGateway(retry: false); return }
+                    self.gatewayError = "Asteral can't be reached: port \(port) is busy (\(error.localizedDescription)). Choose another one in Settings, or close the app that uses it."
+                }
+            }
             gatewayError = nil
         } catch {
-            gatewayError = "Port \(settings.gatewayPort) is busy: \(error.localizedDescription)"
+            gatewayError = "Asteral can't use port \(port): \(error.localizedDescription)"
         }
     }
 
@@ -615,6 +633,9 @@ final class AppState: ObservableObject {
             for extra in Catalog.model.llamaFiles {
                 try await verifyIfNeeded(Paths.modelFile(extra.file), sha: extra.file.sha256, label: "Verifying \(extra.label.lowercased())")
             }
+            if let draft = Catalog.activeLlamaDraft {
+                try await verifyIfNeeded(Paths.llamaDraftFile(draft), sha: draft.sha256, label: "Verifying \(Catalog.model.draftLabel)")
+            }
             if let loop = Catalog.model.llamaLoop {
                 try await verifyIfNeeded(Paths.modelFile(loop), sha: loop.sha256, label: "Verifying loop file")
             }
@@ -632,8 +653,9 @@ final class AppState: ObservableObject {
             }
         }
         if kind == .splash, Catalog.model.splash?.converted != nil {
-            activity = .transfer(label: "Preparing the model for Splash", received: 0, total: 0, rate: 0)
-            try await SplashEngine.convert(Catalog.model)
+            let copy = splashStartNow().start?.plan.m4Copy
+            activity = .transfer(label: copy == nil ? "Preparing the model for Splash" : "Preparing the model for this Mac's GPU (once, a few minutes)", received: 0, total: 0, rate: 0)
+            try await SplashEngine.convert(Catalog.model, m4: copy)
         }
         downloader = nil
         activity = .idle
@@ -665,7 +687,8 @@ final class AppState: ObservableObject {
                 try await prepare(kind)
             } catch {
                 activity = .idle
-                if case Downloader.Failure.cancelled = error { notice = "Download paused. Ignite again to resume." }
+                if case Downloader.Failure.cancelled = error { notice = "Download paused. Start the engine again to resume." }
+                else if error is CancellationError { notice = "Stopped. Start the engine again to continue." }
                 else { phase = .failed(error.localizedDescription) }
                 return
             }
@@ -716,10 +739,9 @@ final class AppState: ObservableObject {
                 launchPlan = m
             } else if kind == .splash {
                 // Splash sizes its own memory within --max-memory, streaming the experts and the n-gram table
-                // through what its floors leave. Its budget is the ceiling, macOS's GPU limit or what the
-                // Mac has beyond macOS's share and Splash's own RAM, whichever is lowest.
-                let budget = max(0, min(budgetBytes, MemoryPlanner.roomNow(availableBytes: MemoryPlanner.plannedAvailableBytes) - MemoryPlanner.splashHostBytes))
-                guard let start = MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budget, vision: visionOn, autoContext: settings.autoContext) else {
+                // through what its floors leave.
+                let (planned, budget) = splashStartNow()
+                guard let start = planned else {
                     let p = MemoryPlanner.splashPlan(context: settings.autoContext ? 16_384 : settings.contextTokens, budgetBytes: budget, vision: false)
                     let need = "\(Catalog.displayName) needs \(MemoryPlanner.formatGiB(p.usedBytes)) on Splash with \(MemoryPlanner.formatTokens(p.contextTokens)) of context"
                     notice = need + ", and it can use \(MemoryPlanner.formatGiB(budget)) on this Mac. Lower the context, or set the engine to llama.cpp, which needs less."
@@ -728,16 +750,23 @@ final class AppState: ObservableObject {
                 context = start.plan.contextTokens
                 launchPlan = start.plan
                 launchVision = start.vision
+                // The plan can name another copy than the one just prepared (Vision or the context changed meanwhile).
+                do { try await SplashEngine.convert(Catalog.model, m4: start.plan.m4Copy) } catch {
+                    if Task.isCancelled { notice = "Stopped. Start the engine again to continue." } else { phase = .failed(error.localizedDescription) }
+                    return
+                }
             } else {
                 // Without the measurer (it is built with the engine): the formula's plan, checked above.
                 context = settings.contextTokens
                 launchPlan = MemoryPlanner.plan(engine: kind, context: context, budgetBytes: budgetBytes, vision: settings.vision)
             }
+            guard !Task.isCancelled else { notice = "Stopped. Start the engine again to continue."; return }
             var options = launchOptions(kind: kind, context: context, ubatch: launchPlan.ubatch,
                                         streamedLayers: launchPlan.streamedLayers, draft: !launchPlan.draftDropped)
             if kind == .splash {
                 options.memoryCeilingGB = launchPlan.budgetBytes / MemoryPlanner.gib
                 options.kvFormat = launchPlan.kvFormat
+                options.m4Copy = launchPlan.m4Copy
             }
             options.vision = launchVision
             if context < settings.contextTokens {
@@ -817,8 +846,11 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Stops a download, an engine build, a model copy or a measurement, whichever is under way.
     func cancelPreparation() {
+        if igniteTask == nil { cancelImageInstall() }
         downloader?.cancel()
+        igniteTask?.cancel()
     }
 
     func rest() {
@@ -838,7 +870,7 @@ final class AppState: ObservableObject {
     func switchModel(_ raw: String) {
         guard let choice = ModelChoice(rawValue: raw), choice != settings.modelChoice else { return }
         settings.modelChoice = choice
-        if engine.isRunning || phase == .ready { restart() }
+        if engine.isRunning || phase == .ready || igniteTask != nil { restart() }
     }
 
     func restart() {
@@ -846,6 +878,12 @@ final class AppState: ObservableObject {
         gateway.link = nil
         Task {
             if let link, let kv { await kv.saveNow(link: link) }
+            engine.stopNow()
+            // A start still under way (loading, downloading, building) was for the old settings: end it first, or the
+            // new start would be ignored.
+            downloader?.cancel()
+            igniteTask?.cancel()
+            await igniteTask?.value
             engine.stopNow()
             phase = .stopped
             ignite()
@@ -902,13 +940,14 @@ final class AppState: ObservableObject {
     // MARK: Images
 
     /// Pauses the text model, draws the image with Qwen-Image-2.1-Turbo, and brings the text model back.
-    /// llama.cpp is stopped (its conversation's KV saved to disk) and restarted.
+    /// The engine is stopped (llama.cpp's conversation saved to disk first; Splash keeps its own there) and restarted:
+    /// the two models together don't fit in memory.
     func makeImage(_ r: ImageRequest) async throws -> ImageResult {
         let started = Date()
-        let kind = gateway.link?.kind ?? runningEngine
+        let paused = engine.isRunning
         imageWork = "Pausing \(Catalog.displayName)…"
         defer { imageWork = nil }
-        if kind == .llama, engine.isRunning {
+        if paused {
             // Save the conversation's KV first; it's restored from disk when text generation resumes.
             if let link = gateway.link, let kv = gateway.kv { await kv.saveNow(link: link) }
             gateway.link = nil
@@ -920,12 +959,12 @@ final class AppState: ObservableObject {
             output = try await ImageEngine.generate(ImageEngine.Job(prompt: r.prompt, width: r.width, height: r.height, seed: r.seed,
                                                                         initImage: r.initImage, mask: r.mask, strength: r.strength))
         } catch {
-            if kind == .llama { await resumeLlama() }
+            if paused { await resumeText() }
             throw error
         }
-        if kind == .llama {
+        if paused {
             imageWork = "Reloading \(Catalog.displayName)…"
-            await resumeLlama()
+            await resumeText()
         }
         let result = ImageResult(png: output.png, width: output.width, height: output.height, seed: output.seed,
                                  seconds: output.seconds, pausedSeconds: Date().timeIntervalSince(started))
@@ -934,11 +973,12 @@ final class AppState: ObservableObject {
         return result
     }
 
-    private func resumeLlama() async {
+    private func resumeText() async {
         phase = .stopped
         ignite()
         let deadline = Date().addingTimeInterval(300)
-        while phase != .ready && Date() < deadline {
+        // It ends early when the engine can't start (the notice says why).
+        while phase != .ready, igniteTask != nil, Date() < deadline {
             if case .failed = phase { return }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
@@ -1061,6 +1101,8 @@ extension AppState {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        // The dream takes llama.cpp's slot: save the conversation in it, so the next message brings it back from disk.
+        if let kv = gateway.kv { await kv.saveNow(link: link); kv.engineStarted() }
         do {
             let (data, _) = try await URLSession.shared.data(for: req)
             let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -1087,6 +1129,6 @@ enum LearningLog {
     static func learned(before: Int, after: Int) {
         let line = "[learning] dream: \(before) → \(after) preferences\n"
         let url = Paths.logs.appendingPathComponent("engine.log")
-        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        if let h = try? FileHandle(forWritingTo: url) { _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)); try? h.close() }
     }
 }

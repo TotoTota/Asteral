@@ -67,7 +67,7 @@ final class Shell: @unchecked Sendable {
                 p.standardError = pipe
                 p.standardInput = FileHandle.nullDevice
                 let collector = OutputCollector()
-                pipe.fileHandleForReading.readabilityHandler = { h in collector.append(h.availableData) }
+                collector.read(pipe)
                 do { try p.run() } catch {
                     continuation.resume(returning: Result(exitCode: 127, output: error.localizedDescription, timedOut: false))
                     return
@@ -77,13 +77,13 @@ final class Shell: @unchecked Sendable {
                 while p.isRunning && Date() < deadline { usleep(25_000) }
                 let timedOut = p.isRunning
                 if timedOut {
-                    p.interrupt(); usleep(500_000)
-                    if p.isRunning { p.terminate(); usleep(300_000) }
-                    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                    // The whole group: npm, compilers and test runners the command started end with it.
+                    Workspace.stopTree(p, SIGINT); usleep(500_000)
+                    Workspace.stopTree(p, SIGTERM); usleep(300_000)
+                    Workspace.stopTree(p, SIGKILL)
                 }
                 while p.isRunning { usleep(10_000) }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                collector.append(pipe.fileHandleForReading.readDataToEndOfFile())
+                collector.settle()
                 lock.lock(); current = nil; lock.unlock()
                 var text = collector.text
                 if let r = text.range(of: marker, options: .backwards) {
@@ -99,7 +99,14 @@ final class Shell: @unchecked Sendable {
 
     func cancel() {
         lock.lock(); let p = current; lock.unlock()
-        p?.interrupt()
+        guard let p else { return }
+        Workspace.stopTree(p, SIGINT)
+        // Something that ignores ⌃C still stops.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            guard p.isRunning else { return }
+            Workspace.stopTree(p, SIGTERM)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if p.isRunning { Workspace.stopTree(p, SIGKILL) } }
+        }
     }
 
     static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }

@@ -194,27 +194,85 @@ struct Workspace {
         p.standardError = pipe
         p.standardInput = FileHandle.nullDevice
         let collector = OutputCollector()
-        pipe.fileHandleForReading.readabilityHandler = { h in collector.append(h.availableData) }
+        collector.read(pipe)
         try p.run()
         let deadline = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < deadline { usleep(20_000) }
         var timedOut = false
-        if p.isRunning { timedOut = true; p.terminate(); usleep(300_000); if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
+        if p.isRunning { timedOut = true; stopTree(p, SIGTERM); usleep(300_000); stopTree(p, SIGKILL) }
         // Poll instead of waitUntilExit(): that spins the run loop and can re-enter SwiftUI on the main thread.
         while p.isRunning { usleep(10_000) }
-        pipe.fileHandleForReading.readabilityHandler = nil
-        collector.append(pipe.fileHandleForReading.readDataToEndOfFile())
+        collector.settle()
         var text = collector.text
         if timedOut { text += "\n[timed out after \(Int(timeout)) s]" }
         return Output(status: timedOut ? 124 : p.terminationStatus, text: text)
     }
 }
 
+extension Workspace {
+    /// Signals a process and everything it started. Foundation gives each process its own group, which its children
+    /// share, so a script's servers and compilers end with it.
+    static func stopTree(_ p: Process, _ signal: Int32) {
+        let pid = p.processIdentifier
+        guard pid > 1 else { return }
+        if killpg(pid, signal) != 0, p.isRunning { kill(pid, signal) }
+    }
+}
+
+/// Collects a process's output, keeping the first 16 MB and the last 8 MB, so a command that never stops printing
+/// can't use up the Mac's memory.
 final class OutputCollector: @unchecked Sendable {
     private let lock = NSLock()
-    private var data = Data()
-    func append(_ d: Data) { lock.lock(); data.append(d); lock.unlock() }
-    var text: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
+    private var head = Data(), tail = Data()
+    private var dropped = 0
+    private var last = Date()
+    private var ended = false, closed = false
+    private static let headLimit = 16 << 20, tailLimit = 8 << 20
+
+    func append(_ d: Data) {
+        guard !d.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        last = Date()
+        guard !closed else { return }
+        let room = Self.headLimit - head.count
+        if room > 0 { head.append(d.prefix(room)) }
+        if d.count > max(room, 0) { tail.append(d.dropFirst(max(room, 0))) }
+        if tail.count > Self.tailLimit * 2 {
+            dropped += tail.count - Self.tailLimit
+            tail = Data(tail.suffix(Self.tailLimit))
+        }
+    }
+
+    var text: String {
+        lock.lock(); defer { lock.unlock() }
+        if dropped == 0 { return String(decoding: head + tail, as: UTF8.self) }
+        return String(decoding: head, as: UTF8.self) + "\n[… \(dropped >> 20) MB of output left out …]\n" + String(decoding: tail, as: UTF8.self)
+    }
+
+    /// Reads the pipe until every process holding it has closed it.
+    func read(_ pipe: Pipe) {
+        pipe.fileHandleForReading.readabilityHandler = { [self] h in
+            let d = h.availableData
+            guard d.isEmpty else { append(d); return }
+            // The capture keeps the pipe open for a process left running in the background; it ends here.
+            pipe.fileHandleForReading.readabilityHandler = nil
+            lock.lock(); ended = true; lock.unlock()
+        }
+    }
+
+    /// After the process ended: waits for the rest of its output. A server it left in the background keeps the pipe
+    /// open, so half a second without output is the end too; what it prints later is read and dropped.
+    func settle() {
+        let start = Date()
+        while true {
+            lock.lock()
+            let done = ended || Date().timeIntervalSince(max(last, start)) > 0.5 || Date().timeIntervalSince(start) > 5
+            if done { closed = true }
+            lock.unlock()
+            if done { return }
+            usleep(5_000)
+        }
+    }
 }
 
 extension String {

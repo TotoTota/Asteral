@@ -14,6 +14,16 @@ final class InlineEditor: ObservableObject {
     let original: String
     private var task: Task<Void, Never>?
 
+    /// Where the original lines are now: in place, or at the one other spot that has them.
+    func currentRange(in text: String) -> NSRange? {
+        let ns = text as NSString
+        if NSMaxRange(range) <= ns.length, ns.substring(with: range) == original { return range }
+        guard !original.isEmpty else { return nil }
+        let first = ns.range(of: original)
+        guard first.location != NSNotFound, ns.range(of: original, options: .backwards) == first else { return nil }
+        return first
+    }
+
     init(range: NSRange, original: String) {
         self.range = range
         self.original = original

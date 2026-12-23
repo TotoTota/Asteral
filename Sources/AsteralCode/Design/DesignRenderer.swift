@@ -46,6 +46,8 @@ final class DesignRenderer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         Task { @MainActor in self.loaded?.resume(); self.loaded = nil }
     }
 
+    private var loads = 0
+
     /// Loads the design at a viewport size; `fragment` selects runtime modes (capture=N).
     func load(_ design: DesignProject, width: CGFloat, height: CGFloat, fragment: String? = nil) async {
         resize(width, height)
@@ -55,11 +57,18 @@ final class DesignRenderer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         guard let url = URL(string: s) else { return }
         // Linked CSS/JS would otherwise come from WebKit's memory cache and miss the agent's latest edits.
         await webView.configuration.websiteDataStore.removeData(ofTypes: [WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeDiskCache], modifiedSince: .distantPast)
+        loads += 1
+        let this = loads
+        loaded?.resume() // a load this one replaces
+        loaded = nil
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             loaded = c
             webView.loadFileURL(url, allowingReadAccessTo: design.folder)
             // Never hang on a page that doesn't finish.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.loaded?.resume(); self?.loaded = nil }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self, self.loads == this else { return } // an old load's timer must not end a newer one
+                self.loaded?.resume(); self.loaded = nil
+            }
         }
         try? await Task.sleep(nanoseconds: 350_000_000) // fonts, layout, first animation frame
     }
@@ -345,16 +354,18 @@ final class DesignRenderer: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// The design folder as a zip (without Asteral's working files).
     static func zip(_ design: DesignProject, to dest: URL) -> Bool {
         let stagingRoot = CodePaths.data.appendingPathComponent("exports-tmp", isDirectory: true)
-        let staging = CodePaths.dir(stagingRoot.appendingPathComponent("\(design.id.uuidString)/\(design.title.safeFileName)", isDirectory: true))
+        let own = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let staging = CodePaths.dir(own.appendingPathComponent(design.title.safeFileName, isDirectory: true))
         let fm = FileManager.default
         for name in (try? fm.contentsOfDirectory(atPath: design.folder.path)) ?? [] where !name.hasPrefix(".") && name != "design.json" {
             try? fm.removeItem(at: staging.appendingPathComponent(name))
             try? fm.copyItem(at: design.folder.appendingPathComponent(name), to: staging.appendingPathComponent(name))
         }
-        try? fm.removeItem(at: dest)
-        let ok = (try? Workspace.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", staging.path, dest.path], timeout: 60))?.status == 0
-        try? fm.removeItem(at: stagingRoot)
-        return ok
+        defer { try? fm.removeItem(at: own) }
+        let tmp = dest.deletingLastPathComponent().appendingPathComponent(".asteral-\(UUID().uuidString.prefix(8)).zip")
+        defer { try? fm.removeItem(at: tmp) }
+        guard (try? Workspace.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", staging.path, tmp.path], timeout: 60))?.status == 0 else { return false }
+        return rename(tmp.path, dest.path) == 0
     }
 }
 

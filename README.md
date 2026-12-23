@@ -60,7 +60,8 @@ open dist/Asteral.app
 3. Open **Asteral Code**, or connect another tool from **Launch**.
 
 **On another Mac:** copy both apps from `dist` into the same folder. Asteral keeps its models and data next to the apps, so
-when you update, replace only the apps and leave the `models` and `data` folders where they are.
+when you update, replace only the apps and leave the `models` and `data` folders where they are. The other Mac needs the Command
+Line Tools too, because the llama.cpp engine is built there on the first start.
 
 ## Models
 
@@ -70,16 +71,17 @@ when you update, replace only the apps and leave the `models` and `data` folders
 | **Tale 4** | [Qwen4-35B-A3B](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | The hardest problems | 39 GB | 15.5 GB |
 | **Verse 2** | [Inkling 2 Mini](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | Everyday tasks | 13 GB | 14.1 GB |
 
-**Tale 4 Deep**, under More models, is an experimental version of Tale that is slower and thinks in three passes.
+**Novel 1.5 Light**, under More models, is Novel in DASLab's smaller IQ2_S weights: 0.8 GB less, a little less accurate and not faster.
+**Tale 4 Deep**, also there, is an experimental version of Tale that is slower and thinks in three passes.
 
 Memory is for text only; reading images needs more. Asteral plans with your memory ceiling and assumes other apps are closed,
 so close big ones first. It never changes macOS's GPU limit on its own.
 
 **Speed.** On an M5 Pro with 48 GB, Novel wrote about 60 tokens per second on Splash and 33 on llama.cpp, and Tale about 60 on
-llama.cpp. An M4 Pro will be slower. [All measurements](docs/ENGINE.md)
+llama.cpp. Verse wrote about 114 on Splash and 34 on llama.cpp. An M4 Pro will be slower. [All measurements](docs/ENGINE.md)
 
-**Engines.** Models run on [llama.cpp](https://github.com/ggml-org/llama.cpp), built from pinned source. Novel can also use
-[Splash](https://github.com/incoai/splash): pick it once in the engine menu on the Overview page and Asteral installs it.
+**Engines.** Models run on [llama.cpp](https://github.com/ggml-org/llama.cpp), built from pinned source. Novel, Verse and Tale
+can also use [Splash](https://github.com/incoai/splash) on macOS 26.4 or later: pick it once in the engine menu on the Overview page and Asteral installs it.
 
 ![Asteral's Overview page, with demo numbers](docs/overview.png)
 
@@ -96,6 +98,9 @@ llama.cpp. An M4 Pro will be slower. [All measurements](docs/ENGINE.md)
 curl http://127.0.0.1:7777/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"asteral","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+Websites open in your browser can't use this address unless you set an API key in Asteral and give it to them. Pages served from your
+own Mac (`localhost`) can.
 
 Asteral also shortens long conversations for you, reuses its cache between requests and picks how hard to think.
 
@@ -114,9 +119,9 @@ No sandbox is perfect. [SECURITY.md](SECURITY.md) explains the guarantees and th
 
 Asteral is an early project, built mainly for one kind of Mac. Expect rough edges:
 
-- The apps are not notarized by Apple.
+- The apps are not notarized by Apple, so macOS blocks a copy that was downloaded. To give them to other people, build them with your
+  own Apple Developer ID: `ASTERAL_SIGN_IDENTITY` and `ASTERAL_NOTARY_PROFILE` are explained at the top of `scripts/build-app.sh`.
 - Splash has been measured on an M5 Pro, not yet on a 24 GB M4 Pro. Tale on Splash is untested.
-- A few self-tests currently fail; they predate the latest changes.
 
 ## Learn more
 
@@ -128,6 +133,10 @@ Asteral is an early project, built mainly for one kind of Mac. Expect rough edge
 
 ```bash
 dist/Asteral.app/Contents/MacOS/Asteral --self-test
+```
+
+```bash
+"dist/Asteral Code.app/Contents/MacOS/AsteralCode" --self-test
 ```
 
 ## License

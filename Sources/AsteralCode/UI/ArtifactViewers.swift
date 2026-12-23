@@ -1759,14 +1759,14 @@ enum ArtifactExport {
 
     static func write(_ src: String, kind: ArtifactKind, format: String, title: String, project: URL, to url: URL) async throws {
         let theme = DocTheme.current()
-        try? FileManager.default.removeItem(at: url)
+        // Each writer replaces an existing file only once the new one is complete.
         switch (kind, format) {
         case (.deck, "pptx"):
             let frames = DeckBuilder.frames(DeckSource.slides(src), theme: theme, base: project, root: project)
             guard !frames.isEmpty, PPTXExport.write(frames, title: title, kind: .slides, to: url) else { throw ArtifactKinds.err("The deck couldn't be written.") }
         case (.deck, "pdf"):
             guard let data = deckPDF(src, theme: theme, project: project) else { throw ArtifactKinds.err("The PDF couldn't be drawn.") }
-            try data.write(to: url)
+            try data.write(to: url, options: .atomic)
         case (.doc, "docx"):
             try DocxBuilder.write(src, theme: theme, to: url)
         case (.doc, "pdf"):
@@ -1777,7 +1777,7 @@ enum ArtifactExport {
             try ((try Board.parse(src)).svg()).write(to: url, atomically: true, encoding: .utf8)
         case (.whiteboard, "png"):
             guard let png = boardPNG(try Board.parse(src)) else { throw ArtifactKinds.err("The image couldn't be drawn.") }
-            try png.write(to: url)
+            try png.write(to: url, options: .atomic)
         case (.sheet, "xlsx"):
             try DocumentWriter.xlsx(SheetBook.withoutCharts(src), theme: theme, to: url)
         case (.sheet, "csv"):

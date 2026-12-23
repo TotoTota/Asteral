@@ -690,7 +690,10 @@ struct Board: Equatable {
             return nil
         }
         func num(_ d: [String: Any], _ keys: [String]) -> Double? {
-            for k in keys { if let n = d[k] as? NSNumber { return n.doubleValue }; if let s = d[k] as? String, let v = Double(s) { return v } }
+            for k in keys {
+                // Positions and sizes a board can have: 1e300 or "nan" from the model would crash the drawing.
+                if let v = (d[k] as? NSNumber)?.doubleValue ?? (d[k] as? String).flatMap(Double.init), v.isFinite { return min(max(v, -1_000_000), 1_000_000) }
+            }
             return nil
         }
         var used = Set<String>()
@@ -1090,6 +1093,8 @@ struct SheetChart: Equatable {
     /// Labels down the first column and one series per other column (named by the header row) when the range has
     /// text there; otherwise every column is a series, labelled by row number.
     func data(_ rows: [[String]]) -> (labels: [String], series: [Series]) {
+        // A range past the sheet ("A1:ZZ999999") is cut to what's there.
+        let to = CellRef(row: max(from.row, min(self.to.row, rows.count - 1)), col: max(from.col, min(self.to.col, (rows.map(\.count).max() ?? 1) - 1)))
         let ev = SheetFormula.Evaluator(rows)
         func raw(_ r: Int, _ c: Int) -> String { r < rows.count && c < rows[r].count ? rows[r][c] : "" }
         func value(_ r: Int, _ c: Int) -> Double? { if case .number(let d) = ev.value(CellRef(row: r, col: c)) { return d }; return nil }

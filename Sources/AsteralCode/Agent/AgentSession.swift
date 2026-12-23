@@ -395,7 +395,11 @@ final class AgentSession: ObservableObject, Identifiable {
         // "# note" remembers a line in the project's ASTERAL.md (not "##" Markdown headings).
         if text.hasPrefix("# "), !text.contains("\n"), images.isEmpty, design == nil, !running {
             let note = String(text.dropFirst(2))
-            let url = ProjectMemory.remember(note, root: workspace.root)
+            let url: URL
+            do { url = try ProjectMemory.remember(note, root: workspace.root) } catch {
+                notice("Couldn't save the note: \(error.localizedDescription)")
+                return
+            }
             record.memoryFiles = Array(Set(record.memoryFiles + [url.path])).sorted()
             // The current prompt stays as it is; the model learns the note with the next message.
             pendingNotes.append("(Note: the user added this to \(url.lastPathComponent), follow it from now on: \(note))")
@@ -1149,17 +1153,20 @@ final class AgentSession: ObservableObject, Identifiable {
     private func applyPatch(_ text: String, idx: Int) async throws -> String {
         let ws = workspace
         let ops = try Patch.parse(text)
-        struct Plan { let url: URL; let target: SafeFS.Target; let old: String; let new: String; let exists: Bool }
+        struct Plan { let url: URL; let target: SafeFS.Target; let old: String; var new: String; let exists: Bool }
         var writes: [Plan] = []
+        // A second section for a file this patch already changes builds on the first one's text.
+        var planned: [String: Int] = [:]
         var deletes: [String] = []
         for op in ops {
             let url = ws.resolve(op.path)
             switch op {
             case .add(let p, let content):
                 let target = try writeTarget(url, raw: p)
-                if FileManager.default.fileExists(atPath: target.path) {
+                if FileManager.default.fileExists(atPath: target.path) || planned[target.path] != nil {
                     throw Patch.Failure(message: "\(ws.relative(url)) already exists: change it with *** Update File. Nothing was changed.")
                 }
+                planned[target.path] = writes.count
                 writes.append(Plan(url: url, target: target, old: "", new: content, exists: false))
             case .delete(let p):
                 guard FileManager.default.fileExists(atPath: url.path) else {
@@ -1168,18 +1175,29 @@ final class AgentSession: ObservableObject, Identifiable {
                 deletes.append(p)
             case .update(let p, let moveTo, let hunks):
                 let target = try writeTarget(url, raw: p)
-                guard let data = try? SafeFS.read(target.url, root: ws.root, insideOnly: false).data, let old = String(data: data, encoding: .utf8) else {
+                if let i = planned[target.path], moveTo == nil {
+                    writes[i].new = try Patch.apply(hunks, to: writes[i].new, path: ws.relative(url))
+                    continue
+                }
+                guard let data = try? SafeFS.read(target.url, root: ws.root, insideOnly: false).data, let disk = String(data: data, encoding: .utf8) else {
                     throw Patch.Failure(message: "\(ws.relative(url)) doesn't exist or isn't UTF-8 text. Nothing was changed.")
                 }
+                let old = planned[target.path].map { writes[$0].new } ?? disk
                 if let stamp = readStamps[url.path], let now = modified(url), now > stamp.addingTimeInterval(0.5) {
                     throw Patch.Failure(message: "\(ws.relative(url)) changed since you read it. Read it again, then retry. Nothing was changed.")
                 }
                 let new = try Patch.apply(hunks, to: old, path: ws.relative(url))
                 if let to = moveTo {
                     let dest = ws.resolve(to)
-                    writes.append(Plan(url: dest, target: try writeTarget(dest, raw: to), old: "", new: new, exists: false))
+                    let destTarget = try writeTarget(dest, raw: to)
+                    if FileManager.default.fileExists(atPath: destTarget.path) || planned[destTarget.path] != nil {
+                        throw Patch.Failure(message: "\(ws.relative(dest)) already exists, so nothing can be moved there. Nothing was changed.")
+                    }
+                    planned[destTarget.path] = writes.count
+                    writes.append(Plan(url: dest, target: destTarget, old: "", new: new, exists: false))
                     deletes.append(p)
                 } else {
+                    planned[target.path] = writes.count
                     writes.append(Plan(url: url, target: target, old: old, new: new, exists: true))
                 }
             }
@@ -3080,9 +3098,12 @@ final class AgentSession: ObservableObject, Identifiable {
             do {
                 let url = URL(fileURLWithPath: path)
                 let t = workspace.isInside(url) ? try SafeFS.target(path, root: workspace.root) : try SafeFS.outsideTarget(url)
-                if existed, let backup, let data = FileManager.default.contents(atPath: backup) {
+                if existed {
+                    guard let backup, let data = FileManager.default.contents(atPath: backup) else {
+                        throw SafeFS.Failure(message: "the saved copy of \(workspace.relative(url)) is gone.")
+                    }
                     try SafeFS.write(data, to: t, session: id, op: "undo")
-                } else if !existed {
+                } else {
                     try SafeFS.trash(t, session: id)
                 }
                 notice("Undid the last change to \(workspace.relative(url)).")

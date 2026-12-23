@@ -1,7 +1,0 @@
-{
-  "title": "Add due dates to a CLI",
-  "category": "Feature",
-  "language": "JavaScript",
-  "timeoutMinutes": 25,
-  "prompt": "Add due dates to the todo CLI.\n\n- `node todo.js add \"Pay rent\" --due 2026-03-01` stores a due date. An invalid date (not YYYY-MM-DD, or not a real day like 2026-02-30) exits with code 1, prints a message starting with `error:` to stderr, and adds nothing.\n- `node todo.js list` sorts open todos by due date, earliest first. Todos without a due date come last. Ties keep the order they were added.\n- `node todo.js list --overdue` shows only open todos due before today. Today is the `TODO_TODAY` environment variable (YYYY-MM-DD) when set, otherwise the system date. A todo due today isn't overdue.\n- Every listed line with a due date ends with ` (due YYYY-MM-DD)`, and overdue ones then also get ` [overdue]`.\n\nKeep the existing behaviour and tests working, and add tests for the new behaviour. No new dependencies."
-}

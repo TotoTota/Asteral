@@ -37,6 +37,8 @@ struct MemoryPlan {
     /// Splash's `--kv-format` for this plan, and what a context token takes in it (nil = the model's usual one).
     var kvFormat: String? = nil
     var kvTokenBytes: Double? = nil
+    /// The copy for M3 and M4 GPUs this plan loads on Splash (nil = the model's usual file).
+    var m4Copy: SplashModel.M4Copy? = nil
     /// The model weights on the GPU (the "weights" slice).
     var weightsBytes: Double { slices.first { $0.id == "weights" }?.bytes ?? 0 }
 
@@ -44,7 +46,7 @@ struct MemoryPlan {
     func withBudget(_ bytes: Double) -> MemoryPlan {
         MemoryPlan(engine: engine, contextTokens: contextTokens, budgetBytes: bytes, slices: slices, ubatch: ubatch,
                    minPerTokenBytes: minPerTokenBytes, hostBytes: hostBytes, mappedBytes: mappedBytes, measured: measured,
-                   streamedLayers: streamedLayers, streamedBytes: streamedBytes, draftDropped: draftDropped, kvFormat: kvFormat, kvTokenBytes: kvTokenBytes)
+                   streamedLayers: streamedLayers, streamedBytes: streamedBytes, draftDropped: draftDropped, kvFormat: kvFormat, kvTokenBytes: kvTokenBytes, m4Copy: m4Copy)
     }
 
     var usedBytes: Double { slices.reduce(0) { $0 + $1.bytes } }
@@ -158,20 +160,26 @@ enum MemoryPlanner {
 
     /// Splash plans its own memory: its floors (resident weights, state, KV, draft, vision) must fit the budget, and
     /// a MoE model's routed experts and n-gram table stream from the SSD through whatever the budget leaves.
-    /// The model's usual KV format is used where it fits, else its smaller one.
+    /// The model's usual KV format is used where it fits, else its smaller one. On an M3 or M4, its fastest copy that
+    /// fits with the usual KV comes first: the smaller KV would cost more accepted draft tokens than the copy gains.
     static func splashPlan(context: Int, budgetBytes: Double, vision: Bool, model: ModelSpec = Catalog.model) -> MemoryPlan {
+        for copy in Catalog.m4Layout ? model.splash?.m4Copies ?? [] : [] {
+            let p = splashPlan(context: context, budgetBytes: budgetBytes, vision: vision, model: model, smallKV: false, m4: copy)
+            if p.fits { return p }
+        }
         let usual = splashPlan(context: context, budgetBytes: budgetBytes, vision: vision, model: model, smallKV: false)
         guard !usual.fits, model.splash?.smallKV != nil else { return usual }
         return splashPlan(context: context, budgetBytes: budgetBytes, vision: vision, model: model, smallKV: true)
     }
 
-    private static func splashPlan(context: Int, budgetBytes: Double, vision: Bool, model: ModelSpec, smallKV: Bool) -> MemoryPlan {
+    private static func splashPlan(context: Int, budgetBytes: Double, vision: Bool, model: ModelSpec, smallKV: Bool,
+                                   m4: SplashModel.M4Copy? = nil) -> MemoryPlan {
         guard let splash = model.splash else {
             return MemoryPlan(engine: .splash, contextTokens: context, budgetBytes: 0, slices: [])
         }
         let kv = smallKV ? splash.smallKV ?? (splash.kvFormat, splash.kvBytesPerToken) : (splash.kvFormat, splash.kvBytesPerToken)
         var slices: [MemoryPlan.Slice] = [
-            .init(id: "weights", label: splash.streams ? "Weights in memory (the rest streams from the SSD)" : "Weights", bytes: splash.residentFloorBytes),
+            .init(id: "weights", label: splash.streams ? "Weights in memory (the rest streams from the SSD)" : "Weights", bytes: m4?.residentBytes ?? splash.residentFloorBytes),
             .init(id: "state", label: "State + arenas", bytes: splash.stateBytes),
             .init(id: "draft", label: "DFlash2 draft", bytes: splash.draftBytes),
         ]
@@ -180,6 +188,7 @@ enum MemoryPlanner {
         var p = MemoryPlan(engine: .splash, contextTokens: context, budgetBytes: budgetBytes, slices: slices, hostBytes: splashHostBytes)
         p.kvFormat = kv.0
         p.kvTokenBytes = kv.1
+        p.m4Copy = m4
         guard splash.streams else { return p }
         let total = Double(model.target.size) + model.llamaFiles.reduce(0) { $0 + Double($1.file.size) }
         p.streamedBytes = max(0, total - max(splash.residentFloorBytes, budgetBytes - p.usedBytes + splash.residentFloorBytes))
@@ -230,9 +239,12 @@ enum MemoryPlanner {
 
     /// The wired limit (MB) that would make `plan` fit with a small margin.
     static func wiredLimitNeeded(_ plan: MemoryPlan) -> Int {
-        // Splash also keeps its own margin (1 GiB) below the limit.
-        Int(((plan.usedBytes + (plan.engine == .splash ? 1.4 : 0.4) * gib) / 1_048_576 / 256).rounded(.up)) * 256
+        Int(((plan.usedBytes + 0.4 * gib) / 1_048_576 / 256).rounded(.up)) * 256
     }
+
+    /// Where memory use stays comfortable: 1 GB (the margin Splash itself keeps) under the limit that applies, macOS's
+    /// GPU limit or the memory ceiling. Only a mark on the memory bar: plans and starts use the whole limit.
+    static func comfortableBytes(limit: Double) -> Double { max(0, limit - gib) }
 
     static func formatTokens(_ tokens: Int) -> String {
         if tokens >= 1024 { return "\(tokens / 1024)K" }

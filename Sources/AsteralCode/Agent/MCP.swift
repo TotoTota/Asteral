@@ -222,7 +222,10 @@ final class MCPClient: @unchecked Sendable {
             guard Sandbox.available else { throw MCPError.transport(Sandbox.Unavailable().errorDescription ?? "No sandbox.") }
             let cache = CodePaths.data.appendingPathComponent("mcp-cache", isDirectory: true)
             p.executableURL = URL(fileURLWithPath: Sandbox.exe)
-            p.arguments = ["-p", Sandbox.mcpProfile(home: home, cache: cache, project: projectRoot), "/bin/zsh", "-c", script]
+            // Asteral's own Figma server reads its token; no other server can.
+            let ownFigma = config.args == ["--figma-mcp"] && Bundle.main.executablePath.map(SafetyStore.canonical) == SafetyStore.canonical(command)
+            p.arguments = ["-p", Sandbox.mcpProfile(home: home, cache: cache, project: projectRoot,
+                                                    readable: ownFigma ? [SafetyStore.canonical(Figma.tokenFile.path)] : []), "/bin/zsh", "-c", script]
         } else {
             p.executableURL = URL(fileURLWithPath: "/bin/zsh")
             p.arguments = ["-c", script]
@@ -256,6 +259,8 @@ final class MCPClient: @unchecked Sendable {
         }
         try p.run()
         process = p
+        // Writing to a server that just exited must fail, not end the app with SIGPIPE.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         stdin = input.fileHandleForWriting
     }
 
@@ -312,12 +317,20 @@ final class MCPClient: @unchecked Sendable {
         if config.url != nil { return try await http(message, expectReply: true, timeout: timeout) ?? [:] }
         return try await withThrowingTaskGroup(of: [String: Any].self) { group in
             group.addTask {
-                try await withCheckedThrowingContinuation { (c: CheckedContinuation<[String: Any], Error>) in
-                    self.lock.lock()
-                    let alive = self.process != nil
-                    if alive { self.waiting[id] = c }
-                    self.lock.unlock()
-                    if alive { self.write(message) } else { c.resume(throwing: MCPError.transport("The server isn't running.")) }
+                // Stop ends the wait too: without this, a stopped turn hung until the server answered.
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (c: CheckedContinuation<[String: Any], Error>) in
+                        self.lock.lock()
+                        let alive = self.process != nil, cancelled = Task.isCancelled
+                        if alive && !cancelled { self.waiting[id] = c }
+                        self.lock.unlock()
+                        if cancelled { c.resume(throwing: CancellationError()) }
+                        else if alive { self.write(message) }
+                        else { c.resume(throwing: MCPError.transport("The server isn't running.")) }
+                    }
+                } onCancel: {
+                    let c = self.lock.withLock { self.waiting.removeValue(forKey: id) }
+                    c?.resume(throwing: CancellationError())
                 }
             }
             group.addTask {

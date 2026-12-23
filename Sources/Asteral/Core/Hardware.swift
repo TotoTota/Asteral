@@ -14,14 +14,20 @@ struct Hardware {
     let metalWorkingSet: UInt64
     /// `iogpu.wired_limit_mb` when the user has raised it (0 = macOS default).
     let wiredLimitMB: Int
+    /// An M3's or M4's GPU: no neural accelerators, and slow at some of the formats models come in (`SplashModel.m4Copies`).
+    let isApple9GPU: Bool
 
     var memoryGiB: Double { Double(memoryBytes) / 1_073_741_824 }
 
     var osString: String { "\(osVersion.majorVersion).\(osVersion.minorVersion)" }
 
 
+    /// Snapshots only (`--gpu-limit <GB>`): draws the pages as on a Mac with this GPU limit.
+    static var pretendGPULimit: UInt64?
+
     /// The GPU budget macOS gives Metal right now.
     var gpuBudgetBytes: UInt64 {
+        if let pretend = Self.pretendGPULimit { return pretend }
         if wiredLimitMB > 0 { return UInt64(wiredLimitMB) * 1_048_576 }
         return metalWorkingSet
     }
@@ -42,8 +48,9 @@ struct Hardware {
             memoryBytes: ProcessInfo.processInfo.physicalMemory,
             gpuCores: gpuCoreCount(),
             osVersion: ProcessInfo.processInfo.operatingSystemVersion,
-            metalWorkingSet: device?.recommendedMaxWorkingSetSize ?? ProcessInfo.processInfo.physicalMemory * 2 / 3,
-            wiredLimitMB: sysctlInt("iogpu.wired_limit_mb") ?? 0)
+            metalWorkingSet: device?.recommendedMaxWorkingSetSize ?? UInt64(Double(ProcessInfo.processInfo.physicalMemory) * 0.74), // 17.8 GB of 24
+            wiredLimitMB: sysctlInt("iogpu.wired_limit_mb") ?? 0,
+            isApple9GPU: device.map { $0.supportsFamily(.apple9) && !$0.supportsFamily(.apple10) } ?? false)
     }
 
     private static func sysctlString(_ name: String) -> String? {

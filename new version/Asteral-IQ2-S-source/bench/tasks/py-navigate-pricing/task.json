@@ -1,7 +1,0 @@
-{
-  "title": "Change a value across a codebase",
-  "category": "Codebase navigation",
-  "language": "Python + TypeScript",
-  "timeoutMinutes": 20,
-  "prompt": "Enterprise customers now get a 12% discount instead of 15%. Update it everywhere it's defined, shown or documented (backend, API, web portal, docs) and keep the tests passing. Don't change anything else: other 15% values are unrelated. When you're done, list the files you changed."
-}

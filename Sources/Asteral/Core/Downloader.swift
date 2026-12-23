@@ -11,12 +11,15 @@ final class Downloader: NSObject, URLSessionDataDelegate {
     }
 
     enum Failure: LocalizedError {
-        case http(Int), checksum(String), cancelled
+        case http(Int), checksum(String), cancelled, noSpace(needed: Int64, free: Int64)
         var errorDescription: String? {
             switch self {
             case .http(let s): return "Download failed (HTTP \(s))."
             case .checksum(let f): return "\(f) did not match its published checksum and was removed."
             case .cancelled: return "Download cancelled."
+            case .noSpace(let needed, let free):
+                func gb(_ b: Int64) -> String { String(format: "%.1f GB", Double(b) / 1e9) }
+                return "Not enough space on the drive: this download needs \(gb(needed)) more and \(gb(free)) is free."
             }
         }
     }
@@ -32,6 +35,8 @@ final class Downloader: NSObject, URLSessionDataDelegate {
     private var onProgress: ((Progress) -> Void)?
     private var continuation: CheckedContinuation<Void, Error>?
     private var status = 0
+    /// Writing to the drive failed (it's full, or was unplugged).
+    private var writeError: Error?
 
     override init() {
         super.init()
@@ -54,6 +59,10 @@ final class Downloader: NSObject, URLSessionDataDelegate {
         if !fm.fileExists(atPath: part.path) { fm.createFile(atPath: part.path, contents: nil) }
         let existing = (try? fm.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
 
+        if let expectedSize, let free = Self.freeBytes(at: part), expectedSize - existing > free {
+            throw Failure.noSpace(needed: expectedSize - existing, free: free)
+        }
+
         var request = URLRequest(url: url)
         if existing > 0 { request.setValue("bytes=\(existing)-", forHTTPHeaderField: "Range") }
         handle = try FileHandle(forWritingTo: part)
@@ -62,6 +71,9 @@ final class Downloader: NSObject, URLSessionDataDelegate {
         lastBytes = existing
         lastTick = Date()
         onProgress = progress
+        status = 0
+        rate = 0
+        writeError = nil
 
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             continuation = c
@@ -80,6 +92,14 @@ final class Downloader: NSObject, URLSessionDataDelegate {
         }
         if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
         try fm.moveItem(at: part, to: destination)
+    }
+
+    /// Free space on the drive holding `url`; nil when macOS doesn't say.
+    static func freeBytes(at url: URL) -> Int64? {
+        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        // The second counts space macOS can clear, and is 0 on some external drives.
+        let free = max(Int64(v?.volumeAvailableCapacity ?? 0), v?.volumeAvailableCapacityForImportantUsage ?? 0)
+        return free > 0 ? free : nil
     }
 
     static func sha256(of url: URL, progress: ((Double) -> Void)? = nil) async throws -> String {
@@ -124,8 +144,16 @@ final class Downloader: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        _ = try? handle?.seekToEnd()
-        try? handle?.write(contentsOf: data)
+        guard writeError == nil else { return }
+        do {
+            _ = try handle?.seekToEnd()
+            try handle?.write(contentsOf: data)
+        } catch {
+            // Stop here and keep the part: going on would end in a checksum failure and throw away the whole file.
+            writeError = error
+            dataTask.cancel()
+            return
+        }
         received += Int64(data.count)
         let now = Date()
         let dt = now.timeIntervalSince(lastTick)
@@ -141,6 +169,7 @@ final class Downloader: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let c = continuation
         continuation = nil
+        if let writeError { c?.resume(throwing: writeError); return }
         if status == 416 { c?.resume(); return }
         if status != 0 && status != 200 && status != 206 {
             c?.resume(throwing: Failure.http(status))

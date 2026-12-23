@@ -22,7 +22,11 @@ final class ChatModel: ObservableObject {
         draft = ""
         turns.append(Turn(role: "user", content: text))
         turns.append(Turn(role: "assistant", content: ""))
-        let index = turns.count - 1
+        // Found again for each change: "Clear" can empty the list while an answer is still coming in.
+        let id = turns[turns.count - 1].id
+        func update(_ change: (inout Turn) -> Void) {
+            if let i = turns.lastIndex(where: { $0.id == id }) { change(&turns[i]) }
+        }
         let history: [[String: Any]] = turns.dropLast().map { ["role": $0.role, "content": $0.content] }
         streaming = true
         task = Task {
@@ -40,7 +44,7 @@ final class ChatModel: ObservableObject {
                 if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                     var body = ""
                     for try await line in bytes.lines { body += line }
-                    turns[index].content = "⚠︎ " + (Self.errorMessage(body) ?? "HTTP \(http.statusCode)")
+                    update { $0.content = "⚠︎ " + (Self.errorMessage(body) ?? "HTTP \(http.statusCode)") }
                     return
                 }
                 for try await line in bytes.lines {
@@ -51,24 +55,25 @@ final class ChatModel: ObservableObject {
                     if let delta = ((obj["choices"] as? [[String: Any]])?.first)?["delta"] as? [String: Any] {
                         if let r = delta["reasoning_content"] as? String, !r.isEmpty {
                             first = first ?? Date(); tokens += 1
-                            turns[index].reasoning += r
+                            update { $0.reasoning += r }
                         }
                         if let c = delta["content"] as? String, !c.isEmpty {
                             first = first ?? Date(); tokens += 1
-                            turns[index].content += c
+                            update { $0.content += c }
                         }
                     }
                     if let timings = obj["timings"] as? [String: Any], let rate = timings["predicted_per_second"] as? Double {
-                        turns[index].stats = String(format: "%.0f tok/s", rate)
+                        update { $0.stats = String(format: "%.0f tok/s", rate) }
                     }
                 }
-                if turns[index].stats == nil, let first, tokens > 1 {
-                    turns[index].stats = String(format: "%.0f tok/s", Double(tokens) / max(0.01, Date().timeIntervalSince(first)))
+                if let first, tokens > 1 {
+                    let rate = String(format: "%.0f tok/s", Double(tokens) / max(0.01, Date().timeIntervalSince(first)))
+                    update { if $0.stats == nil { $0.stats = rate } }
                 }
                 let ttft = first.map { String(format: " · first token %.1fs", $0.timeIntervalSince(started)) } ?? ""
-                turns[index].stats = (turns[index].stats ?? "") + ttft
+                update { $0.stats = ($0.stats ?? "") + ttft }
             } catch {
-                if !Task.isCancelled { turns[index].content += "\n⚠︎ \(error.localizedDescription)" }
+                if !Task.isCancelled { update { $0.content += "\n⚠︎ \(error.localizedDescription)" } }
             }
         }
     }

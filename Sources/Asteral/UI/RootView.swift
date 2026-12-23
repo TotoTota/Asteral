@@ -165,7 +165,7 @@ struct EngineControls: View {
     @ViewBuilder private var engineButton: some View {
         switch (app.phase, app.activity) {
         case (_, .transfer):
-            Button("Pause download") { app.cancelPreparation() }.buttonStyle(SecondaryButtonStyle(height: Self.height))
+            Button(app.isDownloading ? "Pause download" : "Stop") { app.cancelPreparation() }.buttonStyle(SecondaryButtonStyle(height: Self.height))
         case (.ready, _), (.starting, _):
             Button("Stop engine") { app.rest() }.buttonStyle(SecondaryButtonStyle(height: Self.height))
         default:

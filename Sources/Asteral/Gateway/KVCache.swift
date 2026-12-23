@@ -27,9 +27,9 @@ enum KVStore {
         return text.split(separator: "-").last.map { String($0.prefix(12)) } ?? "unverified"
     }
 
-    static func key(_ kind: EngineKind) -> String {
-        if kind == .splash { return "splash-\(SplashEngine.version)-\(modelHash)" }
-        return "llama-\(Catalog.llama.version)-\(Catalog.model.llamaKVTag)-\(modelHash)"
+    static func key(_ kind: EngineKind, for model: ModelSpec = Catalog.model) -> String {
+        if kind == .splash { return "splash-\(SplashEngine.version)-\(modelHash(model))" }
+        return "llama-\(model.llamaBuild.version)-\(model.llamaKVTag)-\(modelHash(model))"
     }
 
     /// The folder for this engine's cache; other keys for the same engine are discarded.
@@ -37,11 +37,11 @@ enum KVStore {
         let k = key(kind)
         let fm = FileManager.default
         let prefix = kind == .splash ? "splash-" : "llama-" // each engine discards only its own old keys
-        // The other downloaded model's cache is kept for when the user switches back; any other key goes.
-        let others = ModelChoice.allCases.map(\.spec).filter { $0.choice != Catalog.model.choice }
-            .map { modelHash($0) }.filter { $0 != "unverified" && $0 != modelHash }
+        // The other downloaded models' caches are kept for when the user switches back (two of them share a file and
+        // differ only in the engine build); any other key goes.
+        let keep = Set(ModelChoice.allCases.map(\.spec).filter { modelHash($0) != "unverified" }.map { key(kind, for: $0) })
         for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
-        where name.hasPrefix(prefix) && name != k && !others.contains(where: { name.hasSuffix("-\($0)") }) {
+        where name.hasPrefix(prefix) && name != k && !keep.contains(name) {
             try? fm.removeItem(at: root.appendingPathComponent(name))
         }
         let url = root.appendingPathComponent(k, isDirectory: true)
@@ -180,22 +180,23 @@ final class SlotCache {
         return true
     }
 
-    private func slot(_ action: String, _ fp: String, link: EngineLink) async -> (Bool, Int, Double) {
+    private func slot(_ action: String, _ fp: String, link: EngineLink) async -> (ok: Bool, tokens: Int, ms: Double, refused: Bool) {
         var request = URLRequest(url: URL(string: link.base.absoluteString + "/slots/0?action=\(action)")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["filename": file(fp)])
         let start = Date()
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return (false, 0, Date().timeIntervalSince(start) * 1000) }
+        guard let (data, response) = try? await URLSession.shared.data(for: request) else { return (false, 0, Date().timeIntervalSince(start) * 1000, false) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { return (false, 0, Date().timeIntervalSince(start) * 1000, (400..<500).contains(status)) }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let tokens = (json["n_saved"] ?? json["n_restored"]) as? Int ?? 0
-        return (true, tokens, Date().timeIntervalSince(start) * 1000)
+        return (true, tokens, Date().timeIntervalSince(start) * 1000, false)
     }
 
     private func save(_ fp: String, link: EngineLink) async {
-        let (ok, tokens, ms) = await slot("save", fp, link: link)
+        let (ok, tokens, ms, _) = await slot("save", fp, link: link)
         // Keep the newest file; evict the least recently used beyond the cap.
         let evicted = KVStore.evict(in: folder, cap: cap)
         onEvent?(Event(kind: "save", fingerprint: fp, tokens: tokens, milliseconds: ms, ok: ok))
@@ -203,10 +204,11 @@ final class SlotCache {
     }
 
     private func restore(_ fp: String, link: EngineLink) async {
-        let (ok, tokens, ms) = await slot("restore", fp, link: link)
+        let (ok, tokens, ms, refused) = await slot("restore", fp, link: link)
         // Mark it used, for least-recently-used eviction.
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.appendingPathComponent(file(fp)).path)
-        if !ok { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file(fp))) } // incompatible: discard silently
+        // Incompatible: discard silently. Not when the engine just didn't answer (it was stopping): the file is fine.
+        if refused { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file(fp))) }
         onEvent?(Event(kind: "restore", fingerprint: fp, tokens: tokens, milliseconds: ms, ok: ok))
     }
 }

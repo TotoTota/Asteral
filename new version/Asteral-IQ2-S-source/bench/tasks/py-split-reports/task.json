@@ -1,7 +1,0 @@
-{
-  "title": "Split a module and remove duplication",
-  "category": "Refactor",
-  "language": "Python",
-  "timeoutMinutes": 25,
-  "prompt": "reports.py has grown messy. Split it into a package `reports/` with `parsing.py` (CSV parsing), `aggregate.py` (summarize) and `render.py` (the three renderers), and delete reports.py. Remove the duplication between the renderers: the number formatting and the totals row should be computed in one place shared by all three. Keep the public API (`from reports import build_report, parse_csv, summarize, render_text, render_markdown, render_html`) and keep every output and error message byte-for-byte identical."
-}

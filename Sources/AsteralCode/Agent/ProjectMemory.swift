@@ -20,7 +20,7 @@ enum ProjectMemory {
 
     /// The file's text with `@path` imports expanded (depth 4, no cycles, only files under `allowed`).
     static func expand(_ url: URL, allowed: [URL], depth: Int = 0, seen: Set<String> = []) -> String {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        guard let text = read(url, allowed: allowed) else { return "" }
         guard depth < 4 else { return text }
         var seen = seen
         seen.insert(url.standardizedFileURL.path)
@@ -45,6 +45,15 @@ enum ProjectMemory {
         return out.joined(separator: "\n")
     }
 
+    /// A memory file's text. A link in a downloaded project can't bring in a file from outside it, or a protected one.
+    private static func read(_ url: URL, allowed: [URL]) -> String? {
+        let own = url.standardizedFileURL == userFile.standardizedFileURL // the user's own file may be a link to anywhere
+        for root in allowed {
+            if let d = try? SafeFS.read(url, root: root, insideOnly: !own).data { return String(data: d, encoding: .utf8) }
+        }
+        return nil
+    }
+
     struct Loaded { var section: String; var files: [String] }
 
     /// The memory that goes into a session's system prompt: the user file, then the project root's file and rules.
@@ -64,13 +73,13 @@ enum ProjectMemory {
             }
         }
         let rules = root.appendingPathComponent(".asteral/rules.md")
-        if let text = try? String(contentsOf: rules, encoding: .utf8), !text.isEmpty {
+        if let text = read(rules, allowed: [root]), !text.isEmpty {
             sections.append("## .asteral/rules.md\n" + text.trimmedMiddle(6_000)); files.append(rules.path)
         }
         let dir = root.appendingPathComponent(".asteral/rules")
         for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.sorted() ?? [] where name.hasSuffix(".md") {
             let u = dir.appendingPathComponent(name)
-            if let text = try? String(contentsOf: u, encoding: .utf8) {
+            if let text = read(u, allowed: [root]) {
                 sections.append("## .asteral/rules/\(name)\n" + text.trimmedMiddle(6_000)); files.append(u.path)
             }
         }
@@ -94,12 +103,15 @@ enum ProjectMemory {
     }
 
     /// `# note` from the chat: appended to the project's ASTERAL.md as a bullet (creating the file if needed).
-    static func remember(_ note: String, root: URL) -> URL {
+    /// Works on the file's bytes: a file that isn't UTF-8 gets the line added, never replaced.
+    static func remember(_ note: String, root: URL) throws -> URL {
         let url = file(in: root).flatMap { $0.lastPathComponent == "ASTERAL.md" ? $0 : nil } ?? root.appendingPathComponent("ASTERAL.md")
-        var text = (try? String(contentsOf: url, encoding: .utf8)) ?? "# Project notes\n"
-        if !text.hasSuffix("\n") { text += "\n" }
-        text += "- " + note.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-        try? text.write(to: url, atomically: true, encoding: .utf8)
+        let target = try SafeFS.target(url.path, root: root)
+        var data = Data("# Project notes\n".utf8)
+        if FileManager.default.fileExists(atPath: url.path) { data = try SafeFS.read(url, root: root, insideOnly: true).data }
+        if let last = data.last, last != 0x0A { data.append(0x0A) }
+        data.append(Data(("- " + note.trimmingCharacters(in: .whitespacesAndNewlines) + "\n").utf8))
+        try SafeFS.write(data, to: target, session: nil, op: "remember")
         return url
     }
 }

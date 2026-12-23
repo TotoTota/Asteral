@@ -40,5 +40,10 @@ node_modules/
 .env.*
 !.env.example
 
+# Copies of the project and other archives
+/new version/
+*.zip
+/.claude/worktrees/
+
 # Backup of an old .git folder
 /.git-sha1-backup/

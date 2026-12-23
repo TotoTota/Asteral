@@ -177,14 +177,15 @@ struct VideoDescriber {
         }
         // 2. Speech.
         if cache.transcript == nil {
-            if cache.hasAudio, VideoTools.hasWhisper(settings.whisperModel) {
-                progress("Transcribing the speech…")
-                cache.transcript = try await transcribe(video, in: dir)
-            } else {
+            if !cache.hasAudio {
                 cache.transcript = []
+            } else if VideoTools.hasWhisper(settings.whisperModel) {
+                progress("Transcribing the speech…")
+                cache.transcript = try await transcribe(video, in: dir) // nil when it failed: tried again next time
             }
             save()
         }
+        let speechMissing = cache.transcript == nil
         let transcript = cache.transcript ?? []
         let cachedFinal = cache.finals[dkey]
         // 3–4. Chunks, one request each.
@@ -221,7 +222,7 @@ struct VideoDescriber {
         var final = cachedFinal ?? ""
         if cachedFinal == nil {
             progress("Writing the description…")
-            let speech = transcript.isEmpty ? "No speech." : transcript.map { "[\(Self.stamp($0.start))] \($0.text)" }.joined(separator: "\n")
+            let speech = speechMissing ? "The video has sound, but its speech couldn't be transcribed." : transcript.isEmpty ? "No speech." : transcript.map { "[\(Self.stamp($0.start))] \($0.text)" }.joined(separator: "\n")
             let prompt = """
             These are notes on consecutive parts of one video (\(Self.stamp(cache.duration)) long), each with its time range, \
             and the transcript of its speech with timestamps. Write one precise chronological description of the whole \
@@ -237,11 +238,11 @@ struct VideoDescriber {
             """
             final = try await ask(prompt, [], 900).trimmingCharacters(in: .whitespacesAndNewlines)
             requests += 1
-            cache.finals[dkey] = final
-            save()
+            // Not kept when the speech is missing, so installing Whisper later gives a full description.
+            if !speechMissing { cache.finals[dkey] = final; save() }
         }
         var out = "Video \(video.lastPathComponent): \(Self.stamp(cache.duration)), \(cache.width)×\(cache.height), \(frames.count) frames in \(groups.count) parts, "
-            + (transcript.isEmpty ? (cache.hasAudio ? "no speech found" : "no audio") : "\(transcript.count) speech segments") + "."
+            + (transcript.isEmpty ? (speechMissing ? "speech not transcribed (Whisper isn't installed or failed)" : cache.hasAudio ? "no speech found" : "no audio") : "\(transcript.count) speech segments") + "."
         if requests == 0 { out += " (From the cache: no new model requests.)" }
         out += "\n\n" + final
         if timeline { out += "\n\nTimeline:\n" + notes.joined(separator: "\n") }
@@ -354,7 +355,7 @@ struct VideoDescriber {
 
     // MARK: Whisper
 
-    private func transcribe(_ video: URL, in dir: URL) async throws -> [Segment] {
+    private func transcribe(_ video: URL, in dir: URL) async throws -> [Segment]? {
         let wav = dir.appendingPathComponent("audio.wav")
         let model = settings.whisperModel
         let r = try await Task.detached { () -> Workspace.Output in
@@ -369,7 +370,7 @@ struct VideoDescriber {
         }.value
         defer { try? FileManager.default.removeItem(at: wav) }
         let out = dir.appendingPathComponent("audio.json")
-        guard r.status == 0, let data = try? Data(contentsOf: out), let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        guard r.status == 0, let data = try? Data(contentsOf: out), let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return (json["segments"] as? [[String: Any]] ?? []).compactMap { s -> Segment? in
             let text = (s["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             // No real speech: empty, bracketed noise markers, or segments Whisper itself rates as silence.

@@ -325,7 +325,7 @@ enum DesignOneTest {
             check(!html.contains("href=\"styles.css\"") && html.contains("__asteralInspect") && html.contains("max-width:1500px"), "standalone HTML inlines styles and scripts")
             let zip = scratch.appendingPathComponent("design.zip")
             check(DesignRenderer.zip(d, to: zip) && FileManager.default.fileExists(atPath: zip.path), "ZIP export of the folder")
-            check(!FileManager.default.fileExists(atPath: CodePaths.data.appendingPathComponent("exports-tmp").path), "export staging is cleaned up")
+            check((try? FileManager.default.contentsOfDirectory(atPath: CodePaths.data.appendingPathComponent("exports-tmp").path))?.isEmpty != false, "export staging is cleaned up")
 
             // Design-system builder.
             let src = scratch.appendingPathComponent("srcproj")

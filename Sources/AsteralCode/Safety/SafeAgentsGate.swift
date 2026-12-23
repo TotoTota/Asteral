@@ -63,8 +63,20 @@ final class SafeAgentsGate {
     private var proxies: [String: (process: Process, port: UInt16)] = [:]
     private(set) var lastError: String?
 
-    /// The base URL the agent should call for this project, starting the proxy if needed.
+    private var starting: [String: Task<URL, Error>] = [:]
+
+    /// The base URL the agent should call for this project, starting the proxy if needed. Two chats that start at the
+    /// same time share one start (the second used to stop the first one's proxy).
     func base(for project: URL, upstream: URL, blockSeverity: String) async throws -> URL {
+        let key = SafetyStore.canonical(project.path)
+        if let t = starting[key] { return try await t.value }
+        let t = Task { try await self.start(for: project, upstream: upstream, blockSeverity: blockSeverity) }
+        starting[key] = t
+        defer { starting[key] = nil }
+        return try await t.value
+    }
+
+    private func start(for project: URL, upstream: URL, blockSeverity: String) async throws -> URL {
         let key = SafetyStore.canonical(project.path)
         if let p = proxies[key], p.process.isRunning, await Self.healthy(port: p.port) {
             return URL(string: "http://127.0.0.1:\(p.port)")!

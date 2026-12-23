@@ -89,6 +89,8 @@ final class ToolGuard {
     private let catalog: [String: [String: Any]]
     private let streaming: Bool
     private var buffer = ""
+    /// The start of a line that isn't complete yet.
+    private var pending = Data()
     /// Events held until the calls are checked (tool calls and everything after the first of them).
     private var held: [String] = []
     private var holding = false
@@ -105,7 +107,11 @@ final class ToolGuard {
     /// Bytes to send on now.
     func feed(_ data: Data) -> Data {
         guard streaming else { raw.append(data); return Data() }
-        buffer += String(decoding: data, as: UTF8.self)
+        // Whole lines only: a letter like ä can be split between two pieces of the stream.
+        pending.append(data)
+        guard let end = pending.lastIndex(of: 0x0A) else { return Data() }
+        buffer += String(decoding: pending[...end], as: UTF8.self)
+        pending = Data(pending[pending.index(after: end)...])
         var out = ""
         while let r = buffer.range(of: "\n\n") {
             let event = String(buffer[..<r.upperBound])
@@ -191,8 +197,8 @@ final class ToolGuard {
     /// What to send when the calls are fine (or no retry helped): everything held, unchanged.
     func flush() -> Data {
         if !streaming { return raw }
-        let out = held.joined() + buffer
-        held = []; buffer = ""
+        let out = held.joined() + buffer + String(decoding: pending, as: UTF8.self)
+        held = []; buffer = ""; pending = Data()
         return Data(out.utf8)
     }
 

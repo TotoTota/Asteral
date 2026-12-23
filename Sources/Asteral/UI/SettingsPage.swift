@@ -28,15 +28,24 @@ struct SettingsPage: View {
             }
 
             Section {
-                Picker("Engine", selection: $settings.engineChoice) {
-                    ForEach(EngineChoice.allCases) { c in
-                        Text(c == .auto ? "Auto (\(app.engineKind(for: c).title))" : c.title).tag(c)
+                if settings.modelChoice.spec.splashSupported {
+                    Picker("Engine", selection: $settings.engineChoice) {
+                        ForEach(EngineChoice.allCases) { c in
+                            Text(c == .auto ? "Auto (\(app.engineKind(for: c).title))" : c.title).tag(c)
+                        }
                     }
+                    .disabled(app.isBusy)
+                } else {
+                    // The choice doesn't apply here, so show what really runs.
+                    LabeledContent("Engine", value: "llama.cpp (the only one for this model)")
                 }
-                .disabled(app.isBusy || !settings.modelChoice.spec.splashSupported)
                 Toggle("Keep the model loaded while idle", isOn: $settings.keepWarm)
                 Toggle("Vision input (adds about \(MemoryPlanner.formatGiB(Double(settings.modelChoice.spec.projector.size) + 0.25 * MemoryPlanner.gib)))", isOn: $settings.vision)
                 if let why = app.visionNote { note(why) }
+                if app.engineKind == .llama {
+                    Toggle("Read images on the CPU", isOn: $settings.visionOnCPU).disabled(!settings.vision)
+                    note("Keeps the vision projector out of GPU memory (llama.cpp's --no-mmproj-offload). Each image takes longer to read; text runs at the same speed.")
+                }
                 Toggle("Start the engine when Asteral opens", isOn: $settings.startOnLaunch)
                 if settings.modelChoice.spec.streamLayers > 0 {
                     Toggle(settings.modelChoice.spec.streamsDenseFFN ? "Move layers to the CPU when the model doesn't fit" : "Stream experts from the SSD when the model doesn't fit", isOn: $settings.streamExperts)
@@ -50,6 +59,10 @@ struct SettingsPage: View {
             if settings.modelChoice.spec.splashSupported, app.engineKind == .splash || settings.engineChoice == .splash {
                 Section {
                     LabeledContent("DFlash2 draft", value: "\(MemoryPlanner.formatGiB(settings.modelChoice.spec.splash?.draftBytes ?? 0)), always on")
+                    if AppSettings.isApple9GPU, settings.modelChoice.spec.splash?.m4Copies.isEmpty == false {
+                        Toggle("Use the copy made for M3 and M4 GPUs", isOn: $settings.m4Layout)
+                        note("The same weights, with the formats these GPUs are slow at stored as Q4_K. Asteral makes it from your download the first time, in a few minutes; each takes 13 to 14 GB on the drive. Turn it off to compare with the original.")
+                    }
                 } header: {
                     Text("Splash")
                 } footer: {
@@ -63,7 +76,7 @@ struct SettingsPage: View {
                 } header: {
                     Text("Speed")
                 } footer: {
-                    note("A small draft model (DASLab's DSpark for Inkling 2 Mini, 0.40 GB) proposes several tokens at a time and the model checks them in one pass, so answers come faster with the same output. It needs about 0.9 GB more memory at 132K (counted in the memory plan) and is downloaded the first time it's used. Takes effect when the engine next starts.")
+                    note("A small draft model (DASLab's DSpark for Inkling 2 Mini, 0.40 GB; DASLab's DFlash-2 drafter for Muse Glimmer 1.5, 1.65 GB, which took it from 22 to 31 tokens per second on an M5 Pro) proposes several tokens at a time and the model checks them in one pass, so answers come faster with the same output. It needs about 0.9 GB more memory at 132K, or 2.4 GB with Muse Glimmer (counted in the memory plan) and is downloaded the first time it's used. Takes effect when the engine next starts.")
                 }
             }
 
@@ -261,6 +274,7 @@ struct SettingsPage: View {
             engine = "a local llama.cpp build (\(m.llamaBuild.about))"
             if !EngineController.isInstalled(.llama) { engine += ", which isn't built yet: Asteral builds it (\((script as NSString).lastPathComponent)) the first time you start the engine, in several minutes" }
         }
+        if app.engineKind == .splash { engine = "Splash \(SplashEngine.version)" }
         var extra = ""
         if !m.llamaFiles.isEmpty {
             let mapped = m.llamaFiles.reduce(Int64(0)) { $0 + $1.file.size }
@@ -275,9 +289,12 @@ struct SettingsPage: View {
     /// The ceiling, and the GPU limit macOS sets: plans use the lower of the two.
     private var splashExplanation: String {
         let where_ = SplashEngine.binary().map { "Installed: \($0.path)." }
-            ?? "Not installed. Asteral downloads the official Splash \(SplashEngine.version) release (126 MB, checked by SHA-256) the first time you start it with this on. A Splash installed with Homebrew isn't used."
-        if settings.modelChoice == .glimmer {
-            return "Splash (incoai/splash, Apache-2.0) runs Muse Glimmer 1.5 with its own Metal kernels, about 1.7 times as fast as llama.cpp on the same Mac. The whole model stays in GPU memory with an 8-bit KV cache (6.6 KB per token) and Meta's INT4 DFlash2 draft. It loads a copy of the model whose token embedding is Q8_0, made on this Mac the first time (11.4 GB). Reading images on Splash needs a raised GPU limit on a 24 GB Mac; without it, Splash and Auto start for text only, and llama.cpp can read images. " + where_ + " Takes effect when the engine next starts."
+            ?? "Not built yet. The first time you start it with this on, Asteral downloads the official Splash \(SplashEngine.version) release (126 MB, checked by SHA-256) and builds its engine with Asteral's kernel for M3 and M4 GPUs, in about a minute. A Splash installed with Homebrew isn't used."
+        if [.glimmer, .glimmerIQ2].contains(settings.modelChoice) {
+            return "Splash (incoai/splash, Apache-2.0) runs Muse Glimmer 1.5 with its own Metal kernels, about 1.7 times as fast as llama.cpp on the same Mac. The whole model stays in GPU memory with an 8-bit KV cache (6.6 KB per token) and Meta's INT4 DFlash2 draft. It loads a copy of the model whose token embedding is Q8_0, made on this Mac the first time (\(MemoryPlanner.formatGiB(Double(settings.modelChoice.spec.splash?.converted?.size ?? 0)))). With Unsloth's Q4 vision projector, images fit at 132K under the 17.8 GB that macOS gives the GPU of a 24 GB M4 Pro. Where they don't fit, Splash and Auto start for text only, and llama.cpp can read images. " + where_ + " Takes effect when the engine next starts."
+        }
+        if settings.modelChoice == .inkling {
+            return "Splash (incoai/splash, Apache-2.0) runs Inkling 2 Mini with its own Metal kernels: 114 tokens per second on an M5 Pro, against 34 on llama.cpp. It loads the same model file, keeps an 8-bit KV cache (16.9 KB per token) and drafts with DFlash2. The experts that don't fit your memory ceiling stream from the SSD. " + where_ + " Takes effect when the engine next starts."
         }
         return "Splash (incoai/splash, Apache-2.0) runs Qwen4-35B-A3B with its own Metal kernels. It keeps attention and the shared weights in memory, streams the routed experts and the n-gram table from the SSD through what your memory ceiling leaves, stores the KV cache in 4-bit nvfp4 (6.4 KB per token) and drafts with DFlash2. It uses the same model files as llama.cpp. " + where_ + " Takes effect when the engine next starts."
     }
@@ -286,8 +303,7 @@ struct SettingsPage: View {
         let gpu = Double(app.hardware.gpuBudgetBytes)
         var t = "19 GB fits a 24 GB Mac and leaves about 5 GB for macOS. macOS currently lets the GPU use \(MemoryPlanner.formatGiB(gpu))\(app.hardware.wiredLimitMB > 0 ? " (raised)" : "")."
         if gpu < settings.memoryCeilingGB * MemoryPlanner.gib - 0.05 * MemoryPlanner.gib {
-            let splash = app.engineKind == .splash
-            t += " The GPU's share is part of the ceiling, not another one: the model itself gets \(MemoryPlanner.formatGiB(app.budgetBytes))\(splash ? " (Splash must leave 1 GB of the share free)" : ""), and the rest holds what runs in ordinary memory. If memory runs out while the engine runs, Asteral stops it."
+            t += " The GPU's share is part of the ceiling, not another one: the model itself gets \(MemoryPlanner.formatGiB(app.budgetBytes)), and the rest holds what runs in ordinary memory. If memory runs out while the engine runs, Asteral stops it."
         }
         return t
     }
@@ -298,7 +314,7 @@ struct SettingsPage: View {
         if m.splashSupported {
             t = "Engine: Auto uses Splash when it is installed and llama.cpp \(Catalog.llama.version) otherwise; Splash or llama.cpp pins one. Choosing Splash installs it the first time if it isn't there. Switching takes effect when the engine restarts. Now: \(app.engineKind.title)."
         } else {
-            t = "\(m.displayName) runs on llama.cpp \(Catalog.llama.version); only Qwen 4 and Muse Glimmer 1.5 can also run on Splash."
+            t = "\(m.displayName) runs on llama.cpp \(Catalog.llama.version); it can't run on Splash."
         }
         if m.streamLayers > 0, m.streamsDenseFFN {
             t += " Moving layers to the CPU: when the model doesn't fit under the GPU limit, the feed-forward weights of its first layers stay in the model file and the CPU runs them. A dense model reads all of them for every token, so they must fit in RAM too (counted in the plan); nothing is read from the drive while it answers. Asteral measures how many layers have to move, as few as possible. Off: the engine doesn't start until it fits."
