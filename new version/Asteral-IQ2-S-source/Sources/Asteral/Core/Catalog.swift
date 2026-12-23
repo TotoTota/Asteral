@@ -3,7 +3,7 @@ import Foundation
 
 /// The text models Asteral can serve. Only one runs at a time; every client still calls it `asteral`.
 enum ModelChoice: String, CaseIterable, Codable, Identifiable {
-    case inkling, qwen4, qwen4loop, glimmer, glimmerIQ2
+    case inkling, qwen4, qwen4loop, glimmer, glimmerIQ2, glimmerMagnitude
     var id: String { rawValue }
     /// Settings saved before Qwen3.8-27B was removed (December 12, 2026) said "qwen"; they open on Qwen 4.
     static func saved(_ raw: String?) -> ModelChoice { raw.flatMap(ModelChoice.init(rawValue:)) ?? .qwen4 }
@@ -14,6 +14,7 @@ enum ModelChoice: String, CaseIterable, Codable, Identifiable {
         case .qwen4loop: return Catalog.qwen4Loop
         case .glimmer: return Catalog.glimmer
         case .glimmerIQ2: return Catalog.glimmerIQ2
+        case .glimmerMagnitude: return Catalog.glimmerMagnitude
         }
     }
 }
