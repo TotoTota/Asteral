@@ -484,6 +484,27 @@ enum Catalog {
         return m
     }()
 
+    /// Magnitude's IQ3_XXS (scale-only QAD, Q4_K token embedding), pinned by size and SHA-256. Made for the Magnitude
+    /// engine; not yet tried on Asteral's llama.cpp or Splash.
+    static let glimmerMagnitude: ModelSpec = {
+        var m = glimmer
+        m.choice = .glimmerMagnitude
+        m.variant = "30B · Magnitude IQ3_XXS"
+        m.target = RemoteFile(
+            repo: "magnitudedev/Muse-Glimmer-1.5-30B-GGUF", path: "IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+            size: 11_285_113_248,
+            sha256: "f2e16f3fdda411b990fb04526c3515382f00a2fe6e30a0e3bfeeebdb2afc8f98",
+            localPath: "\(glimmerFolder)/Muse-Glimmer-1.5-30B-Magnitude-IQ3_XXS.gguf")
+        m.llamaHostWeightBytes = 756_000_000 // the Q4_K token embedding (estimate)
+        if var splash = m.splash, let daslabCopy = splash.converted {
+            // The embedding is already quantized, so Splash loads the download itself: no converted copy.
+            splash.residentFloorBytes -= Double(daslabCopy.size - m.target.size)
+            splash.converted = nil
+            m.splash = splash
+        }
+        return m
+    }()
+
     struct RemoteFile: Hashable {
         let repo: String
         let path: String
