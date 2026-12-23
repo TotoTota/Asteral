@@ -43,7 +43,7 @@ enum WorkspaceKind: String, CaseIterable, Identifiable {
     }
 }
 
-enum CoworkPage: String { case connectors, artifacts }
+enum CoworkPage: String { case connectors }
 
 extension CodeApp {
     /// Opens a workspace: Cowork is a mode, Duo and Imagine are pages; nil goes back to Code.

@@ -1,8 +1,10 @@
 import AsteralBrand
 import SwiftUI
 
-enum SidePaneTab: String, CaseIterable, Identifiable {
-    case files, search, changes, problems, terminal, preview, simulator
+enum SidePaneTab: String, CaseIterable, Identifiable, Codable {
+    case files, search, changes, problems, terminal, preview, simulator, plan, tasks
+    /// The panes, in the View menu's order (Search and Problems are parts of Files).
+    static let panes: [SidePaneTab] = [.changes, .files, .terminal, .preview, .plan, .tasks, .simulator]
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
     var symbol: String {
@@ -14,6 +16,8 @@ enum SidePaneTab: String, CaseIterable, Identifiable {
         case .preview: return "globe"
         case .simulator: return "iphone"
         case .terminal: return "terminal"
+        case .plan: return "checklist"
+        case .tasks: return "square.stack.3d.up"
         }
     }
 }
@@ -27,31 +31,44 @@ struct CodeRootView: View {
     }
 }
 
+/// How wide a panel beside a chat may be: whatever was wanted or remembered, it never runs past the window.
+enum PanelFit {
+    /// The dragged line between them, at its widest.
+    static let line: CGFloat = 2
+    static func fits(total: CGFloat, chat: CGFloat, minimum: CGFloat) -> Bool { total >= chat + line + minimum }
+    static func most(total: CGFloat, chat: CGFloat, minimum: CGFloat) -> CGFloat { max(minimum, total - chat - line) }
+    static func width(_ wanted: CGFloat, total: CGFloat, chat: CGFloat, minimum: CGFloat) -> CGFloat {
+        min(most(total: total, chat: chat, minimum: minimum), max(minimum, wanted))
+    }
+}
+
 /// Code mode's screen: the session (or the welcome), with the side pane on the right.
 struct CodeArea: View {
     @EnvironmentObject var app: CodeApp
     /// The width you dragged the side pane to (nil: its automatic width).
     @State private var stored = PaneWidths.load().code
 
+    static let chatMinimum: CGFloat = 460
+
     /// The side pane's width: about 45% of the main area, 380–760, never leaving the chat under 460.
-    static func paneWidth(total: CGFloat) -> CGFloat {
-        max(380, min(760, min(total * 0.45, total - 460)))
+    static func paneWidth(total: CGFloat, columns: Int = 1) -> CGFloat {
+        max(380, min(columns > 1 ? 1200 : 760, min(total * (columns > 1 ? 0.6 : 0.45), total - 460)))
     }
 
     var body: some View {
         GeometryReader { geo in
-            let maxW = max(320, geo.size.width - 420)
-            let w = min(maxW, max(320, stored ?? Self.paneWidth(total: geo.size.width)))
+            let maxW = PanelFit.most(total: geo.size.width, chat: Self.chatMinimum, minimum: 320)
+            let w = PanelFit.width(stored ?? Self.paneWidth(total: geo.size.width, columns: app.panes.columns.count), total: geo.size.width, chat: Self.chatMinimum, minimum: 320)
             HStack(spacing: 0) {
                 codeMain(paneWidth: w, divider: ResizeDivider(
                     width: Binding(get: { w }, set: { stored = $0 }), range: 320...maxW,
                     onReset: { stored = nil; var p = PaneWidths.load(); p.code = nil; p.save() },
-                    onEnd: { var p = PaneWidths.load(); p.code = stored; p.save() }))
+                    onEnd: { var p = PaneWidths.load(); p.code = stored; p.save() }), roomy: PanelFit.fits(total: geo.size.width, chat: Self.chatMinimum, minimum: 320))
             }
         }
     }
 
-    @ViewBuilder private func codeMain(paneWidth: CGFloat, divider: ResizeDivider) -> some View {
+    @ViewBuilder private func codeMain(paneWidth: CGFloat, divider: ResizeDivider, roomy: Bool) -> some View {
         Group {
             if let session = app.current {
                 ConversationView(session: session).id(session.id)
@@ -59,12 +76,13 @@ struct CodeArea: View {
                 WelcomeView()
             }
         }
-        .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: Self.chatMinimum, maxWidth: .infinity, maxHeight: .infinity)
         .background(Palette.canvas)
         .clipped() // nothing in the chat may draw under the side pane
-        if let tab = app.sidePane, app.project != nil {
+        // With another chat beside this one, the panes wait until there is room for them.
+        if !app.panes.isEmpty, app.project != nil, roomy {
             divider
-            SidePane(tab: tab)
+            PaneArea()
                 .frame(width: paneWidth)
                 .background(Palette.surface)
                 .clipped()

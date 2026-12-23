@@ -255,6 +255,8 @@ extension CodeApp {
         guard engine.state == .ready else { return .sleeping }
         guard let s = liveSession(id: agent.sessionID) else { return .idle }
         if s.pendingPermission != nil { return .waiting }
+        if case .failed = s.activity { return .error }
+        if s.running, s.activity == .thinking { return .thinking }
         return s.running ? .working : .idle
     }
 
@@ -281,6 +283,7 @@ extension CodeApp {
             }
             duo.saveTodos(); duo.saveReports(); duo.saveAgents()
             NSApp.requestUserAttention(.informationalRequest)
+            Notifier.shared.tell(failed ? .failed : .finished(seconds: todo.started.map { Date().timeIntervalSince($0) } ?? 0), s)
         }
         // Start the next one (one at a time, so agents don't compete for the engine).
         guard engine.state == .ready, !duo.todos.contains(where: { $0.started != nil }) else { return }

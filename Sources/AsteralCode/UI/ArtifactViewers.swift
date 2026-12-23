@@ -1217,10 +1217,13 @@ private struct DotGrid: View {
 struct SheetViewer: View {
     let source: String
     let editable: Bool
+    /// A file's cells: no charts of Asteral's own can go into it.
+    var cellsOnly = false
     /// The version before, when the shown one is Nova's newest: the cells it changed are outlined.
     var previous: String? = nil
     let onSave: (String) -> Void
     var onAsk: (ArtifactSelection) -> Void = { _ in }
+    var canAsk = true
     /// Restores the version before Nova's change.
     var onUndoNova: (() -> Void)? = nil
     /// Pictures: a formula Nova proposed for a cell, waiting for Keep or Discard.
@@ -1488,7 +1491,9 @@ struct SheetViewer: View {
             cells.append(SheetBook.isFormula(t) ? "\(ref.name) \(t) (= \(ev.value(ref).display))" : "\(ref.name) \(t)")
         } }
         let name = book.sheets.count > 1 && book.sheets.indices.contains(sheet) ? " of the sheet “\(book.sheets[sheet].name)”" : ""
-        onAsk(ArtifactSelection(label: rangeName, detail: (single ? "cell " : "cells ") + rangeName + name + (cells.isEmpty ? " (empty)" : ": " + cells.joined(separator: "; "))))
+        var s = ArtifactSelection(label: rangeName, detail: (single ? "cell " : "cells ") + rangeName + name + (cells.isEmpty ? " (empty)" : ": " + cells.joined(separator: "; ")))
+        s.cells = CellArea(sheet: book.sheets.count > 1 ? book.sheets[sheet].name : nil, from: rangeStart, to: rangeEnd)
+        onAsk(s)
     }
 
     private func insertChart() {
@@ -1544,7 +1549,11 @@ struct SheetViewer: View {
                 Spacer(minLength: 0)
             }
             barTrailing(ev)
-            if editable {
+            if canAsk, cellsOnly {
+                Button { askAboutRange() } label: { Label("Ask Nova", systemImage: "sparkle") }.buttonStyle(PlainLinkStyle()).fixedSize()
+                    .help("Point your next message at \(rangeName)")
+            }
+            if editable, !cellsOnly {
                 Button { insertChart() } label: { Image(systemName: "chart.bar.xaxis").font(.system(size: 13)).frame(width: 26, height: 26).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(Palette.ink2)
                     .disabled(rangeEnd.row == rangeStart.row)
@@ -1649,12 +1658,12 @@ struct SheetViewer: View {
                 focus = .grid
             }
             .contextMenu {
-                Button("Ask Nova about \(target)…") { if !inRange(ref) { select(ref) }; askAboutRange() }
+                if canAsk { Button("Ask Nova about \(target)…") { if !inRange(ref) { select(ref) }; askAboutRange() } }
                 if value.isError && formula && editable {
                     Button("Fix with Nova") { select(ref); fix(ref, error: value.display) }
                 }
                 if editable {
-                    Button("Insert chart from \(target)") { insertChart() }.disabled(!ranged || rangeEnd.row == rangeStart.row)
+                    if !cellsOnly { Button("Insert chart from \(target)") { insertChart() }.disabled(!ranged || rangeEnd.row == rangeStart.row) }
                     Divider()
                     Button("Clear \(target)") { if !inRange(ref) { select(ref) }; clearRange() }
                 }

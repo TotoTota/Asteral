@@ -169,10 +169,32 @@ enum Patch {
     }
 }
 
+/// When each file was last read, by its real path: the same file can be spelled through a link (/tmp and /private/tmp, or
+/// a folder that is an alias), and a read under one spelling counts for the other.
+struct ReadStamps {
+    private var at: [String: Date] = [:]
+    private static func key(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
+    subscript(path: String) -> Date? {
+        get { at[Self.key(path)] }
+        set { at[Self.key(path)] = newValue }
+    }
+    mutating func removeValue(forKey path: String) { at.removeValue(forKey: Self.key(path)) }
+    mutating func removeAll() { at.removeAll() }
+}
+
 /// Checks a tool call's arguments against its schema before it runs, and fixes the common slips of local models:
 /// numbers and booleans sent as strings, arrays or objects sent as JSON text. What can't be fixed comes back as one
 /// line per problem, by path, so the model can correct exactly that.
 enum ToolArgs {
+    /// One edit sent without its list (`old_string` beside `path`), which local models do often: put it in the list.
+    static func wrapEdit(_ args: [String: Any], tool: String) -> [String: Any] {
+        guard tool == "edit_file" || tool == "edit_document", args["edits"] == nil, args["old_string"] != nil else { return args }
+        var out = args, edit: [String: Any] = [:]
+        for k in ["old_string", "new_string", "replace_all"] { edit[k] = out.removeValue(forKey: k) }
+        out["edits"] = [edit]
+        return out
+    }
+
     static func validate(_ args: [String: Any], schema: [String: Any]) -> (args: [String: Any], problems: [String]) {
         var problems: [String] = []
         let fixed = check(args, schema: schema, path: "", problems: &problems) as? [String: Any] ?? args

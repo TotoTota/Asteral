@@ -1,0 +1,7 @@
+{
+  "title": "Build a module from a spec",
+  "category": "New code",
+  "language": "JavaScript",
+  "timeoutMinutes": 25,
+  "prompt": "Implement the LRUCache described in SPEC.md in lru.js (replace the stub), with tests in test/lru.test.js. No dependencies."
+}

@@ -13,6 +13,8 @@
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>To write down what you say in the message box. The recording stays on this Mac and is deleted right after.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>To write down what you say, on this Mac, when Whisper isn't installed.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoadsInWebContent</key>

@@ -14,13 +14,13 @@ enum CoworkPhase {
         let staged = s.record.cowork?.staged == true
         if s.running {
             guard staged else { return "Working" }
-            if s.record.cowork?.approved != true { return "Looking and planning" }
+            if s.record.cowork?.approved != true { return s.record.cowork?.flow == true ? "Working" : "Looking and planning" }
             let todos = s.record.todos
             if let i = todos.firstIndex(where: { $0.status == "in_progress" }) { return "Step \(i + 1) of \(todos.count)" }
             return todos.allSatisfy { $0.status == "completed" } && !todos.isEmpty ? "Checking the work" : "Working"
         }
         if staged && s.record.cowork?.approved == true { return "Done" }
-        return s.record.items.isEmpty ? "Not started" : "Waiting for you"
+        return s.record.items.isEmpty ? "Not started" : s.record.cowork?.flow == true ? "" : "Waiting for you"
     }
 
     /// When the current step (or the turn) started, for the elapsed time.
@@ -48,7 +48,6 @@ struct CoworkPanelPrefs: Codable, Equatable {
 struct CoworkTaskPanel: View {
     @ObservedObject var session: AgentSession
     @Binding var prefs: CoworkPanelPrefs
-    @Binding var wide: Bool
     @EnvironmentObject var engine: EngineConnection
     @State private var shown: URL?
 
@@ -59,11 +58,14 @@ struct CoworkTaskPanel: View {
             // One quiet column, sections divided by hairlines (no stacked cards); empty sections stay out of the way.
             VStack(alignment: .leading, spacing: 0) {
                 Color.clear.frame(height: 6)
-                section("progress", "Progress", systemImage: "list.bullet.circle", trailing: CoworkPhase.text(session)) { progress }
+                // (One conversation shows its checklist in the chat.)
+                if session.record.cowork?.flow != true {
+                    section("progress", "Progress", systemImage: "list.bullet.circle", trailing: CoworkPhase.text(session)) { progress }
+                }
                 if let browser = session.browser {
                     section("browser", "Browser", systemImage: "globe", trailing: browser.loading ? "loading…" : nil) { CoworkBrowserView(model: browser, annotator: browser.annotator, session: session) }
                 }
-                section("outputs", "Outputs", systemImage: "doc.richtext", trailing: session.coworkResults.isEmpty ? nil : "\(session.coworkResults.count)") { outputs }
+                section("outputs", "Outputs", systemImage: "doc.richtext", trailing: outputCount == 0 ? nil : "\(outputCount)") { outputs }
                 if !changes.isEmpty {
                     section("changes", "Changes", systemImage: "arrow.triangle.2.circlepath",
                             trailing: pending.isEmpty ? "all reviewed" : "\(pending.count) to review") { changeList(changes, pending) }
@@ -107,9 +109,17 @@ struct CoworkTaskPanel: View {
         }
     }
 
+    private var madeArtifacts: [MadeThing] {
+        session.made(session.record.items).filter { if case .artifact = $0 { return true }; return false }
+    }
+    private var outputCount: Int { session.coworkResults.count + madeArtifacts.count }
+
     @ViewBuilder private var outputs: some View {
-        let files = session.coworkResults
-        if files.isEmpty {
+        let files = session.coworkResults, artifacts = madeArtifacts
+        ForEach(artifacts, id: \.self) { MadeCard(thing: $0, session: session) }
+        if files.isEmpty, !artifacts.isEmpty {
+            EmptyView()
+        } else if files.isEmpty {
             Text(session.running ? "Documents appear here as Nova writes them." : "No documents yet.").font(Typo.caption).foregroundStyle(Palette.ink3)
         } else {
             let current = shown.flatMap { files.contains($0) ? $0 : nil } ?? files.last!
@@ -137,16 +147,14 @@ struct CoworkTaskPanel: View {
                 HStack {
                     Text(current.lastPathComponent).font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink2).lineLimit(1)
                     Spacer()
-                    Button { withAnimation(.snappy(duration: 0.2)) { wide.toggle() } } label: {
-                        Image(systemName: wide ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).help(wide ? "Narrower panel" : "Wider panel")
+                    Button { session.showMade = MadeRequest(thing: .file(current)) } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                        .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Open beside the chat")
                     Button { NSWorkspace.shared.open(current) } label: { Image(systemName: "arrow.up.forward.app") }
                         .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Open in its app")
                 }
                 .padding(.horizontal, 10).frame(height: 30)
                 .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                DocumentViewer(url: current).id(current).frame(height: wide ? 520 : 380)
+                DocumentViewer(url: current).id(current).frame(height: 380)
             }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.canvas))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -161,9 +169,9 @@ struct CoworkTaskPanel: View {
         }
         .buttonStyle(.plain).help(session.workspace.root.path)
         Label("Locked to this folder", systemImage: "lock").font(Typo.caption).foregroundStyle(Palette.ink2)
-        Label(session.record.cowork?.web == true ? "Web and connectors on" : "No web or connectors", systemImage: "globe")
+        Label(session.webLevel == .full ? "Web, browser and connectors on" : session.canSearch ? "Web search and connectors on" : session.connectorsAllowed ? "Connectors on" : "No web or connectors", systemImage: "globe")
             .font(Typo.caption).foregroundStyle(Palette.ink2)
-        Label(engine.modelName, systemImage: "cpu").font(Typo.caption).foregroundStyle(Palette.ink2)
+        Label(engine.brand.title, systemImage: "cpu").font(Typo.caption).foregroundStyle(Palette.ink2)
         // What this task drew on: the skills it loaded and the connectors it called.
         let tools = session.record.items.filter { $0.kind == .tool && $0.status == .done }
         let skills = Array(Set(tools.filter { $0.toolName == "use_skill" }.compactMap(\.detail))).sorted()
@@ -298,25 +306,27 @@ enum CoworkSteps {
 
     /// The transcript as rows: tool calls and the model's working text fold into groups, one per step (and one for
     /// looking and planning); messages, plans, notices and reports stay as they are.
-    static func rows(_ items: [TranscriptItem]) -> [Row] {
+    /// `flow` (one conversation): only tool work folds; a plain answer is just an answer.
+    static func rows(_ items: [TranscriptItem], flow: Bool = false) -> [Row] {
         var out: [Row] = []
         var group: Group?
         var nextTitle: String?
         var users = 0
         func close() { if let g = group { out.append(.group(g)); group = nil } }
-        for it in items {
+        for (n, it) in items.enumerated() {
             switch it.kind {
             case .user:
                 close()
                 users += 1
                 out.append(.item(it))
-                nextTitle = users == 1 ? "Looking and planning" : "Working on your message"
+                nextTitle = flow ? "Looked into it" : users == 1 ? "Looking and planning" : "Working on your message"
             case .notice where isStepNotice(it.text):
                 close()
                 nextTitle = it.text
                 group = Group(id: it.id, title: it.text, items: [], start: it.date)
             case .tool, .assistant:
-                if group == nil, let t = nextTitle { group = Group(id: it.id, title: t, items: [], start: it.date) }
+                let answer = flow && it.kind == .assistant && !(n + 1 < items.count && items[n + 1].kind == .tool)
+                if group == nil, !answer, let t = nextTitle { group = Group(id: it.id, title: t, items: [], start: it.date) }
                 if group != nil { group!.items.append(it) } else { out.append(.item(it)) }
             default:
                 close()
@@ -334,7 +344,8 @@ enum CoworkSteps {
         let tools = g.items.filter { $0.kind == .tool }
         let reads = tools.filter { reading.contains($0.toolName ?? "") }.count
         let changes = tools.filter { writing.contains($0.toolName ?? "") && $0.status == .done }.count
-        var parts = [CoworkTaskPanel.elapsed(end.timeIntervalSince(g.start))]
+        let time = end.timeIntervalSince(g.start)
+        var parts = time < 1 ? [] : [CoworkTaskPanel.elapsed(time)]
         if reads > 0 { parts.append("\(reads) look\(reads == 1 ? "" : "s")") }
         if changes > 0 { parts.append("\(changes) change\(changes == 1 ? "" : "s")") }
         return parts.joined(separator: " · ")

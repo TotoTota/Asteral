@@ -24,6 +24,7 @@ enum DesignPrompt {
             """)
         }
         let files = Workspace(root: design.folder).allFiles(limit: 200).filter { !$0.hasPrefix(".asteral") }
+        parts.append(DesignBoard.load(design).prompt(design))
         parts.append("# Design folder\n" + files.joined(separator: "\n"))
         return parts.joined(separator: "\n\n")
     }
@@ -45,7 +46,7 @@ enum DesignPrompt {
     # Refining
     - Treat follow-ups as edits to the existing design: read the files, change only what was asked, keep everything else.
     - "Apply everywhere" requests mean every frame and every matching component.
-    - When the user asks for alternatives, put them side by side (extra frames, or sections labelled A/B/C).
+    - When the user asks for alternatives, put them side by side as frames on the board (add_frame), so they can compare and pick.
 
     # Tweaks (live controls for the user)
     - Expose 3–8 useful controls in tweaks.json for the design's key parameters: accent color, display type size, \

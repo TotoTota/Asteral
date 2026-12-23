@@ -65,7 +65,7 @@ private struct HeroCard: View {
                 Menu {
                     Picker("Engine", selection: $settings.engineChoice) {
                         ForEach(EngineChoice.allCases) { c in
-                            Text(c == .auto ? "Auto (\(c.resolve(for: settings.modelChoice.spec).title))" : c.title).tag(c)
+                            Text(c == .auto ? "Auto (\(app.engineKind(for: c).title))" : c.title).tag(c)
                         }
                     }
                     .pickerStyle(.inline)
@@ -96,13 +96,13 @@ private struct HeroCard: View {
     private var subtitle: String {
         switch app.phase {
         case .stopped where !app.modelOnDisk:
-            return "\(Catalog.displayName) \(Catalog.variant) · \(formatBytes(app.downloadSizeRemaining)) to download"
+            return "\(ModelBrand.of(settings.modelChoice.rawValue).title) · \(Catalog.displayName) \(Catalog.variant) · \(formatBytes(app.downloadSizeRemaining)) to download"
         case .starting:
             return app.logTail.last.map { String($0.prefix(90)) } ?? "Loading the model into memory"
         case .ready:
-            return "\(Catalog.displayName) \(Catalog.variant)" + (app.runningEngine.map { " on \($0.title)" } ?? "")
+            return "\(ModelBrand.of(settings.modelChoice.rawValue).title) · \(Catalog.displayName) \(Catalog.variant)" + (app.runningEngine.map { " on \($0.title)" } ?? "")
         default:
-            return "\(Catalog.displayName) \(Catalog.variant)"
+            return "\(ModelBrand.of(settings.modelChoice.rawValue).title) · \(Catalog.displayName) \(Catalog.variant)"
         }
     }
 }
@@ -237,7 +237,7 @@ private struct ContextCard: View {
                     .font(Typo.caption).foregroundStyle(Palette.ink2)
             }
             .toggleStyle(.checkbox)
-            MemoryBar(plan: plan)
+            MemoryBar(plan: plan, ceilingBytes: settings.memoryCeilingGB * MemoryPlanner.gib)
             if let s = app.engine.isRunning ? app.streamingNow : (plan.streamedLayers > 0 ? plan : nil) {
                 Label(MemoryBar.streamingNote(s), systemImage: "internaldrive")
                     .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
@@ -249,9 +249,12 @@ private struct ContextCard: View {
                 Label(blocker, systemImage: "exclamationmark.triangle")
                     .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
             }
-            if app.needsGPULimitRaise {
+            if let note = app.visionNote {
+                Label(note, systemImage: "photo").font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+            }
+            if app.gpuBelowCeiling, !app.engine.isRunning {
                 HStack(spacing: 10) {
-                    Text("macOS gives the GPU \(MemoryPlanner.formatGiB(Double(app.hardware.gpuBudgetBytes))) by default. Raise it to \(MemoryPlanner.wiredLimitNeeded(app.ceilingPlan) / 1024) GB to \(plan.streamedLayers > 0 && plan.fits ? "run this context without streaming experts" : "fit this context") (resets on restart).")
+                    Text("macOS gives the GPU \(MemoryPlanner.formatGiB(Double(app.hardware.gpuBudgetBytes))) of your \(MemoryPlanner.formatGiB(settings.memoryCeilingGB * MemoryPlanner.gib)) ceiling. \(app.needsGPULimitRaise ? "This setup needs more." : "Optional:") Raise it to the full ceiling with your Mac password (resets on restart).")
                         .font(Typo.caption).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Raise GPU limit") { app.openGPULimitHelper() }.buttonStyle(SecondaryButtonStyle())
@@ -263,14 +266,12 @@ private struct ContextCard: View {
     /// What Auto context will do at the next start, estimated from the current measurement (the start confirms it).
     private func autoContextNote(_ plan: MemoryPlan) -> String {
         var estimate = plan.maxContext
-        if let available = Hardware.availableMemoryBytes() {
-            estimate = min(estimate, MemoryPlanner.freeMemoryPlan(plan, availableBytes: available, vision: settings.vision).maxContext)
-        }
+        estimate = min(estimate, MemoryPlanner.freeMemoryPlan(plan, availableBytes: MemoryPlanner.plannedAvailableBytes, vision: app.visionOn).maxContext)
         let context = min(settings.contextTokens, estimate) / 4096 * 4096
         guard context >= 16_384 else {
-            return "Not even 16K of context fits in the memory free now. Close apps\(settings.vision ? " or turn off Vision input" : "") and start again."
+            return "Not even 16K of context fits under your memory ceiling and this Mac's GPU limit\(settings.vision ? ". Turn off Vision input or choose a smaller model." : ". Choose a smaller model.")"
         }
-        return "\(MemoryPlanner.formatTokens(settings.contextTokens)) doesn't fit right now, so Auto context will start with about \(MemoryPlanner.formatTokens(context))\(Catalog.activeLlamaDraft != nil ? " (or the full context without the draft model, if that fits)" : ""). Close apps for more."
+        return "\(MemoryPlanner.formatTokens(settings.contextTokens)) doesn't fit under your memory ceiling and this Mac's GPU limit, so Auto context will start with about \(MemoryPlanner.formatTokens(context))\(Catalog.activeLlamaDraft != nil ? " (or the full context without the draft model, if that fits)" : "")."
     }
 
     private func fitPill(_ plan: MemoryPlan) -> some View {
@@ -282,6 +283,8 @@ private struct ContextCard: View {
 
 struct MemoryBar: View {
     let plan: MemoryPlan
+    /// The memory ceiling, the whole width of the bar; the GPU's share of it is marked when macOS gives less.
+    let ceilingBytes: Double
 
     /// With llama.cpp some weights stay in system RAM, not GPU memory (Inkling's BF16 token embedding), so the
     /// bar's Weights is less than the file; the legend says how much more there is.
@@ -319,7 +322,7 @@ struct MemoryBar: View {
     }
 
     var body: some View {
-        let scale = max(plan.budgetBytes, plan.usedBytes)
+        let scale = max(ceilingBytes, plan.budgetBytes, plan.usedBytes)
         VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -344,7 +347,9 @@ struct MemoryBar: View {
                     }
                 }
                 Spacer()
-                Text("│ budget").font(Typo.caption).foregroundStyle(Palette.ink3)
+                Text(plan.budgetBytes < ceilingBytes - 0.05 * MemoryPlanner.gib
+                     ? "Ceiling \(MemoryPlanner.formatGiB(ceilingBytes)) · │ GPU's share \(MemoryPlanner.formatGiB(plan.budgetBytes))"
+                     : "│ Ceiling \(MemoryPlanner.formatGiB(ceilingBytes))").font(Typo.caption).foregroundStyle(Palette.ink3)
             }
         }
     }

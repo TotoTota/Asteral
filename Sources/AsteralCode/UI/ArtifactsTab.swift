@@ -3,7 +3,7 @@ import AsteralBrand
 import ImageIO
 import SwiftUI
 
-/// The Library pages (Artifacts, Images), opened from the Code sidebar under the sessions. They take the chat's place.
+/// The Library pages (Artifacts, Dashboard), opened from the Code sidebar under the sessions. They take the chat's place.
 struct LibraryView: View {
     let page: CodeApp.LibraryPage
     @EnvironmentObject var app: CodeApp
@@ -11,8 +11,7 @@ struct LibraryView: View {
     var body: some View {
         Group {
             switch page {
-            case .artifacts: ArtifactsLibrary(model: app.artifacts)
-            case .images: ImagesLibrary()
+            case .artifacts: GalleryPage(artifacts: app.artifacts)
             case .dashboard: DashboardPage()
             }
         }
@@ -60,66 +59,14 @@ struct LibraryHeader<Trailing: View>: View {
 
 // MARK: Artifacts
 
-/// Pages the agent made (reports, dashboards, charts, tools), newest first, and a viewer with every version.
-struct ArtifactsLibrary: View {
+/// One artifact with every version, from the gallery.
+struct ArtifactViewerPage: View {
     @ObservedObject var model: ArtifactsModel
     @EnvironmentObject var app: CodeApp
     @State private var confirmDelete = false
 
     var body: some View {
-        Group {
-            if let a = model.current { viewer(a) } else { gallery }
-        }
-        .onAppear { model.reload(project: app.project) }
-        .onChange(of: app.current?.filesVersion) { _, _ in model.reload(project: app.project) }
-    }
-
-    // MARK: Gallery
-
-    private var gallery: some View {
-        VStack(spacing: 0) {
-            LibraryHeader(title: "Artifacts", subtitle: model.items.isEmpty ? "" : "\(model.items.count) in this project") { EmptyView() }
-            if model.items.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "square.on.square").font(.system(size: 28)).foregroundStyle(Palette.lilacStrong)
-                    Text("No artifacts yet").font(Typo.title).foregroundStyle(Palette.ink)
-                    Text("Ask for something you'd like to look at rather than read: \"make a deck from these notes\", \"draw the architecture on a whiteboard\", \"put these numbers in a spreadsheet\", \"turn this into a one-page report\". Artifacts open here when Nova finishes, keep every version, and stay on this Mac.")
-                        .font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 380)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 12)], alignment: .leading, spacing: 12) {
-                        ForEach(model.items) { a in
-                            Button { model.open(a.id) } label: { card(a) }.buttonStyle(.plain)
-                        }
-                    }
-                    .padding(20)
-                }
-            }
-        }
-    }
-
-    private func card(_ a: Artifact) -> some View {
-        let kind = ArtifactKind.of(a)
-        return HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(kind?.tint ?? Palette.lilac.opacity(0.6))
-                Image(systemName: kind?.symbol ?? "doc.richtext").foregroundStyle(Palette.onPastel)
-            }
-            .frame(width: 34, height: 34)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(a.title).font(Typo.label).foregroundStyle(Palette.ink).lineLimit(1)
-                if !a.summary.isEmpty { Text(a.summary).font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(2) }
-                Text("\(kind?.title ?? "Page") · v\(a.version) · \(a.updated.formatted(.relative(presentation: .named)))")
-                    .font(.system(size: 10.5)).foregroundStyle(Palette.ink3)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
-        .contentShape(Rectangle())
+        if let a = model.current { viewer(a) }
     }
 
     // MARK: Viewer
@@ -279,102 +226,19 @@ struct LibraryImage: Identifiable, Hashable {
     }
 }
 
-struct ImagesLibrary: View {
+/// One image, from the gallery.
+struct ImagePage: View {
+    let image: LibraryImage
+    let close: () -> Void
     @EnvironmentObject var app: CodeApp
-    @State private var filter: LibraryImage.Source?
-    @State private var images: [LibraryImage] = []
-    @State private var selected: LibraryImage?
 
-    private var shown: [LibraryImage] { filter.map { f in images.filter { $0.source == f } } ?? images }
-
-    var body: some View {
-        Group {
-            if let s = selected { detail(s) } else { grid }
-        }
-        .onAppear(perform: reload)
-        .onChange(of: app.sessions.map(\.updated)) { _, _ in reload() }
-        .onChange(of: app.designSession?.filesVersion) { _, _ in reload() }
-    }
-
-    private func reload() {
-        images = (LibraryImage.collect(app.sessions) + LibraryImage.collect(designs: DesignStore.loadDesigns()))
-            .sorted { $0.date > $1.date }
-        if let s = selected, !images.contains(s) { selected = nil }
-    }
-
-    private var grid: some View {
-        VStack(spacing: 0) {
-            LibraryHeader(title: "Images", subtitle: images.isEmpty ? "" : "\(images.count) from this project and your designs") {
-                Picker("", selection: $filter) {
-                    Text("All").tag(LibraryImage.Source?.none)
-                    Text("Generated").tag(LibraryImage.Source?.some(.generated))
-                    Text("Pasted").tag(LibraryImage.Source?.some(.pasted))
-                    Text("Screenshots").tag(LibraryImage.Source?.some(.screenshot))
-                }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
-            }
-            if shown.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 28)).foregroundStyle(Palette.lilacStrong)
-                    Text(images.isEmpty ? "No images yet" : "No \(filter?.rawValue.lowercased() ?? "") images").font(Typo.title).foregroundStyle(Palette.ink)
-                    Text("Images Nova generates (\"make a hero image for the landing page\") and images you paste or drop into a message collect here, from this project's sessions and from your designs.")
-                        .font(Typo.body).foregroundStyle(Palette.ink2).multilineTextAlignment(.center).frame(maxWidth: 380)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], alignment: .leading, spacing: 14) {
-                        ForEach(shown) { img in
-                            Button { selected = img } label: { tile(img) }.buttonStyle(.plain)
-                                .contextMenu { actions(img) }
-                        }
-                    }
-                    .padding(20)
-                }
-            }
-        }
-    }
-
-    private func tile(_ img: LibraryImage) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Color.clear.frame(maxWidth: .infinity).frame(height: 140)
-                .overlay { Thumbnail(path: img.path, maxPixels: 480, fill: true) }
-                .background(Palette.sidebar)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
-                .overlay(alignment: .topLeading) { badge(img.source).padding(6) }
-            Text(img.caption.isEmpty ? img.sessionTitle : img.caption).font(Typo.caption.weight(.medium)).foregroundStyle(Palette.ink)
-                .lineLimit(1).truncationMode(img.caption.contains("/") ? .middle : .tail)
-            HStack(spacing: 4) {
-                if img.design != nil {
-                    Image(systemName: "paintpalette").font(.system(size: 9.5))
-                    Text(img.sessionTitle).lineLimit(1).truncationMode(.tail)
-                    Text("·")
-                }
-                Text(img.date.formatted(.relative(presentation: .named))).fixedSize()
-            }
-            .font(.system(size: 10.5)).foregroundStyle(Palette.ink3)
-            .help(img.design != nil ? "From the design \"\(img.sessionTitle)\"" : "From the session \"\(img.sessionTitle)\"")
-        }
-        .contentShape(Rectangle())
-    }
-
-    private func badge(_ s: LibraryImage.Source) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: s == .generated ? "sparkles" : s == .screenshot ? "camera.viewfinder" : "doc.on.clipboard")
-            Text(s == .screenshot ? "Screenshot" : s.rawValue)
-        }
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(s == .generated ? Palette.onPastel : Palette.ink)
-        .padding(.horizontal, 7).frame(height: 20)
-        .background(Capsule().fill(s == .generated ? Palette.lilac : Palette.surface.opacity(0.92)))
-    }
+    var body: some View { detail(image) }
 
     private func detail(_ img: LibraryImage) -> some View {
         VStack(spacing: 0) {
             LibraryHeader(title: img.caption.isEmpty ? img.source.rawValue + " image" : img.caption,
                           subtitle: "\(img.source.rawValue) in \(img.design != nil ? "the design " : "")“\(img.sessionTitle)” · \(img.date.formatted(date: .abbreviated, time: .shortened))",
-                          onBack: { selected = nil }) {
+                          onBack: close) {
                 HStack(spacing: 12) {
                     if app.current != nil {
                         Button("Attach to message") { attach(img) }.buttonStyle(SecondaryButtonStyle(height: 26))

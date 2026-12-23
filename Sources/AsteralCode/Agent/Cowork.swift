@@ -8,8 +8,10 @@ import WebKit
 /// The user describes an outcome and picks a folder; the agent plans, works through it, and every change it makes
 /// is listed for review with Keep and Undo.
 struct CoworkOptions: Codable, Equatable {
-    /// Web access and connectors (MCP) for this task; off by default.
+    /// Full web access for this task: search, connectors (MCP) and Nova's browser; off by default.
     var web = false
+    /// Web search, reading pages and connectors, without the browser (nil: a chat from before there was search).
+    var search: Bool?
     /// The work type an older chat was made from (only its icon is still used); nil for tasks.
     var template: String?
     /// Results the user hasn't looked at yet.
@@ -29,16 +31,25 @@ struct CoworkOptions: Codable, Equatable {
     /// "Just start": the plan is approved as soon as it's written (deleting still asks).
     var autoApprove = false
 
-    init(web: Bool = false, template: String? = nil, unseen: Bool = false, brief: String? = nil, staged: Bool = false) {
+    /// One conversation for questions and work: Nova decides whether a message needs steps.
+    var flow = false
+    /// The user agreed to changes in files they already had (a plan they approved, or "Just start").
+    var consent = false
+
+    init(web: Bool = false, search: Bool? = nil, template: String? = nil, unseen: Bool = false, brief: String? = nil, staged: Bool = false, flow: Bool = false) {
+        self.search = search; self.flow = flow
         self.web = web; self.template = template; self.unseen = unseen; self.brief = brief; self.staged = staged
     }
 
-    enum CodingKeys: String, CodingKey { case web, template, unseen, kept, brief, staged, approved, queued, fasterSteps, autoApprove }
+    enum CodingKeys: String, CodingKey { case web, search, flow, consent, template, unseen, kept, brief, staged, approved, queued, fasterSteps, autoApprove }
 
     /// Every field may be missing (records from older versions).
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         web = (try? c.decodeIfPresent(Bool.self, forKey: .web)) ?? false
+        search = try? c.decodeIfPresent(Bool.self, forKey: .search)
+        flow = (try? c.decodeIfPresent(Bool.self, forKey: .flow)) ?? false
+        consent = (try? c.decodeIfPresent(Bool.self, forKey: .consent)) ?? false
         template = try? c.decodeIfPresent(String.self, forKey: .template)
         unseen = (try? c.decodeIfPresent(Bool.self, forKey: .unseen)) ?? false
         kept = (try? c.decodeIfPresent([Double].self, forKey: .kept)) ?? []
@@ -52,14 +63,14 @@ struct CoworkOptions: Codable, Equatable {
 }
 
 enum CoworkPrompt {
-    static func build(folder: URL, web: Bool, brief: String? = nil, staged: Bool = false, chat: Bool = false) -> String {
+    static func build(folder: URL, web: Bool, brief: String? = nil, staged: Bool = false, chat: Bool = false, flow: Bool = false) -> String {
         let ws = Workspace(root: folder)
         if chat {
             return """
             You are Nova, chatting with the user on their Mac. Answer directly and conversationally: short when the \
             question is short, structured when it needs it, in the user's language. When the user adds a document, \
             its text is in their message under "[Attached document: name]"; images come as images. Use what's there and \
-            say when something isn't. Never invent facts. You have no tools in a chat: for work on files (sorting, \
+            say when something isn't. Never invent facts. You can't change files in a chat: for work on files (sorting, \
             writing documents, several steps) suggest a Cowork task.
             """
         }
@@ -71,7 +82,22 @@ enum CoworkPrompt {
         You are Asteral Cowork, a careful assistant for knowledge work on the user's files on their Mac: documents, \
         spreadsheets, presentations, PDFs and notes in one folder. You finish tasks end to end.
 
-        # How a task runs
+        \(flow ? """
+        # One conversation
+        The user talks with you here, about anything. Decide from each message what it needs:
+        - A question, an idea, a chat: just answer, directly, short when the question is short, in the user's language. \
+        No tools unless the answer needs them, and no plan. An attached document's text is in the message under \
+        "[Attached document: name]".
+        - Small work (one or two changes): do it now, then say in a sentence or two what you made and where it is.
+        - Bigger work (three or more pieces): look first, then write the steps with todo_write. The steps then run one at \
+        a time, so stop after writing the list.
+        - Work that moves, overwrites or deletes the user's own files, or that could reasonably go different ways: present \
+        a short plan with exit_plan_mode after the list, before changing anything.
+        - Something you can't decide for them: ask_user with two to four choices. Don't ask what you can find out.
+        Make something the user can open (a document, deck, workbook or page) when they ask for one; don't make files \
+        for an answer that fits in the chat.
+
+        """ : "")# How a task runs
         1. Look. \(look) Read in chunks and don't load everything at once.
         2. Plan. Write the steps with todo_write: a few concrete steps, each one a piece of work you can finish on its \
         own (what it reads, what it writes). Then present the plan with exit_plan_mode: the steps, the files you will \
@@ -96,7 +122,7 @@ enum CoworkPrompt {
         whiteboard or sheet (kind) or an HTML page for a dashboard.
         """]
         parts.append(web ? "# Web\nWeb access and connectors are on for this task: use fetch_url and the connector tools when the files aren't enough. For sites that need clicking, searching or forms, use your browser (browser_open, browser_act; the user watches it in the panel). Never type passwords or payment details: ask the user to do that step in the browser panel."
-                         : "# Web\nThere is no web access for this task. Work from the files; if something needs the internet, say so.")
+                         : "# Web\nThere is no web access for this task beyond web search and connectors, when those are described below. Work from the files first; if something needs more, say so.")
         if staged {
             parts.append("# Skills\nBefore you write a deck, Word document, spreadsheet or PDF, or organize files, take notes, or work with an inbox or calendar, load the matching skill with use_skill in the step that does it. Skills:\n" + CoworkSkills.promptList())
         }
@@ -231,12 +257,24 @@ enum CoworkTools {
         f["description"] = """
         Change part of a text document (Markdown, CSV, TSV, text, JSON, HTML) by exact replacement: each edit replaces \
         old_string with new_string, which must match the file exactly and be unique (include a line or two around it). \
-        Read the document first. For Word, Excel, PowerPoint and PDF, write the whole document again with write_document.
+        Word and PowerPoint: old_string is words of one paragraph; the formatting stays. Excel: give `cells` instead of \
+        edits; only those cells change, and the rest of the file stays as it is. Read the document first. To restructure a \
+        document, or to change a PDF, write it again with write_document.
         """
+        if var p = f["parameters"] as? [String: Any], var props = p["properties"] as? [String: Any] {
+            props["cells"] = ["type": "array", "description": "Excel only: the cells to change", "items": ["type": "object", "properties": [
+                "cell": ["type": "string", "description": "Like B2"],
+                "value": ["type": "string", "description": "A number, a text, a formula like =SUM(B2:B9), or empty to clear it"],
+                "sheet": ["type": "string", "description": "The sheet's name (the first sheet when left out)"],
+            ], "required": ["cell", "value"]]] as [String: Any]
+            p["properties"] = props
+            p["required"] = ["path"]
+            f["parameters"] = p
+        }
         return ["type": "function", "function": f]
     }()
 
-    /// File types edit_document changes (everything else is rewritten with write_document).
+    /// Text files edit_document changes as text (Office files go through OfficeEdit).
     static let editableTypes: Set<String> = ["md", "markdown", "csv", "tsv", "txt", "json", "html", "htm"]
 
     static let lookAt = fn("look_at", """
@@ -455,7 +493,7 @@ enum DocumentWriter {
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    private static func zip(_ stage: URL, to url: URL) throws {
+    nonisolated static func zip(_ stage: URL, to url: URL) throws {
         try? FileManager.default.removeItem(at: url)
         let items = (try FileManager.default.contentsOfDirectory(atPath: stage.path)).sorted()
         let r = try Workspace.run("/usr/bin/zip", ["-X", "-D", "-r", "-q", url.path] + items, cwd: stage, timeout: 120)

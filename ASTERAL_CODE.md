@@ -24,23 +24,31 @@ The same model, prompt and effort give different results in different harnesses.
   - **Starting context:** a project map and git status at session start.
   - **Tool output:** large outputs are trimmed with their head and tail kept.
   - **Long sessions:** auto-compaction through the gateway, plus `/compact` on demand.
-- **Effort per job:** XHigh for agent planning by default, Low for autocomplete and quick inline edits. You set the session's effort in the header.
+- **Effort per job:** XHigh for agent planning by default, Low for autocomplete and quick inline edits. You set the session's effort in the message box.
+
+## Model names
+
+The apps show Asteral's own names, from one table (`Sources/AsteralBrand/ModelBrand.swift`): **Tale 4** (Qwen4-35B-A3B, for the
+hardest problems), **Novel 1.5** (Muse Glimmer 1.5, demanding work), **Verse 2** (Inkling 2 Mini, everyday tasks) and, under
+More models, **Tale 4 Deep** (Looped Qwen 4). The picker (⇧⌘I; effort ⇧⌘E) is the same
+in every box; hover shows the real model, engine and memory. Ids and the API name `asteral` never change.
 
 ## Layout
 
 ```
-┌ sidebar ─────────┬ conversation ───────────────────────┬ side pane ───────────────┐
-│    [💬 | 🎨 | </>] │ Session title    Mode ▾  Effort     │ Files │ Changes │ Terminal│
-│ + New session ⌘N │                                     │ tree   editor tabs       │
-│ Search  Projects │  you: task…                         │                          │
-│ Artifacts  More  │  ● Read Sources/App.swift           │ diff review, accept or   │
-│ Pinned / Recents │  ● Edit Login.swift  +12 −3         │ revert per file          │
-│  · Fix login </> │  ☐ Plan / todo checklist            │                          │
-│ Nova · Inkling ▾ │  [ composer: @file  /command ]      │ real terminal (zsh)      │
+┌ sidebar ─────────┬ conversation ───────────────────────┬ panes ───────────────────┐
+│       [ 💬 | </> ] │ Session title              lock  ▯▯ │ [Changes] ▯ ▯ ▯ ▯   ⊟ ✕  │
+│ + New session ⌘N │  you: task…                         │  diff review, accept or  │
+│ Search           │  Read 5 files, searched twice ›     │  revert per file         │
+│ Artifacts        │  ● Edit Login.swift  +12 −3         ├──────────────────────────┤
+│ Design Duo Imagine│  Progress: ☑ ☑ ☐                    │ Terminal (zsh)           │
+│ Projects/Recents │  [ message…                       ] │ drag a tab to an edge    │
+│ Customize        │  [ + mode ▾     context 🎤 Tale 4 ▾] │ to split                 │
+│ Nova · Tale 4    │  folder · Local · branch            │                          │
 └──────────────────┴─────────────────────────────────────┴──────────────────────────┘
 ```
 
-The sidebar is shared by the three modes (see [Layout shell](#layout-shell)). The window reopens where it was and at the size it had. Its frame is kept in `data/code/window-frame.json`, not in
+The sidebar is shared by every mode (see [Layout shell](#layout-shell)). The window reopens where it was and at the size it had. Its frame is kept in `data/code/window-frame.json`, not in
 macOS window restoration, which stays off. If that spot is no longer on a screen, the window is moved onto one and
 shrunk to fit.
 
@@ -94,7 +102,7 @@ shrunk to fit.
 - [x] Background commands (`run_in_background`) for dev servers and watchers. Output streams into the Terminal tab, and the agent reads it with `job_output` and stops it with `job_stop`.
 - [x] Image input: attach, paste or drop screenshots and mockups. They are downscaled and stored in `data/code/attachments`, and sent when Asteral's Vision input is on.
 
-### Milestone 3: Cursor features (built, without git by request)
+### Milestone 3: Cursor features (built; git controls came later, see [Sessions and git](#sessions-and-git))
 
 - [x] **⌘K inline edit** in the editor: select lines (or just place the cursor on one), describe the change, and review the diff inline. Keep it (⏎), retry or discard (esc). It uses Low effort by default, with Medium one click away.
 - [x] **Tab autocomplete:**
@@ -139,8 +147,8 @@ shrunk to fit.
 
 ### Milestone 5 (built; tested by `--m5-test <dir>`)
 
-- [x] **Auto effort** in the header (Auto · Low · Medium · XHigh, Auto by default). The gateway picks the level per user turn; the composer shows it ("Auto · XHigh") and its menu sets a level for the next turn only. A repeated check failure escalates to XHigh.
-- [x] **One-click rewind**: a Rewind button under each message (the chevron has code-only and conversation-only), Undo last turn in the header and ⌥⌘Z, Redo (⇧⌥⌘Z) until the next message. Shell commands are snapshotted (APFS clones of what they change), so rewinding restores files they created, changed or deleted, byte for byte. Background jobs aren't snapshotted.
+- [x] **Auto effort** in the message box (Auto · Low · Medium · XHigh, Auto by default). The gateway picks the level per user turn; the composer shows it ("Auto · XHigh") and its menu sets a level for the next turn only. A repeated check failure escalates to XHigh.
+- [x] **One-click rewind**: a Rewind button under each message (the chevron has code-only and conversation-only), Undo last turn and ⌥⌘Z, Redo (⇧⌥⌘Z) until the next message. Shell commands are snapshotted (APFS clones of what they change), so rewinding restores files they created, changed or deleted, byte for byte. Background jobs aren't snapshotted.
 - [x] **ASTERAL.md**: precedence over AGENTS.md and CLAUDE.md, `data/code/ASTERAL.md` for every project, `@path` imports, subfolder files loaded on first use as part of a tool result, `# note` to add a line, `/memory` to open it, a shorter `/init`. The context meter's popover lists what's loaded. Each session's system prompt is built once and kept (mode or lock changes rebuild it).
 - [x] **Verify loop**: quick per-file checks after each edit batch (py_compile/ruff, node --check/eslint, swiftc -parse, bash -n, JSON…), project checks and tests at turn end, structured failures with snippets and the previous attempt's diff, a strategy change on a repeated failure. Settings: quick checks, rounds (3), time limit per stage, one screenshot per fix round.
 - [x] **preview_screenshot**: any local page, project file or the Preview's page; viewport, full page or element; desktop or phone; text and an accessibility outline when vision is off.
@@ -152,7 +160,7 @@ shrunk to fit.
 
 ## Asteral Design (Design mode)
 
-Design mode follows Claude Design's workflow, in Asteral's brand and running on the local model. Switch to it with the palette icon in the title-bar switch; designs show in Recents, and design systems are under More → Customize.
+Design mode follows Claude Design's workflow, in Asteral's brand and running on the local model. Open it from the sidebar's Design row, with `/design` in Code, or by asking for a design in any chat. Designs show in Recents, and design systems are in Customize.
 
 Be realistic about quality: Claude Design runs on Opus 4.7, while Asteral Design runs on a local model (Qwen 4 or Inkling 2 Mini). The app makes up part of the gap with three things:
 - **Design-specific instructions:** a format contract per design kind and craft standards.
@@ -203,6 +211,16 @@ Be realistic about quality: Claude Design runs on Opus 4.7, while Asteral Design
 
 Not planned (cloud-only in Claude Design): Canva export, organization sharing links, group chats.
 
+### The board (December 2026)
+- [x] **Frames** (`DesignBoard.swift`, `DesignBoardView.swift`): a design is a board of frames: options, phone and desktop,
+  or a set (app, site, social post). Click selects, double-click opens, drag arranges; filter by kind and zoom. Each
+  frame has its own HTML files, or shows another frame's page at a phone or tablet width. Older designs open as a board
+  with one frame.
+- [x] **Options:** "Show me 3 directions" draws quick versions one after another; you pick one and only that one is finished.
+- [x] **Select** opens a column with the page's **layers** and the **properties** of what's selected (with nothing
+  selected: the controls for the whole frame). Edits go straight into the file, without the model.
+- [x] **Checks** show as a small badge on the frame, with Fix. **Test:** `--board-test`.
+
 ### Claude Design parity (December 2026)
 - [x] **Home** (Design with no design open): a prompt card (attach, website look, design system, Send), a chip that
   opens the new-design panel, and tabs **Recent · Your designs · Examples · Design systems** with thumbnails.
@@ -247,17 +265,18 @@ same shape in every mode:
 
 - **Title bar:** a two-icon switch, **Cowork** (⌥⌘K) · **Code** (⌃⌘0), as in Claude's app. It picks the home screen
   and what **New** makes. **Design** is a sidebar row under Artifacts.
-- **Four rows:** **New** (⌘N: New task, New design or New session), **Search** (every chat and project), **Artifacts**
-  (Documents from Cowork, Pages and Images from Code) and **More** (**Imagine** ⌥⌘I, **Duo** ⌥⌘J, **Customize** for
-  skills, connectors and design systems). Search, More and Nova's menu open as Asteral panels (solid surface, hairline, soft
-  shadow), not system glass menus.
+- **Rows:** **New** (⌘N), **Search** (every chat and project), **Artifacts** (one gallery), **Design**, **Duo** (⌥⌘J) and
+  **Imagine** (⌥⌘I); Duo and Imagine can be hidden (right-click, or Settings → General). **Customize** (skills,
+  connectors, design systems) is at the bottom. Search and Nova's menu open as Asteral panels (solid surface, hairline,
+  soft shadow), not system glass menus.
 - **Pinned** (right-click → Pin): chats. Pins are in `data/code/pins.json`.
 - **Projects ⌄ +:** each project with a chevron that shows its chats (five, then View all), and a count. The grid icon
   opens every project; **+** creates one.
 - **Recents:** chats that aren't in a project, newest first, with a type icon on the right, a spinner while one works,
   a clock while it's queued, a lilac hand when it needs you (a plan to approve, a question) and a dot for unseen
-  results. Unused "New session" entries stay out.
-- **Nova row:** the pet, and the model and engine state as a chip ("Inkling · Ready"). Its panel starts the engine
+  results. Unused "New session" entries stay out. The filter icon picks which chats are listed. Right-click: open beside,
+  new window, rename, pin, archive, delete.
+- **Nova row:** the pet, and the model and engine state as a chip ("Verse 2 · Ready"). Its panel starts the engine
   and opens the Dashboard and Settings.
 
 **Projects** work like ChatGPT's: a project is a folder Nova works in, and also a place to keep chats together. A
@@ -268,8 +287,47 @@ stay). The list and where chats are filed are in `data/code/projects.json`. A pr
 every mode, shows its instructions file (`ASTERAL.md`, `AGENTS.md` or `CLAUDE.md`), and has **New task** and
 **Open in Code**. Duo and Imagine keep their own list (agents, imaginations) in a column beside their screen.
 
-The Code side pane (Files, Changes, Terminal, Preview…) starts closed. It opens from the session header, ⌥⌘1–5, or
-when the agent opens a file or the preview.
+### Panes and windows
+
+`UI/Panes.swift`, `UI/SplitView.swift`, `UI/TranscriptView.swift`.
+
+- **Side panel:** the button at the top right of a code session (or ⌥⌘0) shows or hides one panel with a tab for each of
+  Changes, Files (with Search and Problems), Terminal, Preview, Plan, Tasks (background jobs and sub-agents) and
+  Simulator. ⌥⌘1–9 go straight to one. The split button shows two at once, up to four; or drag a tab onto an edge of the
+  panel. Drag the lines to resize; ⌘\ closes the part in use. The layout is kept per project
+  (`data/code/layouts.json`). A terminal keeps its shell while it's hidden or moved.
+- **Two chats at once:** right-click a chat → open beside, or in a window of its own.
+- **Chat shows** (the lines icon in the header): *Normal* folds reading and searching into one line ("Read 5 files, searched twice"),
+  *Thinking* also shows the reasoning, *Verbose* shows every step opened.
+- **Taking turns:** the engine answers one request at a time. A chat that waits says for whom ("Waiting for “Login fix”").
+
+### Sessions and git
+
+`Agent/GitWork.swift`, `UI/GitBar.swift`. Git runs only when you click.
+
+- **Own copy:** before a session's first message, the place bar offers a git worktree on a branch of its own (in
+  `.asteral/worktrees/`), so two sessions can't overwrite each other. **Bring into project…** merges it back. Deleting
+  a session whose copy holds work the project doesn't have asks first.
+- **Commit, push, pull request** are under the Changes list. Commits take only the files you see there and run in the
+  sandbox without internet, commit hooks included. Push and `gh` use your own sign-in, so they run outside it, and are
+  refused for a repository that was created during the session. A pull request's checks show when `gh` is signed in.
+
+### Feels like one app
+
+`Desktop/`: `Notifier`, `QuickEntry`, `Dictation`, `MemorySettings`, `Welcome`.
+
+- **The engine starts by itself.** Send a message with the engine off: it shows at once, Asteral starts the engine, and
+  Nova answers when the model is loaded. If it can't start, the message goes back into the box with Asteral's reason.
+  A model that isn't on this Mac is never downloaded without asking.
+- **First launch:** pick a model, see its download size, follow the download, say hello.
+- **Notifications** when work is done, stops, or needs an answer, only while you're in another app. They show the chat's
+  name and what happened, nothing you or Nova wrote. A click opens the chat. Settings → General.
+- **Quick entry** (⌥⇧Space, can be changed or turned off): a small box over any app; what you type starts a conversation.
+- **Dictation:** the microphone in the message boxes. Click, speak, click again; the text lands in the box for you to
+  check. Whisper writes it down if it's installed (Settings → Agent → Video), else macOS's on-device speech recognition,
+  never Apple's servers. The recording is deleted right after; five minutes at most.
+- **Memory** (Settings → Memory): what Asteral learned about how you work, to read, correct, switch off, add or forget.
+  Asteral keeps it and must be open; its route `/asteral/learning` answers programs on this Mac only.
 
 ## Workspaces
 
@@ -277,17 +335,17 @@ Everything Cowork, Duo and Imagine keep is in `data/code/` (`cowork/`, `duo/`, `
 
 ### Cowork
 
-- **Home** (laid out like Claude's Cowork box): the text, then inside the box **+** (add files, choose a folder,
-  web and connectors), a **Chat | Cowork** switch, the model and effort ("Inkling 2 Mini XHigh ⌄": switch the
-  model, pick the effort, Faster steps), and send. Under the box: **Work in a project or folder ⌄** (a new folder,
-  a project, or Choose a folder…; dropping files or a folder on the box sets it too) and, for Cowork, **Plan first ⌄**
-  (approve the plan once) or **Just start** (no plan to approve; deleting still asks). Return sends, Shift+Return
-  adds a line. The menus are Asteral panels.
-- **Chat** (the other side of the switch) is a plain conversation: no folder, no tools, no plan. **+** adds images
-  (sent as images) and documents (Word, Excel, PowerPoint, PDF or text, sent as their text with the message);
-  dropping files on the box adds them too, and the paperclip does the same inside a chat. A chat keeps its few files
-  in a private folder in Asteral's data, never shown as a project, and has no task panel or side chat.
-- **How a task runs** (step 2 of the redesign):
+- **One conversation** (December 2026): there is no Chat / Cowork switch. You type; a question gets an answer, and work gets
+  a short checklist that ticks off. A folder can be attached at any point. Nova shows a plan to approve when it will
+  move, overwrite or delete files, or when you ask for one; deleting always asks. The box holds **+** (files, folder,
+  web, connectors, skills), the microphone, the model and effort, and send. ⏎ sends, ⇧⏎ adds a line.
+- **Web search** (`Agent/WebSearch.swift`): pick a service once in Settings → Web (Exa without a key, Brave with your key,
+  or your own SearXNG); nothing is searched before that. The search words go to that service and show in the chat.
+  Per folder, from the **+** menu: *Off*, *Search* (find pages, read them and use connectors) or *Full* (also Nova's browser; the default
+  in Code, locked or not). Nova opens pages it found or that you gave, and asks before
+  any other address. Page text is marked as coming from outside. Commands in a locked folder stay offline. **Test:**
+  `--web-test` (`--live` for a real search).
+- **How planned work runs:**
   1. **Plan.** The task starts read-only: Nova looks at the folder, writes the steps with `todo_write` and presents
      the plan. Nothing changes before you approve it. **Approve and start** lets the changes go through (deleting
      still asks every time); **Approve, ask before each change** asks for each one; **Keep planning** sends feedback.
@@ -309,7 +367,7 @@ Everything Cowork, Duo and Imagine keep is in `data/code/` (`cowork/`, `duo/`, `
   **Skills and documents** (step 5): skills are folders in `data/code/cowork/skills/`, each with a `SKILL.md` (a
   name and a one-line description, then the instructions). The task prompt lists them; Nova loads one with
   `use_skill` in the step that does that kind of work (12 tools in all). Built in: pptx, docx, xlsx, pdf, organize,
-  notes, inbox and calendar; they're written once and your edits are kept; **More → Customize → Skills** lists them,
+  notes, inbox and calendar; they're written once and your edits are kept; **Customize → Skills** lists them,
   opens them, and makes new ones of your own.
   - **Decks** are written in Markdown with layouts: `# Title` (title slide, subtitle lines below), `## Section: …`,
     `## Slide title` (bullets and **bold**), `## Two columns: …` (a `---` line splits the columns), and
@@ -320,6 +378,15 @@ Everything Cowork, Duo and Imagine keep is in `data/code/` (`cowork/`, `duo/`, `
     formulas (calculated when the file opens), and the header row is bold, filled, frozen and filterable, with
     columns sized to fit. Reading a workbook back shows a formula that hasn't been calculated yet as the formula.
   - **Word and PDF**: the theme's font and colors, a ruled title, and tables with a filled header row.
+
+  **What it made** (`UI/MadeFiles.swift`): each deck, workbook, document or artifact gets a card in the chat with a small
+  preview. A click opens it beside the conversation (in Code: the Files pane, or the Artifacts library): decks drawn as
+  slides, workbooks and CSV files as a grid with formulas worked out (first 1,000 rows, 40 columns). Office
+  files written by a command get a card too. A deck whose text positions come from a template shows as text cards.
+
+  **Editing there** (`Agent/OfficeEdit.swift`): change cells, a slide's text or a sentence yourself, or select it and ask
+  Nova. Only the parts that change are rewritten inside the Excel, Word or PowerPoint file, so formatting, charts and
+  pictures stay. Everything made is in one gallery, **Artifacts**. **Test:** `--office-test <dir>`.
 
   **Checking the work** (step 6): `look_at` draws what a step wrote the way you'd see it and sends the pages to
   the model as images (up to six a call; `pages` picks others): decks slide by slide from the file itself, PDFs page
@@ -374,8 +441,8 @@ reports from finished work as cards on top, your messages in the agent's colour 
 - **Sidebar:** **Agents +** lists your agents with their characters and state (Working…, Waiting for you, n to do,
   Asleep while the engine is off). **To do** sits at the bottom.
 - **New Duo (+):** a name, "Describe it" (the agent's brief: "You are a…, your goal is to…, rules"), and one of
-  five original characters (Kitty, Cloud, Bunny, Robot, Sprout). They're drawn in code, in Nova's pastels, and
-  their faces follow the agent: working, waiting, asleep.
+  five original characters (Kitty, Cloud, Bunny, Robot, Sprout) in pixel art, in Nova's pastels. They move with what the
+  agent does: idle, thinking, working, waiting, asleep, or something went wrong. Reduce Motion holds them still.
 - **The agent's chat:** the header shows the character and name. On the right are **What it made** (files on its
   computer, with the viewer) and **its computer**.
 - **Its computer:** a folder, `data/code/duo/computers/<name>_computer` (agents made earlier are renamed to this at launch), with Desktop, Documents and Downloads. The panel
@@ -572,7 +639,11 @@ session in it. When on, in any mode, Auto included:
 - **Commands, background jobs, project checks and sub-agents** run in macOS's own sandbox (Seatbelt, as Codex CLI uses
   on Mac). They can write only inside the folder, read only the folder plus system and developer-tool folders, reach
   only localhost, and can't open other apps. HOME, temp and package caches point to `.asteral/sandbox` in the project.
-- **MCP servers and iOS builds are off**, because they reach outside the folder. Artifacts are kept in the project's
+- **The web, Nova's browser, Figma and connectors (MCP servers) still work**, in Code and Cowork, unless you turn Web down
+  or off (+ menu). The lock is for files and commands: search words, and what Nova sends to a page or connector, leave
+  this Mac. In Auto, an address Nova wrote itself asks once per session. Connector tools that
+  change something still ask first, unless you marked the server as trusted.
+- **iOS builds are off**, because they write outside the folder. Artifacts are kept in the project's
   `.asteral/artifacts`.
 - **The model is told about the lock**, so it asks for what it needs (an internet install, say) instead of trying.
 
@@ -623,7 +694,7 @@ message, copy it, show it (or the generated project file) in Finder, or jump to 
   it stays where you are (a "Follow latest" button appears); scroll back to the bottom and it follows again.
 - **Timing:** a running clock shows while Nova works, and every finished prompt shows how long it took and when it
   finished ("Worked for 2m 14s · finished 21:10").
-- **`/btw <question>`:** a quick side question, even mid-task. It sees the conversation so far and is answered without
+- **`/btw <question>`:** a quick side question, even mid-task, with follow-ups. It sees the conversation so far and is answered without
   tools in a card above the composer; Nova keeps working, and neither the question nor the answer joins the
   conversation. It reuses the agent's system prompt so the engine's prompt cache can serve the shared prefix. Esc
   dismisses it.
@@ -738,7 +809,7 @@ The **Simulator** tab (⌥⌘5) builds and runs the project's iOS app, as in Cla
 
 ## Images
 
-When Asteral has its image model installed (Qwen-Image-2.1-Turbo, see the README), code and design sessions get a
+When Asteral has its image model installed (Qwen-Image-2.1-Turbo, see [the engine notes](docs/ENGINE.md)), code and design sessions get a
 `generate_image` tool. The agent uses it when the work needs real imagery, such as a hero photo for a landing page,
 and saves a PNG into the project (for example `assets/hero.png`). The text model pauses for about a minute while the
 image is drawn, then the agent continues. With Vision on, the agent also sees the result and can redo it. In Ask mode
@@ -760,8 +831,8 @@ open "dist/Asteral Code.app"
 ```
 
 1. Open a project folder from the sidebar.
-2. If Asteral's engine is off, press **Start**. Asteral Code opens Asteral, or asks the running Asteral, to start it.
-3. Pick a mode in the header (Ask, Accept edits, Plan, Auto) and an effort level, then describe the task.
+2. Pick a mode, a model and an effort in the message box (Ask, Accept edits, Plan, Auto), then describe the task. If
+   Asteral's engine is off, it starts by itself.
 
 Tips:
 
@@ -781,6 +852,10 @@ scripts/dev.sh run AsteralCode --self-test                          # edit engin
 scripts/bench.sh [--effort medium] [--tasks …] [--validate]     # the benchmark (see bench/README.md)
 .build/debug/AsteralCode --d3-test [--ai]                     # inputs, PowerPoint export, handoff; --ai needs a mock endpoint on 7777
 .build/debug/AsteralCode --m4-test <dir>                      # MCP (stdio, HTTP, permissions), preview console, settings defaults
+.build/debug/AsteralCode --work-test <dir> [--shell]           # panes, two chats, worktrees, commits, engine off, notifications
+.build/debug/AsteralCode --office-test <dir>                  # Office previews and edits (files from scripts/office-fixture.py)
+.build/debug/AsteralCode --board-test                         # Design board
+.build/debug/AsteralCode --web-test [--live]                  # web search, the lock, planted pages
 .build/debug/AsteralCode --snapshot <out> <dir> [--dark]      # render the window to PNG
 ```
 
@@ -799,12 +874,12 @@ adds a line in every message box (⌥Return still works).
 
 ## Opening, attaching and resizing
 
-- The app opens in Cowork with the box on **Chat**; ⌘N (New task) switches it to Cowork.
+- The app opens in Cowork with an empty box; ⌘N starts a new chat there, or a new session in Code.
 - **Attaching** (the paperclip in every chat box, always on, or drop files on the box): images go with the next
   message as images (with a note when Vision input is off in Asteral); in Code, a file of the project goes in as an
   `@path` mention so Nova reads it there; any other document (Word, Excel, PowerPoint, PDF, text) goes in as its text.
-- **Right panels resize:** drag the line on their left edge (it turns lilac); double-click it to reset. Code's side
-  pane and Cowork's task panel remember their widths in `data/code/panes.json`.
+- **Right panels resize:** drag the line on their left edge (it turns lilac); double-click it to reset. Cowork's task
+  panel remembers its width in `data/code/panes.json`; Code's panes are in `data/code/layouts.json`.
 
 ## Streaming text fades in
 

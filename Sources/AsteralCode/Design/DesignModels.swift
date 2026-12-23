@@ -93,7 +93,13 @@ struct DesignProject: Codable, Identifiable, Equatable {
     /// Slide decks: Nova writes speaker notes in each slide (`<aside class="notes">`), from the new-design panel.
     var speakerNotes: Bool?
 
-    var folder: URL { DesignStore.designsRoot.appendingPathComponent(id.uuidString, isDirectory: true) }
+    /// Set only on a frame's view of the design (`at(_:on:)`), never saved: its folder under frames/ and page width.
+    var sub: String?
+    var frameWidth: Int?
+
+    /// The design's own folder, which is also its first frame's.
+    var rootFolder: URL { DesignStore.designsRoot.appendingPathComponent(id.uuidString, isDirectory: true) }
+    var folder: URL { sub.map { rootFolder.appendingPathComponent("frames/\($0)", isDirectory: true) } ?? rootFolder }
     var entry: URL { folder.appendingPathComponent("index.html") }
 }
 
@@ -171,6 +177,7 @@ enum DesignStore {
     }
 
     static func save(_ d: DesignProject) {
+        guard d.sub == nil, d.frameWidth == nil else { return } // a frame's view: the design's record isn't its to change
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try? FileManager.default.createDirectory(at: d.folder, withIntermediateDirectories: true)
         try? enc.encode(d).write(to: d.folder.appendingPathComponent("design.json"), options: .atomic)
@@ -187,6 +194,13 @@ enum DesignStore {
         let fm = FileManager.default
         try? fm.createDirectory(at: d.folder.appendingPathComponent("assets"), withIntermediateDirectories: true)
         installRuntime(in: d.folder, system: system)
+        writeStarter(in: d.folder, title: title, kind: kind)
+        save(d)
+        return d
+    }
+
+    /// The placeholder page of a new frame, which Nova replaces.
+    static func writeStarter(in folder: URL, title: String, kind: DesignKind) {
         let starter = kind == .motion ? motionStarter(title) : """
         <!doctype html>
         <html lang="en">
@@ -205,16 +219,14 @@ enum DesignStore {
         </body>
         </html>
         """
-        try? starter.write(to: d.entry, atomically: true, encoding: .utf8)
+        try? starter.write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
         if kind == .motion {
             // A motion piece is one self-contained index.html (the motion-design skill); the player sits beside it.
-            try? MotionKit.js.write(to: d.folder.appendingPathComponent(MotionKit.fileName), atomically: true, encoding: .utf8)
+            try? MotionKit.js.write(to: folder.appendingPathComponent(MotionKit.fileName), atomically: true, encoding: .utf8)
         } else {
-            try? "/* Design styles */\n".write(to: d.folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
-            try? "// Design behaviour\n".write(to: d.folder.appendingPathComponent("script.js"), atomically: true, encoding: .utf8)
+            try? "/* Design styles */\n".write(to: folder.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
+            try? "// Design behaviour\n".write(to: folder.appendingPathComponent("script.js"), atomically: true, encoding: .utf8)
         }
-        save(d)
-        return d
     }
 
     /// The starting index.html of a motion design: an empty 1920×1080 stage, the runtime and the motion player. Nova

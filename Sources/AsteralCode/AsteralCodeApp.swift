@@ -28,10 +28,8 @@ final class CodeApp: ObservableObject {
     @Published var coworkFolder: URL?
 
     // MARK: Workspaces
-    /// Cowork mode (`.cowork`); nil for Code or Design. Duo and Imagine are pages now. The app opens in Cowork, on Chat.
+    /// Cowork mode (`.cowork`); nil for Code or Design. Duo and Imagine are pages now. The app opens in Cowork.
     @Published var space: WorkspaceKind? = .cowork
-    /// Chat or Cowork in the home box (Chat when the app opens; New task switches to Cowork).
-    @Published var homeKind: CoworkHome.Kind = .chat
     /// Cowork's Connectors or Artifacts page instead of a work chat.
     @Published var coworkPage: CoworkPage?
     let duo = DuoModel()
@@ -43,6 +41,8 @@ final class CodeApp: ObservableObject {
     @Published var designs: [DesignProject] = []
     @Published var systems: [DesignSystem] = []
     @Published var openDesign: DesignProject?
+    /// The open design's frame on the canvas; nil shows its board.
+    @Published var openFrame: String? = BoardFrame.main
     @Published var openSystem: DesignSystem?
     @Published var designSession: AgentSession?
     @Published var showNewDesign = false
@@ -51,10 +51,22 @@ final class CodeApp: ObservableObject {
     @Published var project: URL?
     @Published var sessions: [SessionRecord] = []
     @Published var current: AgentSession?
-    /// Closed until you open it (the header button, ⌥⌘1–5) or the agent opens a file or the preview.
-    @Published var sidePane: SidePaneTab?
+    /// The chat beside the main one (UI/SplitView.swift), and those in windows of their own.
+    @Published var beside: AgentSession?
+    @Published var windowed: Set<UUID> = []
+    var showWindow: ((UUID) -> Void)?
+    var closeWindow: ((UUID) -> Void)?
+    /// The panes beside the code chat, kept per project; empty until you open one (View menu, ⌥⌘1–7) or the agent
+    /// opens a file or the preview.
+    @Published var panes = PaneLayout() { didSet { if panes != oldValue, let project { panes.save(project.path) } } }
+    /// The panes ⌥⌘0 hid.
+    var hiddenPanes: PaneLayout?
+    /// The pane last clicked or opened: ⌘\ closes it.
+    @Published var focusedPane: SidePaneTab?
+    @Published var draggedPane: SidePaneTab?
+    @Published var filesMode: FilesMode = .files
     /// The Library pages (shown through the Artifacts and Dashboard pages).
-    enum LibraryPage: String { case artifacts, images, dashboard }
+    enum LibraryPage: String { case artifacts, dashboard }
     @Published var openFiles: [URL] = []
     @Published var activeFile: URL?
     /// A line to reveal once the file's editor is showing (from Search and Problems).
@@ -87,6 +99,8 @@ final class CodeApp: ObservableObject {
             _ = NSApp.delegate?.applicationShouldHandleReopen?(NSApp, hasVisibleWindows: false)
         }
         guard let session else { return }
+        if windowed.contains(session.id) { showWindow?(session.id); return }
+        if beside?.id == session.id { page = nil; if mode == .design { switchMode(.code) }; return }
         if session.record.purpose == "code", sessions.contains(where: { $0.id == session.id }) {
             switchMode(.code)
             select(session.id)
@@ -116,12 +130,12 @@ final class CodeApp: ObservableObject {
     /// Starts a Cowork task in a folder: it looks, plans, waits for approval, then works through the steps. Tasks run
     /// one at a time on the engine; while another one works, this one waits in the queue.
     @discardableResult
-    func startCowork(outcome: String, folder: URL, web: Bool, fasterSteps: Bool = false, effort: String? = nil, planFirst: Bool = true) -> AgentSession {
+    func startCowork(outcome: String, folder: URL, web: WebLevel, fasterSteps: Bool = false, effort: String? = nil, planFirst: Bool = true) -> AgentSession {
         var r = SessionRecord(project: folder.standardizedFileURL.path)
         r.purpose = "cowork"
         r.mode = .plan
         r.effort = effort ?? settings.defaultEffort
-        r.cowork = CoworkOptions(web: web, staged: true)
+        r.cowork = CoworkOptions(web: web == .full, search: web == .search, staged: true)
         r.cowork?.fasterSteps = fasterSteps
         r.cowork?.autoApprove = !planFirst
         let busy = coworkBusy
@@ -139,14 +153,78 @@ final class CodeApp: ObservableObject {
         return s
     }
 
+    /// When a conversation asks before it changes things.
+    enum AskFirst: String, CaseIterable {
+        case auto, plan, start
+        var title: String { self == .auto ? "Ask when it matters" : self == .plan ? "Plan first" : "Just start" }
+        var detail: String {
+            switch self {
+            case .auto: return "Before changing files you already had"
+            case .plan: return "Shows a plan before any work"
+            case .start: return "No plan, no questions about changes"
+            }
+        }
+    }
+
+    /// A new conversation from the box: a question, or work, with or without a folder. Nova decides what it needs.
+    @discardableResult
+    func startConversation(_ message: String, folder: URL?, attachments: [URL] = [], web: WebLevel, ask: AskFirst, fasterSteps: Bool = false, effort: String) -> AgentSession {
+        let root = folder ?? ChatAttachments.folder()
+        // Without a folder, the files come into the conversation's own, so Nova can work on copies of them.
+        if folder == nil {
+            for u in attachments { try? FileManager.default.copyItem(at: u, to: root.appendingPathComponent(u.lastPathComponent)) }
+        }
+        var r = SessionRecord(project: root.standardizedFileURL.path)
+        r.purpose = "cowork"
+        r.mode = ask == .plan ? .plan : .acceptEdits
+        r.effort = effort
+        r.cowork = CoworkOptions(web: web == .full, search: web == .search, staged: true, flow: true)
+        r.cowork?.fasterSteps = fasterSteps
+        r.cowork?.consent = ask == .start
+        // Work in a folder waits its turn behind other work; a conversation without one can start right away.
+        let wait = folder != nil && coworkBusy
+        if wait {
+            r.cowork?.queued = message
+            r.title = String(message.split(separator: " ").prefix(8).joined(separator: " "))
+        }
+        SessionStore.save(r)
+        let s = liveSession(r)
+        coworkCurrent = s
+        coworkPage = nil
+        coworkFolder = nil
+        let (images, text) = ChatAttachments.prepare(attachments)
+        if !text.isEmpty { s.attachContext(text) }
+        if wait { s.attachments += images } else { s.send(message, images: images) }
+        reloadCowork()
+        return s
+    }
+
+    /// Gives a conversation another folder to work in; everything said so far stays.
+    func moveCowork(_ s: AgentSession, to folder: URL) {
+        guard !s.running, s.isCowork else { return }
+        s.save()
+        var r = s.record
+        r.project = folder.standardizedFileURL.path
+        r.systemPrompt = nil; r.systemKey = nil
+        SessionStore.save(r)
+        live[r.id] = nil
+        let n = liveSession(r)
+        n.draft = s.draft
+        n.attachments = s.attachments
+        n.folderChanged()
+        if coworkCurrent?.id == r.id { coworkCurrent = n }
+        reloadCowork()
+        shell.reload(self)
+    }
+
     /// A plain chat from the Cowork box: no folder, no tools, no plan; images and documents can come with a message.
     @discardableResult
-    func startChat(_ message: String, attachments: [URL] = [], effort: String) -> AgentSession {
+    func startChat(_ message: String, attachments: [URL] = [], effort: String, search: Bool = true) -> AgentSession {
         var r = SessionRecord(project: ChatAttachments.folder().path)
         r.purpose = "cowork"
         r.mode = .ask
         r.effort = effort
-        r.cowork = CoworkOptions(template: "chat")
+        r.cowork = CoworkOptions(search: search, template: "chat")
         SessionStore.save(r)
         let s = liveSession(r)
         coworkCurrent = s
@@ -193,11 +271,14 @@ final class CodeApp: ObservableObject {
 
     init() {
         MCPManagerHolder.current = mcp
+        // A model switch waits for work that's running, in any chat.
+        engine.busy = { [weak self] in self?.isAnySessionRunning ?? false }
         // Resolve the login shell's PATH off the main thread before anything needs it.
         DispatchQueue.global(qos: .utility).async { _ = Shell.environment }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.live.values.forEach { $0.stop(); $0.jobs.stopAll() }
+                TerminalView.endAll()
                 SafeAgentsGate.shared.stopAll()
                 self?.mcp.stopAll()
             }
@@ -230,11 +311,18 @@ final class CodeApp: ObservableObject {
         NotificationCenter.default.addObserver(forName: .asteralOpenArtifact, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self, let id = note.object as? String else { return }
+                // A Cowork task's artifact opens beside its chat.
+                if let sid = note.userInfo?["session"] as? UUID, let task = self.coworkCurrent, task.id == sid {
+                    self.artifacts.reload(project: task.workspace.root)
+                    self.artifacts.open(id)
+                    task.showMade = MadeRequest(thing: .artifact(id))
+                    return
+                }
                 // Only for the session on screen: another session's artifact waits in the Library.
                 if let sid = note.userInfo?["session"] as? UUID, self.current?.id != sid { self.artifacts.reload(project: self.project); return }
                 self.artifacts.reload(project: self.project)
                 self.artifacts.open(id)
-                if self.mode != .design { self.page = .artifacts(.pages) }
+                if self.mode != .design { self.page = .artifacts }
             }
         }
         if let last = settings.recentProjects.first, FileManager.default.fileExists(atPath: last) {
@@ -246,7 +334,11 @@ final class CodeApp: ObservableObject {
         let days = settings.checkpointDays
         DispatchQueue.global(qos: .utility).async { Checkpoints.prune(days: days) }
         // The floating companion (not in the developer and test modes).
-        if !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--") }) { FloatingCompanion.shared.attach(self) }
+        if !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--") }) {
+            FloatingCompanion.shared.attach(self)
+            Notifier.shared.attach(self)
+            QuickEntry.shared.attach(self)
+        }
     }
 
     func chooseProject() {
@@ -259,6 +351,9 @@ final class CodeApp: ObservableObject {
     }
 
     func open(project url: URL) {
+        project = nil // the old project's layout stays as it is
+        focusedPane = nil; hiddenPanes = nil
+        panes = PaneLayout.load(url.standardizedFileURL.path)
         project = url.standardizedFileURL
         settings.touch(project: url.path)
         openFiles = []
@@ -290,22 +385,20 @@ final class CodeApp: ObservableObject {
     }
 
     func select(_ id: UUID) {
+        let before = current?.workspace.root
+        // A session's own copy has its own files.
+        defer { if let before, current?.workspace.root != before { openFiles = []; activeFile = nil } }
         if let s = live[id] { current = s; return }
         guard let record = sessions.first(where: { $0.id == id }) else { return }
-        let s = AgentSession(record: record, engine: engine, settings: settings, mcp: mcp)
-        s.onCheckOutput = { [weak self, weak s] output in
-            guard let self, let s else { return }
-            self.problems = ProblemParser.parse(output, root: s.workspace.root)
-            self.checkedAt = Date()
-        }
-        live[id] = s
+        let s = liveSession(record)
         current = s
         s.warmCache()
     }
 
     func delete(_ id: UUID) {
+        if let r = live[id]?.record ?? sessions.first(where: { $0.id == id }), !removeCopy(r) { return }
         live[id]?.stop()
-        live.removeValue(forKey: id)
+        forget(id)
         SessionStore.delete(id)
         sessions.removeAll { $0.id == id }
         if current?.id == id { if let first = sessions.first { select(first.id) } else { newSession() } }
@@ -334,7 +427,11 @@ final class CodeApp: ObservableObject {
     }
 
     /// Drops a session from memory (after it was deleted).
-    func forget(_ id: UUID) { live.removeValue(forKey: id) }
+    func forget(_ id: UUID) {
+        live.removeValue(forKey: id)
+        if beside?.id == id { beside = nil }
+        if windowed.remove(id) != nil { closeWindow?(id) }
+    }
 
     private func sessionRecord(_ id: UUID, project: URL, purpose: String, title: String, mode: AgentMode, effort: String) -> SessionRecord {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
@@ -359,6 +456,13 @@ final class CodeApp: ObservableObject {
                 self.runNextQueued()
             }
         }
+        if record.purpose == "code" {
+            s.onCheckOutput = { [weak self, weak s] output in
+                guard let self, let s, self.current?.id == s.id else { return }
+                self.problems = ProblemParser.parse(output, root: s.workspace.root)
+                self.checkedAt = Date()
+            }
+        }
         live[record.id] = s
         return s
     }
@@ -367,7 +471,9 @@ final class CodeApp: ObservableObject {
         openSystem = nil
         openDesign = d
         let system = systems.first { $0.id == d.systemID }
-        DesignStore.installRuntime(in: d.folder, system: system)
+        let board = DesignBoard.load(d)
+        openFrame = board.start
+        for f in board.frames where f.view == nil { DesignStore.installRuntime(in: DesignBoard.folder(f.id, d), system: system) }
         let record = sessionRecord(d.sessionID, project: d.folder, purpose: "design", title: d.title, mode: .acceptEdits, effort: settings.defaultEffort)
         let s = liveSession(record)
         if s.design == nil {
@@ -376,26 +482,30 @@ final class CodeApp: ObservableObject {
             // The starter files are known to the agent (the system prompt describes them), so it may replace them directly.
             s.markRead(["index.html", "styles.css", "script.js", "design-system.css"].map { d.folder.appendingPathComponent($0) })
         }
+        s.design?.open = openFrame
+        markFrames(d, board.frames.filter { $0.view == nil && $0.id != BoardFrame.main && DesignBoard.isEmpty(DesignBoard.folder($0.id, d)) })
         designSession = s
     }
 
     @discardableResult
     func newDesign(title: String, kind: DesignKind, system: DesignSystem, prompt: String, files: [URL] = [], site: String? = nil,
-                   speakerNotes: Bool = false) -> DesignProject {
+                   speakerNotes: Bool = false, options: Int = 1) -> DesignProject {
         let name = title.trimmingCharacters(in: .whitespaces).isEmpty ? String(prompt.split(separator: " ").prefix(6).joined(separator: " ")) : title
         var d = DesignStore.create(title: name.isEmpty ? kind.title : name, kind: kind, system: system)
         if speakerNotes && kind == .slides { d.speakerNotes = true; DesignStore.save(d) }
         designs.insert(d, at: 0)
         open(design: d)
+        if options > 1 { designSession?.attachContext(prepareOptions(d, count: options)) }
         let site = site.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         if files.isEmpty && site == nil {
             if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { designSession?.send(prompt) }
             return d
         }
         guard let session = designSession else { return d }
-        let canSee = engine.supportsImages
         session.preparing = "Reading the attached material…"
         Task {
+            _ = await session.waitForEngine() // whether Nova can see images is known once it's on
+            let canSee = engine.supportsImages
             var items = files.compactMap { DesignInputs.importFile($0, into: d.folder, canSee: canSee) }
             if let site, let url = SiteCapture.normalize(site),
                let look = await SiteCapture.capture(url, into: d.folder.appendingPathComponent("inputs"), root: d.folder, canSee: canSee) { items.append(look) }
@@ -444,7 +554,7 @@ final class CodeApp: ObservableObject {
         guard let s = current else { return }
         s.record.mode = plan ? .plan : .acceptEdits
         s.record.title = "Build \(d.title)"
-        if engine.state == .ready { s.send(prompt, images: images) } else { s.draft = prompt; s.attachments = images }
+        s.send(prompt, images: images)
         refreshList()
     }
 
@@ -460,7 +570,7 @@ final class CodeApp: ObservableObject {
         if let line { pendingLine = LineTarget(url: url, line: line) }
         if !openFiles.contains(url) { openFiles.append(url) }
         activeFile = url
-        if sidePane != .files { sidePane = .files }
+        sidePane = .files
     }
 
     func closeFile(_ url: URL) {
@@ -513,6 +623,10 @@ struct AsteralCodeApp: App {
         if CommandLine.arguments.contains("--migrate-test") { DesignMigrateTest.run() }
         if CommandLine.arguments.contains("--migrate-designs") { print("Moved \(DesignStore.migrateLegacyDesigns()) design(s) to designs/"); exit(0) }
         if CommandLine.arguments.contains("--self-test") { CodeSelfTest.run() }
+        if let i = CommandLine.arguments.firstIndex(of: "--office-test") { OfficeTest.run(Array(CommandLine.arguments.dropFirst(i + 1))) }
+        if CommandLine.arguments.contains("--web-test") { WebTest.run(CommandLine.arguments) }
+        if let i = CommandLine.arguments.firstIndex(of: "--work-test") { MainActor.assumeIsolated { WorkTest.run(Array(CommandLine.arguments.dropFirst(i + 1))) } }
+        if CommandLine.arguments.contains("--board-test") { MainActor.assumeIsolated { BoardTest.run() } }
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot") {
             MainActor.assumeIsolated { CodeSnapshot.run(Array(CommandLine.arguments[(i + 1)...])) }
         }
@@ -587,6 +701,10 @@ struct AsteralCodeApp: App {
         .restorationBehavior(.disabled)
         .defaultSize(width: 1320, height: 820)
         .commands {
+            CommandGroup(after: .sidebar) {
+                Button(app.beside == nil ? "Close the chat beside" : "Close “\(app.beside!.record.title)”") { app.beside = nil }.disabled(app.beside == nil)
+                Divider()
+            }
             CommandMenu("Mode") {
                 Button("Cowork") { app.switchMode(.cowork) }.keyboardShortcut("k", modifiers: [.command, .option])
                 Button("Design") { app.switchMode(.design) }
@@ -634,12 +752,27 @@ struct AsteralCodeApp: App {
                 Button("Changes") { app.sidePane = .changes }.keyboardShortcut("2", modifiers: [.command, .option])
                 Button("Terminal") { app.sidePane = .terminal }.keyboardShortcut("3", modifiers: [.command, .option])
                 Button("Preview") { app.sidePane = .preview }.keyboardShortcut("4", modifiers: [.command, .option])
-                Button("Artifacts") { app.page = .artifacts(app.mode == .cowork ? .documents : .pages) }.keyboardShortcut("6", modifiers: [.command, .option])
-                Button("Images") { app.page = .artifacts(.images) }.keyboardShortcut("7", modifiers: [.command, .option])
+                Button("Artifacts") { app.page = .artifacts }.keyboardShortcut("6", modifiers: [.command, .option])
                 Button("Dashboard") { app.page = .dashboard }.keyboardShortcut("8", modifiers: [.command, .option])
                 Button("Simulator") { app.sidePane = .simulator }.keyboardShortcut("5", modifiers: [.command, .option])
-                Button("Hide side pane") { app.sidePane = nil }.keyboardShortcut("0", modifiers: [.command, .option])
+                Button("Plan") { app.sidePane = .plan }.keyboardShortcut("7", modifiers: [.command, .option])
+                Button("Tasks") { app.sidePane = .tasks }.keyboardShortcut("9", modifiers: [.command, .option])
+                Divider()
+                Button("Close pane") { if let t = app.sidePane { app.closePane(t) } }.keyboardShortcut("\\", modifiers: .command)
+                Button(app.panes.isEmpty ? "Show side panel" : "Hide side panel") { app.togglePanes() }.keyboardShortcut("0", modifiers: [.command, .option])
+                Divider()
+                Picker("Chat shows", selection: Binding(get: { app.settings.transcriptView }, set: { app.settings.transcriptView = $0 })) { ForEach(TranscriptView.allCases) { Text($0.title).tag($0) } }
             }
         }
+        // A chat in a window of its own.
+        WindowGroup("Chat", id: "chat", for: UUID.self) { $id in
+            ChatWindow(id: id)
+                .environmentObject(app)
+                .environmentObject(app.settings)
+                .environmentObject(app.engine)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .restorationBehavior(.disabled)
+        .defaultSize(width: 720, height: 780)
     }
 }

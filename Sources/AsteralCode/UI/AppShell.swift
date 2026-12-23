@@ -4,7 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // The app's layout shell (docs/COWORK_REDESIGN.md): a Cowork · Design · Code switch in the title bar, one sidebar
-// with the same shape in every mode (New, Search, Projects, Artifacts, More; Pinned; Recents; Nova), and the mode's
+// with the same shape in every mode (New, Search, Artifacts, Design, Duo, Imagine; Pinned; Projects; Recents;
+// Customize; Nova), and the mode's
 // screen or a page in the main area.
 
 /// The three modes in the title-bar switch.
@@ -39,8 +40,7 @@ enum AppMode: String, CaseIterable, Identifiable {
 
 /// A page that replaces the mode's screen until a mode or an item is picked.
 enum ShellPage: Hashable {
-    enum Artifacts: Hashable { case pages, documents, images }
-    case projects, project(String), artifacts(Artifacts), dashboard, customize, duo, imagine
+    case projects, project(String), artifacts, dashboard, customize, duo, imagine
 }
 
 // MARK: Navigation
@@ -75,7 +75,6 @@ extension CodeApp {
         case .cowork:
             coworkCurrent = nil
             coworkPage = nil
-            homeKind = .cowork
         case .design:
             showNewDesign = true
         case .code:
@@ -88,6 +87,9 @@ extension CodeApp {
 
     /// Opens a sidebar item in its mode.
     func open(_ item: ShellItem) {
+        // Already beside, or in its own window: that one comes forward.
+        if windowed.contains(item.ref) { showWindow?(item.ref); return }
+        if beside?.id == item.ref { beside = nil }
         switch item.kind {
         case .code:
             space = nil
@@ -110,7 +112,11 @@ extension CodeApp {
     func delete(_ item: ShellItem) {
         switch item.kind {
         case .code:
-            if sessions.contains(where: { $0.id == item.ref }) { delete(item.ref) } else {
+            if sessions.contains(where: { $0.id == item.ref }) {
+                delete(item.ref)
+                if sessions.contains(where: { $0.id == item.ref }) { return } // kept: its copy has work in it
+            } else {
+                if let r = liveSession(id: item.ref)?.record ?? SessionStore.read(item.ref), !removeCopy(r) { return }
                 liveSession(id: item.ref)?.stop(); forget(item.ref); SessionStore.delete(item.ref)
             }
         case .cowork: deleteCowork(item.ref)
@@ -118,6 +124,21 @@ extension CodeApp {
         }
         shell.unpin(item.id)
         shell.reload(self)
+    }
+
+    /// Deleting can't be undone, so it asks, and offers to archive instead.
+    func confirmDelete(_ item: ShellItem) {
+        let a = NSAlert()
+        a.messageText = "Delete “\(item.title)”?"
+        a.informativeText = item.kind == .design ? "The design and its files are deleted. This can't be undone." : "The conversation is deleted. This can't be undone. Files in your folders stay."
+        a.addButton(withTitle: "Delete").hasDestructiveAction = true
+        a.addButton(withTitle: "Cancel")
+        if !item.archived { a.addButton(withTitle: "Archive instead") }
+        switch a.runModal() {
+        case .alertFirstButtonReturn: delete(item)
+        case .alertThirdButtonReturn: shell.archive(item.id, true); shell.reload(self)
+        default: break
+        }
     }
 
     /// Whether this item is the one on screen.
@@ -171,6 +192,8 @@ struct ShellItem: Identifiable, Equatable {
     var unseen = false
     /// Waiting for the engine behind another task.
     var queued = false
+    /// Put away: only in Recents → Archived and in Search.
+    var archived = false
 
     /// Also the pin key.
     var id: String { "\(kind.rawValue):\(ref.uuidString)" }
@@ -217,6 +240,7 @@ final class ShellIndex: ObservableObject {
         var hidden: [String] = []
         /// Chat id → the project it was moved to ("" = taken out of its folder's project).
         var filed: [String: String] = [:]
+        var archived: [String]?
     }
 
     @Published private(set) var items: [ShellItem] = []
@@ -282,6 +306,12 @@ final class ShellIndex: ObservableObject {
             out.append(ShellItem(kind: .design, ref: d.id, title: d.title, folder: nil, updated: d.updated, symbol: d.kind.symbol))
         }
         let visible = store.projects.filter { fm.fileExists(atPath: $0) }
+        var away = Set(store.archived ?? [])
+        for i in out.indices where away.contains(out[i].id) {
+            // Writing in an archived chat brings it back.
+            if app.liveSession(id: out[i].ref)?.running == true { away.remove(out[i].id) } else { out[i].archived = true }
+        }
+        if away.count != (store.archived ?? []).count { store.archived = away.sorted(); saveProjects() }
         for i in out.indices {
             if let filed = store.filed[out[i].id] {
                 out[i].project = filed.isEmpty || !visible.contains(filed) ? nil : filed
@@ -317,6 +347,13 @@ final class ShellIndex: ObservableObject {
         saveProjects()
     }
 
+    func archive(_ itemID: String, _ on: Bool) {
+        var a = Set(store.archived ?? [])
+        if on { a.insert(itemID); unpin(itemID) } else { a.remove(itemID) }
+        store.archived = a.sorted()
+        saveProjects()
+    }
+
     private func saveProjects() {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try? enc.encode(store).write(to: projectsFile, options: .atomic)
@@ -337,7 +374,7 @@ final class ShellIndex: ObservableObject {
         }
     }
 
-    func tasks(in project: String) -> [ShellItem] { items.filter { $0.project == project } }
+    func tasks(in project: String) -> [ShellItem] { items.filter { $0.project == project && !$0.archived } }
 
     // MARK: Pins
 
@@ -355,6 +392,10 @@ struct ShellView: View {
 
     @State private var popup: ShellPopup?
     @State private var anchors: [ShellPopup: CGRect] = [:]
+    @EnvironmentObject var settings: CodeSettings
+    @EnvironmentObject var engine: EngineConnection
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         HStack(spacing: 0) {
@@ -372,10 +413,16 @@ struct ShellView: View {
         .overlay { if let kind = app.palette, app.project != nil, app.mode == .code, app.page == nil { PaletteOverlay(kind: kind) } }
         .sheet(isPresented: $app.showSettings) { CodeSettingsSheet() }
         .sheet(isPresented: $app.showNewDesign) { NewDesignSheet() }
+        .sheet(isPresented: Binding(get: { (!settings.welcomed && EngineConnection.mayStart) || engine.wantsWelcome },
+                                    set: { if !$0 { settings.welcomed = true; engine.wantsWelcome = false } })) { WelcomeSheet() }
         .sheet(isPresented: $app.showNewSystem) { NewSystemSheet() }
         .tint(Palette.lilacStrong)
         .frame(minWidth: 1080, minHeight: 640)
-        .onAppear { app.shell.reload(app) }
+        .onAppear {
+            app.shell.reload(app)
+            app.showWindow = { openWindow(id: "chat", value: $0) }
+            app.closeWindow = { dismissWindow(id: "chat", value: $0) }
+        }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
             app.refreshList()
             app.shell.reload(app)
@@ -385,8 +432,24 @@ struct ShellView: View {
 
 private struct ShellMain: View {
     @EnvironmentObject var app: CodeApp
+    /// The part of the width the chat beside takes.
+    @State private var share = 0.42
 
     var body: some View {
+        if let beside = app.beside, app.page == nil, app.mode != .design {
+            GeometryReader { geo in
+                let total = geo.size.width, w = min(total - 460, max(380, total * share))
+                HStack(spacing: 0) {
+                    main.frame(width: total - w - 1).clipped()
+                    ResizeDivider(width: Binding(get: { w }, set: { share = min(0.7, max(0.2, $0 / max(1, total))) }), range: 380...max(381, total - 460),
+                                  onReset: { share = 0.42 }, onEnd: {})
+                    BesideView(session: beside).frame(width: w).clipped()
+                }
+            }
+        } else { main }
+    }
+
+    @ViewBuilder private var main: some View {
         if let page = app.page {
             ShellPageView(page: page)
         } else {
@@ -405,6 +468,8 @@ private struct ShellSidebar: View {
     @ObservedObject var shell: ShellIndex
     @Binding var popup: ShellPopup?
     @EnvironmentObject var app: CodeApp
+    @EnvironmentObject var settings: CodeSettings
+    @State private var filter: RecentsFilter = .all
     @State private var pinnedOpen = true
     @State private var projectsOpen = true
     @State private var recentsOpen = true
@@ -428,15 +493,22 @@ private struct ShellSidebar: View {
                 NavRow(symbol: "magnifyingglass", title: "Search", selected: popup == .search) { popup = .search }
                     .popupAnchor(.search)
                 NavRow(symbol: "square.on.square", title: "Artifacts", selected: isArtifactsPage) {
-                    app.page = .artifacts(app.mode == .cowork ? .documents : .pages)
+                    app.page = .artifacts
                 }
                 NavRow(symbol: "paintpalette", title: "Design", selected: app.mode == .design && app.page == nil) {
                     // Already in Design: back to its home.
                     if app.mode == .design && app.page == nil { app.showDesignHome() } else { app.switchMode(.design) }
                 }
-                NavRow(symbol: "ellipsis", title: "More", selected: popup == .more || isMorePage) { popup = .more }
-                    .overlay(alignment: .trailing) { MoreBadge(duo: app.duo, imagine: app.imagine).padding(.trailing, 10).allowsHitTesting(false) }
-                    .popupAnchor(.more)
+                if !settings.hiddenRows.contains("duo") {
+                    NavRow(symbol: "person.2", title: "Duo", selected: app.page == .duo) { app.page = .duo }
+                        .overlay(alignment: .trailing) { DuoBadge(duo: app.duo).padding(.trailing, 10).allowsHitTesting(false) }
+                        .contextMenu { Button("Hide from the sidebar") { settings.hiddenRows.append("duo") } }
+                }
+                if !settings.hiddenRows.contains("imagine") {
+                    NavRow(symbol: "photo.badge.plus", title: "Imagine", selected: app.page == .imagine) { app.page = .imagine }
+                        .overlay(alignment: .trailing) { ImagineBadge(imagine: app.imagine).padding(.trailing, 10).allowsHitTesting(false) }
+                        .contextMenu { Button("Hide from the sidebar") { settings.hiddenRows.append("imagine") } }
+                }
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 6)
@@ -460,11 +532,11 @@ private struct ShellSidebar: View {
                         }
                     }
 
-                    SectionToggle(title: "Recents", open: $recentsOpen)
+                    SectionToggle(title: filter == .all ? "Recents" : filter.title, open: $recentsOpen, filter: $filter)
                     if recentsOpen {
-                        let recents = shell.items.filter { $0.project == nil && !shell.isPinned($0.id) }
+                        let recents = shell.items.filter { $0.archived == (filter == .archived) && filter.shows($0, app) && !(filter == .all && shell.isPinned($0.id)) }
                         if recents.isEmpty {
-                            Text("Chats outside a project show up here.")
+                            Text(filter == .all ? "Chats outside a project show up here." : filter == .archived ? "Nothing archived." : "Nothing here right now.")
                                 .font(Typo.caption).foregroundStyle(Palette.ink3).padding(.horizontal, 8).padding(.vertical, 4)
                         }
                         ForEach(recents.prefix(recentLimit)) { item in ShellRow(item: item) }
@@ -474,6 +546,9 @@ private struct ShellSidebar: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 10)
             }
+            NavRow(symbol: "briefcase", title: "Customize", selected: app.page == .customize) { app.page = .customize }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
             NovaRow(popup: $popup)
         }
         .background(Palette.sidebar)
@@ -482,13 +557,6 @@ private struct ShellSidebar: View {
     private var isArtifactsPage: Bool {
         if case .artifacts? = app.page { return true }
         return false
-    }
-
-    private var isMorePage: Bool {
-        switch app.page {
-        case .duo?, .imagine?, .customize?: return true
-        default: return false
-        }
     }
 
     /// A project row (opens its page; the chevron shows its chats here), a drop target for chats.
@@ -603,17 +671,14 @@ private struct NavRow: View {
     }
 }
 
-/// A dot when a Duo agent finished something, a spinner while Imagine draws.
-private struct MoreBadge: View {
+/// A dot when a Duo agent finished something; a spinner while Imagine draws.
+private struct DuoBadge: View {
     @ObservedObject var duo: DuoModel
+    var body: some View { if duo.agents.contains(where: \.unseen) { Circle().fill(Palette.lilacStrong).frame(width: 7, height: 7) } }
+}
+private struct ImagineBadge: View {
     @ObservedObject var imagine: ImagineModel
-    var body: some View {
-        if imagine.generating > 0 {
-            ProgressView().controlSize(.mini)
-        } else if duo.agents.contains(where: \.unseen) {
-            Circle().fill(Palette.lilacStrong).frame(width: 7, height: 7)
-        }
-    }
+    var body: some View { if imagine.generating > 0 { ProgressView().controlSize(.mini) } }
 }
 
 /// "Pinned ⌄", "Projects ⌄ +", "Recents ⌄".
@@ -622,6 +687,7 @@ private struct SectionToggle: View {
     @Binding var open: Bool
     var onAdd: (() -> Void)?
     var onTitle: (() -> Void)?
+    var filter: Binding<RecentsFilter>?
 
     var body: some View {
         HStack(spacing: 4) {
@@ -642,6 +708,15 @@ private struct SectionToggle: View {
                 Button(action: onAdd) { Image(systemName: "plus").font(.system(size: 11, weight: .semibold)) }
                     .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("New project")
             }
+            if let filter {
+                Menu {
+                    Picker("Show", selection: filter) { ForEach(RecentsFilter.allCases) { Text($0.title).tag($0) } }.pickerStyle(.inline).labelsHidden()
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease").font(.system(size: 10.5, weight: filter.wrappedValue == .all ? .regular : .bold))
+                        .foregroundStyle(filter.wrappedValue == .all ? Palette.ink3 : Palette.lilacStrong).frame(width: 18, height: 16).contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Choose which chats to list").accessibilityLabel("Filter chats")
+            }
         }
         .padding(.horizontal, 8).padding(.top, 14).padding(.bottom, 4)
     }
@@ -654,6 +729,8 @@ private struct ShellRow: View {
     var indent = false
     @EnvironmentObject var app: CodeApp
     @State private var hovered = false
+    @State private var renaming = false
+    @State private var name = ""
 
     var body: some View {
         let selected = app.isOpen(item)
@@ -675,8 +752,21 @@ private struct ShellRow: View {
         }
         .help("\(item.kindTitle) · \(shortAge(item.updated)) ago")
         .onHover { hovered = $0 }
+        .alert("Rename", isPresented: $renaming) {
+            TextField("Name", text: $name)
+            Button("Rename") { app.rename(item, to: name) }
+            Button("Cancel", role: .cancel) {}
+        }
         .contextMenu {
-            Button(app.shell.isPinned(item.id) ? "Unpin" : "Pin") { app.shell.togglePin(item.id) }
+            if item.kind != .design {
+                Button("Open beside this chat") { app.openBeside(item) }
+                Button("Open in new window") { if let s = app.session(for: item) { app.openInWindow(s) } }
+                Divider()
+            }
+            Button("Rename…") { name = item.title; renaming = true }
+            if !item.archived { Button(app.shell.isPinned(item.id) ? "Unpin" : "Pin") { app.shell.togglePin(item.id) } }
+            Button(item.archived ? "Take out of the archive" : "Archive") { app.shell.archive(item.id, !item.archived); app.shell.reload(app) }
+                .disabled(app.liveSession(id: item.ref)?.running == true)
             Menu("Move to project") {
                 ForEach(app.shell.projects, id: \.self) { p in
                     Button((p as NSString).lastPathComponent) { app.shell.file(item.id, in: p); app.shell.reload(app) }
@@ -695,7 +785,7 @@ private struct ShellRow: View {
                 Button("Show folder in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f)]) }
             }
             Divider()
-            Button("Delete", role: .destructive) { app.delete(item) }
+            Button("Delete…", role: .destructive) { app.confirmDelete(item) }
         }
     }
 }
@@ -704,7 +794,7 @@ private struct LiveMark: View {
     @ObservedObject var session: AgentSession
     let item: ShellItem
     var body: some View {
-        if session.pendingPlan != nil || session.pendingPermission != nil || session.pendingPause != nil {
+        if session.needsYou {
             Image(systemName: "hand.raised.fill").font(.system(size: 10)).foregroundStyle(Palette.lilacStrong)
                 .help(session.pendingPlan != nil ? "Plan ready for you" : "Needs you")
         } else if session.running {
@@ -839,7 +929,7 @@ private struct NovaRowContent: View {
 // MARK: Popups
 
 /// The sidebar's popups. They're Asteral panels (solid surface, hairline, soft shadow), not system glass menus.
-enum ShellPopup: Hashable { case search, more, nova }
+enum ShellPopup: Hashable { case search, nova }
 
 private struct PopupAnchorKey: PreferenceKey {
     static let defaultValue: [ShellPopup: CGRect] = [:]
@@ -884,7 +974,6 @@ private struct PopupLayer: View {
         Group {
             switch kind {
             case .search: ShellSearch(shell: shell) { popup = nil }
-            case .more: MorePanel { popup = nil }
             case .nova: NovaPanel { popup = nil }
             }
         }
@@ -925,22 +1014,6 @@ private struct PanelDivider: View {
     var body: some View { Rectangle().fill(Palette.hairline).frame(height: 1).padding(.vertical, 4).padding(.horizontal, 6) }
 }
 
-/// More: Imagine, Duo, then Customize.
-private struct MorePanel: View {
-    let close: () -> Void
-    @EnvironmentObject var app: CodeApp
-    var body: some View {
-        VStack(spacing: 0) {
-            PanelItem(symbol: "photo.badge.plus", title: "Imagine", detail: "⌥⌘I") { app.page = .imagine; close() }
-            PanelItem(symbol: "person.2", title: "Duo", detail: "⌥⌘J") { app.page = .duo; close() }
-            PanelDivider()
-            PanelItem(symbol: "briefcase", title: "Customize") { app.page = .customize; close() }
-        }
-        .padding(5)
-        .frame(width: 210)
-    }
-}
-
 /// Nova's panel: the engine, the Dashboard and Settings.
 private struct NovaPanel: View {
     let close: () -> Void
@@ -949,7 +1022,7 @@ private struct NovaPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(engine.modelName).font(Typo.label).foregroundStyle(Palette.ink)
+                Text(engine.brand.fullTitle).font(Typo.label).foregroundStyle(Palette.ink).help(engine.modelName)
                 Spacer()
                 Text(engine.state == .ready ? "Ready" : engine.state == .starting || engine.launching ? "Starting" : "Off")
                     .font(Typo.caption).foregroundStyle(Palette.ink3)
@@ -996,7 +1069,7 @@ private struct ShellSearch: View {
                     }
                     ForEach(Array(items)) { item in
                         PanelItem(symbol: item.symbol, title: item.title,
-                                  detail: item.project.map { ($0 as NSString).lastPathComponent } ?? shortAge(item.updated)) { app.open(item); close() }
+                                  detail: item.archived ? "Archived" : item.project.map { ($0 as NSString).lastPathComponent } ?? shortAge(item.updated)) { app.open(item); close() }
                     }
                     if projects.isEmpty && items.isEmpty {
                         Text("Nothing matches.").font(Typo.caption).foregroundStyle(Palette.ink3).padding(12)
@@ -1020,7 +1093,7 @@ private struct ShellPageView: View {
         switch page {
         case .projects: ProjectsPage(shell: app.shell)
         case .project(let path): ProjectPage(path: path, shell: app.shell)
-        case .artifacts(let kind): ArtifactsHub(kind: kind)
+        case .artifacts: LibraryView(page: .artifacts)
         case .dashboard: LibraryView(page: .dashboard)
         case .customize: CustomizePage()
         case .duo: DuoMain() // Duet-style: the agent switcher and the tabs are in its header
@@ -1193,45 +1266,11 @@ private struct ProjectPage: View {
     }
 }
 
-/// Artifacts: the pages Nova made in Code, the documents Cowork made, and images.
-private struct ArtifactsHub: View {
-    let kind: ShellPage.Artifacts
-    @EnvironmentObject var app: CodeApp
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Picker("", selection: Binding(get: { kind }, set: { app.page = .artifacts($0) })) {
-                    Text("Documents").tag(ShellPage.Artifacts.documents)
-                    Text("Artifacts").tag(ShellPage.Artifacts.pages)
-                    Text("Images").tag(ShellPage.Artifacts.images)
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 300)
-            }
-            .frame(maxWidth: .infinity).frame(height: 44)
-            .contentShape(Rectangle())
-            .gesture(WindowDragGesture())
-            .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-            Group {
-                switch kind {
-                case .documents: CoworkArtifactsPage().onAppear { app.reloadCowork() }
-                case .pages, .images:
-                    if app.project == nil && kind == .images {
-                        Text("Open a project in Code to see the pages and images made in it.")
-                            .font(Typo.body).foregroundStyle(Palette.ink2).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        LibraryView(page: kind == .pages ? .artifacts : .images)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
 /// Customize: connectors (MCP servers) and design systems.
-private struct CustomizePage: View {
+struct CustomizePage: View {
     enum Tab { case skills, connectors, systems }
+    /// The tab it opens on, once.
+    nonisolated(unsafe) static var initialTab: Tab?
     @State private var tab = Tab.skills
     @EnvironmentObject var app: CodeApp
 
@@ -1295,6 +1334,7 @@ private struct CustomizePage: View {
             }
         }
         .onAppear {
+            if let t = Self.initialTab { tab = t; Self.initialTab = nil }
             if app.systems.isEmpty { app.systems = DesignStore.loadSystems() }
         }
     }
@@ -1302,31 +1342,27 @@ private struct CustomizePage: View {
 
 // MARK: Cowork home
 
-/// Cowork with no task open, laid out like Claude's Cowork box: the text, then + · Chat | Cowork · the model and
-/// effort · send inside the box, and the folder and how it asks under it. No templates. The menus are Asteral panels.
+/// The start of a conversation: the text, then + · the model and effort · send inside the box, and the folder and when
+/// Nova asks under it. One box for questions and work; Nova decides what a message needs. The menus are Asteral panels.
 struct CoworkHome: View {
-    enum Kind: String { case chat, cowork }
     enum Menu { case add, model, folder, ask }
     /// Snapshots open a menu to check its panel.
     nonisolated(unsafe) static var snapshotMenu: Menu?
-    nonisolated(unsafe) static var snapshotKind: Kind?
 
     @EnvironmentObject var app: CodeApp
     @EnvironmentObject var engine: EngineConnection
     @EnvironmentObject var settings: CodeSettings
     @State private var text = ""
-    private var kind: Kind {
-        get { app.homeKind }
-        nonmutating set { app.homeKind = newValue }
-    }
-    @State private var connectors = false
+    @State private var web: WebLevel = .search
     @State private var faster = false
-    @State private var planFirst = true
+    @State private var ask: CodeApp.AskFirst = .auto
     @State private var effort: Effort?
     @State private var menu: Menu?
     @State private var dropping = false
     /// Chat: images and documents to send with the message.
     @State private var files: [URL] = []
+    /// "Keep it in the chat" on the design chip.
+    @State private var plainChat = false
     @FocusState private var focused: Bool
 
     private var chosenEffort: Effort {
@@ -1337,11 +1373,10 @@ struct CoworkHome: View {
         VStack(spacing: 16) {
             Spacer(minLength: 40)
             PetView(mood: engine.state == .ready ? .ready : .napping, size: 60)
-            Text(kind == .cowork ? "What should we get done?" : "What's on your mind?").font(Typo.largeTitle).foregroundStyle(Palette.ink)
+            Text("What can I help you with?").font(Typo.largeTitle).foregroundStyle(Palette.ink)
             VStack(alignment: .leading, spacing: 10) {
                 box
-                // Cowork works in a folder; a chat doesn't.
-                if kind == .cowork { underRow }
+                underRow
             }
             .frame(maxWidth: 640)
             Spacer(minLength: 40)
@@ -1351,13 +1386,13 @@ struct CoworkHome: View {
         .contentShape(Rectangle())
         .onTapGesture { menu = nil }
         .overlay(alignment: .top) { Color.clear.frame(height: 40).contentShape(Rectangle()).gesture(WindowDragGesture()) }
-        .onAppear { focused = true; menu = Self.snapshotMenu; if let k = Self.snapshotKind { kind = k } else if Self.snapshotMenu != nil { kind = .cowork } }
+        .onAppear { focused = true; menu = Self.snapshotMenu }
     }
 
     private var underRow: some View {
                 HStack(spacing: 14) {
                     under(.folder, symbol: "folder", title: app.coworkFolder.map { $0.lastPathComponent } ?? "Work in a project or folder")
-                    if kind == .cowork { under(.ask, symbol: "hand.raised", title: planFirst ? "Plan first" : "Just start") }
+                    under(.ask, symbol: "hand.raised", title: ask.title)
                     Spacer()
                 }
                 .padding(.leading, 6)
@@ -1372,8 +1407,8 @@ struct CoworkHome: View {
 
     private var box: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if kind == .chat && !files.isEmpty { fileChips }
-            TextField(kind == .cowork ? "Describe the task, or drop files here" : "Ask anything, or add an image or a document", text: $text, axis: .vertical)
+            if !files.isEmpty { fileChips }
+            TextField("Ask anything, or describe what you want done", text: $text, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14.5)).foregroundStyle(Palette.ink)
                 .lineLimit(3...12)
@@ -1384,23 +1419,26 @@ struct CoworkHome: View {
                 Button { toggle(.add) } label: {
                     Image(systemName: "plus").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink2)
                         .frame(width: 26, height: 26)
-                        .background(Circle().fill(menu == .add || connectors ? Palette.selection : .clear))
+                        .background(Circle().fill(menu == .add || web == .full ? Palette.selection : .clear))
                 }
-                .buttonStyle(.plain).help(kind == .chat ? "Add images or documents" : "Files, folder and connectors")
-                kindSwitch
-                Spacer(minLength: 6)
-                Button { toggle(.model) } label: {
-                    HStack(spacing: 4) {
-                        Text(engine.modelName).foregroundStyle(Palette.ink2)
-                        Text(chosenEffort.title).foregroundStyle(Palette.ink3)
-                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.ink3)
+                .buttonStyle(.plain).help("Files, folder and web")
+                if asDesign {
+                    HStack(spacing: 5) {
+                        Image(systemName: "paintpalette").font(.system(size: 10.5))
+                        Text("Opens as a design").font(Typo.caption.weight(.medium))
+                        Button { plainChat = true } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                            .buttonStyle(.plain).help("Keep it in the chat").accessibilityLabel("Keep it in the chat")
                     }
-                    .font(Typo.caption.weight(.medium))
-                    .padding(.horizontal, 8).frame(height: 26)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(menu == .model ? Palette.selection : .clear))
-                    .contentShape(Rectangle())
+                    .foregroundStyle(Palette.onPastel).padding(.horizontal, 9).frame(height: 24)
+                    .background(Capsule().fill(Palette.lilac))
+                    .transition(.opacity)
                 }
-                .buttonStyle(.plain).help("Model and effort")
+                Spacer(minLength: 6)
+                DictationButton(text: $text)
+                Button { toggle(.model) } label: {
+                    ModelPickerLabel(effort: chosenEffort, active: menu == .model)
+                }
+                .buttonStyle(.plain).keyboardShortcut("i", modifiers: [.command, .shift]).help("Model and effort (⇧⌘I)")
                 Button(action: send) {
                     Image(systemName: "arrow.up").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.onPastel)
                         .frame(width: 30, height: 30)
@@ -1418,25 +1456,6 @@ struct CoworkHome: View {
         .overlay(alignment: .bottomLeading) { if menu == .add { panel { addMenu }.offset(x: 8, y: -46).alignmentGuide(.bottom) { $0[.bottom] } } }
         .overlay(alignment: .bottomTrailing) { if menu == .model { panel { modelMenu }.offset(x: -40, y: -46) } }
         .zIndex(3)
-    }
-
-    /// Chat | Cowork, as in Claude's box.
-    private var kindSwitch: some View {
-        HStack(spacing: 2) {
-            ForEach([Kind.chat, .cowork], id: \.self) { k in
-                Button { kind = k } label: {
-                    Text(k == .chat ? "Chat" : "Cowork").font(Typo.caption.weight(.medium))
-                        .foregroundStyle(kind == k ? Palette.onPastel : Palette.ink2)
-                        .padding(.horizontal, 10).frame(height: 24)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(kind == k ? Palette.lilac : .clear))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.sidebar))
-        .help("Chat answers you directly; Cowork plans a task and works through it")
     }
 
     /// The links under the box: "Work in a project or folder ⌄", "Plan first ⌄".
@@ -1480,12 +1499,10 @@ struct CoworkHome: View {
     private var divider: some View { Rectangle().fill(Palette.hairline).frame(height: 1).padding(.vertical, 4).padding(.horizontal, 6) }
 
     @ViewBuilder private var addMenu: some View {
-        if kind == .chat {
-            row("photo", "Add images…") { pick(images: true); menu = nil }
-            row("doc", "Add documents…", detail: "Word, Excel, PowerPoint, PDF, text") { pick(images: false); menu = nil }
-        } else {
-            coworkAddMenu
-        }
+        row("paperclip", "Add files or images…") { pickFiles(); menu = nil }
+        row("folder", "Work in a folder…") { chooseFolder(); menu = nil }
+        divider
+        webRows
     }
 
     /// The images and documents waiting to go with a chat message.
@@ -1506,53 +1523,32 @@ struct CoworkHome: View {
         }
     }
 
-    private func pick(images: Bool) {
+    private func pickFiles() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        if images { panel.allowedContentTypes = [.image] }
         panel.prompt = "Add"
         if panel.runModal() == .OK { files += panel.urls.filter { !files.contains($0) } }
     }
 
-    @ViewBuilder private var coworkAddMenu: some View {
-        row("doc.badge.plus", "Add files…") { chooseFiles(); menu = nil }
-        row("folder", "Choose a folder…") { chooseFolder(); menu = nil }
-        divider
-        row("powerplug", "Web and connectors", detail: connectors ? "On" : "Off", checked: connectors) { connectors.toggle() }
+    /// Web: off, search or full; and the search service when none is picked yet.
+    @ViewBuilder private var webRows: some View {
+        caption("Web")
+        ForEach(WebLevel.current) { l in
+            row(l == .off ? "network.slash" : l == .search ? "globe" : "powerplug", l.title, detail: l.blurb, checked: web == l) { web = l }
+        }
+        if web != .off, !WebSearchConfig.load().ready {
+            row("magnifyingglass", "Set up search…", detail: "Pick a search service in Settings") { menu = nil; CodeSettingsSheet.initialTab = "Web"; app.showSettings = true }
+        }
     }
 
     @ViewBuilder private var modelMenu: some View {
-        caption("Model")
-        row("sparkles", "Inkling 2 Mini", checked: engine.modelShortName == "Inkling") {
-            menu = nil
-            if engine.modelShortName != "Inkling" { Task { await engine.switchModel(to: "inkling") } }
-        }
-        row("square.stack.3d.up", "Qwen4-35B-A3B", checked: engine.modelID == "qwen4") {
-            menu = nil
-            if engine.modelID != "qwen4" { Task { await engine.switchModel(to: "qwen4") } }
-        }
-        row("arrow.triangle.2.circlepath", "Looped Qwen 4", detail: "3 passes", checked: engine.modelID == "qwen4loop") {
-            menu = nil
-            if engine.modelID != "qwen4loop" { Task { await engine.switchModel(to: "qwen4loop") } }
-        }
-        row("sparkle", "Muse Glimmer 1.5", detail: "30B dense", checked: engine.modelID == "glimmer") {
-            menu = nil
-            if engine.modelID != "glimmer" { Task { await engine.switchModel(to: "glimmer") } }
-        }
-        divider
-        caption("Effort")
-        ForEach(Effort.allCases.filter { !$0.isAuto || engine.autoEffort }) { e in
-            row(e.isAuto ? "wand.and.stars" : "gauge.with.dots.needle.50percent", e.title, checked: chosenEffort == e) { effort = e }
-        }
-        if kind == .cowork {
-            divider
-            row("hare", "Faster steps", detail: "Steps at Medium", checked: faster) { faster.toggle() }
-        }
+        ModelPanel(effort: Binding(get: { chosenEffort }, set: { effort = $0 }),
+                   extra: AnyView(row("hare", "Faster steps", detail: "Steps at Medium", checked: faster) { faster.toggle() })) { menu = nil }
     }
 
     @ViewBuilder private var folderMenu: some View {
-        row("sparkle", kind == .cowork ? "A new folder for this task" : "No folder", checked: app.coworkFolder == nil) { app.coworkFolder = nil; menu = nil }
+        row("sparkle", "No folder", checked: app.coworkFolder == nil) { app.coworkFolder = nil; menu = nil }
         if !app.shell.projects.isEmpty {
             divider
             caption("Projects")
@@ -1565,8 +1561,9 @@ struct CoworkHome: View {
     }
 
     @ViewBuilder private var askMenu: some View {
-        row("checklist", "Plan first", detail: "Approve once, then it works", checked: planFirst) { planFirst = true; menu = nil }
-        row("bolt", "Just start", detail: "No plan to approve", checked: !planFirst) { planFirst = false; menu = nil }
+        ForEach(CodeApp.AskFirst.allCases, id: \.self) { a in
+            row(a == .auto ? "hand.raised" : a == .plan ? "checklist" : "bolt", a.title, detail: a.detail, checked: ask == a) { ask = a; menu = nil }
+        }
         Text("Deleting a file always asks.").font(.system(size: 10.5)).foregroundStyle(Palette.ink3).padding(.horizontal, 10).padding(.vertical, 6)
     }
 
@@ -1583,57 +1580,41 @@ struct CoworkHome: View {
         if panel.runModal() == .OK, let url = panel.url { app.coworkFolder = url.standardizedFileURL }
     }
 
-    /// Files chosen here make their folder the working folder (the task reads them there).
-    private func chooseFiles() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = true
-        panel.prompt = "Use"
-        if panel.runModal() == .OK, let url = panel.urls.first { app.coworkFolder = url.deletingLastPathComponent().standardizedFileURL }
-    }
-
-    /// A dropped folder becomes the working folder; dropped files make their folder the working folder.
+    /// A dropped folder becomes the working folder; dropped files go with the message.
     private func drop(_ providers: [NSItemProvider]) -> Bool {
-        if kind == .chat {
-            for p in providers {
-                _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, !((try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) else { return }
-                    Task { @MainActor in if !files.contains(url) { files.append(url) } }
+        let app = self.app
+        for p in providers {
+            _ = p.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                Task { @MainActor in
+                    if isDir { app.coworkFolder = url.standardizedFileURL } else if !files.contains(url) { files.append(url) }
                 }
             }
-            return true
-        }
-        guard let p = providers.first else { return false }
-        let app = self.app
-        _ = p.loadObject(ofClass: URL.self) { url, _ in
-            guard let url else { return }
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            let folder = (isDir ? url : url.deletingLastPathComponent()).standardizedFileURL
-            Task { @MainActor in app.coworkFolder = folder }
         }
         return true
     }
+
+    /// "Design a landing page for…" opens on the Design board, unless you say otherwise on the chip.
+    private var asDesign: Bool { !plainChat && app.coworkFolder == nil && DesignIntent.matches(text) }
 
     private func send() {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else { return }
         menu = nil
-        let name = task.split(separator: " ").prefix(5).joined(separator: " ")
-        if kind == .chat {
-            app.startChat(task, attachments: files, effort: chosenEffort.rawValue)
-            files = []
-        } else {
-            let folder = app.coworkFolder ?? CodeApp.newWorkFolder(name: name)
-            app.startCowork(outcome: task, folder: folder, web: connectors, fasterSteps: faster, effort: chosenEffort.rawValue, planFirst: planFirst)
+        if asDesign, app.startDesign(task, files: files) {
+            files = []; text = ""
+            return
         }
+        app.startConversation(task, folder: app.coworkFolder, attachments: files, web: web, ask: ask, fasterSteps: faster, effort: chosenEffort.rawValue)
+        files = []
         text = ""
         app.shell.reload(app)
     }
 }
 
 /// A row in the home box's panels: icon, title, a detail, and a check when it's the current choice.
-private struct MenuRow: View {
+struct MenuRow: View {
     let symbol: String
     let title: String
     var detail: String?

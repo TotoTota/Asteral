@@ -209,7 +209,7 @@ struct SafetySettings: View {
                 }
                 LabeledContent("Checkpoints") { Text("Before every task, outside the agent's reach") }
             } header: { Text("Always on") } footer: {
-                note("Commands, background jobs, checks, sub-agents and MCP servers run in a per-session macOS sandbox: writes only inside the project, credential stores and Asteral's own data unreadable, internet only through the allowlist below. The file tools never follow symlinks, back up what they overwrite, never replace on move, and delete into Asteral's trash. Leaving the sandbox or writing outside the project always asks you, once, in every mode. Unattended runs (Duo to-dos, scheduled tasks) never ask: they stop instead.")
+                note("Commands, background jobs, checks, sub-agents and MCP servers run in a per-session macOS sandbox: writes only inside the project, credential stores and Asteral's own data unreadable, internet only through the allowlist below. The file tools never follow symlinks, back up what they overwrite, never replace on move, and delete into Asteral's trash. Leaving the sandbox or writing outside the project always asks you, once, in every mode. Unattended runs (Duo to-dos) never ask: they stop instead.")
             }
             Section {
                 Toggle("Filter tool calls with Hugging Face SafeAgents (block mode)", isOn: $settings.safeAgents)

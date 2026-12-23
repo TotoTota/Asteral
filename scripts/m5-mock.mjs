@@ -30,6 +30,15 @@ const scenarios = {
     () => [call('p2', 'edit_file', { path: 'f.txt', edits: [{ old_string: 'hello', new_string: 'bye' }] })],
     null,
   ],
+  // One conversation: a question is answered, small work is done at once, three or more steps run one by one.
+  'Do step 1 of 3': [() => [call('g1', 'note', { text: 'Three invoices.' })], null],
+  'Do step 2 of 3': [() => [call('g2', 'write_document', { path: 'list.md', format: 'md', content: '# List' })], null],
+  'Do step 3 of 3': [() => [call('g3', 'write_document', { path: 'letter.md', format: 'md', content: '# Letter' })], null],
+  'm5 flow ask': [null],
+  'm5 flow small': [() => [call('q1', 'write_document', { path: 'new.md', format: 'md', content: '# New' })],
+                    () => [call('q2', 'edit_document', { path: 'new.md', edits: [{ old_string: '# New', new_string: '# Newer' }] })],
+                    () => [call('q3', 'edit_document', { path: 'invoices.md', edits: [{ old_string: 'Invoice A', new_string: 'Invoice 1' }] })], null],
+  'm5 flow big': [() => [call('q4', 'todo_write', { todos: ['Read the invoices', 'Write list.md', 'Write letter.md'].map((content) => ({ content, status: 'pending' })) })], null],
   'm5 staged': [
     () => many([call('t0', 'read_document', { path: 'invoices.md' }),
                 call('t1', 'todo_write', { todos: [{ content: 'Read the invoices', status: 'pending' }, { content: 'Write overview.md', status: 'pending' }] })]),

@@ -1,0 +1,4 @@
+"""Per-key API limits."""
+REQUESTS_PER_MINUTE = 600
+BURST = 15
+WINDOW_SECONDS = 60

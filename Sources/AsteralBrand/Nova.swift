@@ -26,6 +26,7 @@ public struct Nova: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hopStart: Date?
 
+    private static let margin: CGFloat = 0.15
     private static let ink = Palette.onPastel
     private static let lilac = Palette.lilac
     private static let butter = Palette.butter
@@ -34,9 +35,14 @@ public struct Nova: View {
     public var body: some View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { tl in
             Canvas { ctx, canvas in
-                draw(ctx, scale: canvas.width / 120, t: reduceMotion ? 0 : tl.date.timeIntervalSinceReferenceDate, now: tl.date)
+                var ctx = ctx
+                ctx.translateBy(x: size * Self.margin, y: size * Self.margin)
+                draw(ctx, scale: size / 120, t: reduceMotion ? 0 : tl.date.timeIntervalSinceReferenceDate, now: tl.date)
             }
         }
+        // A canvas cuts off what leaves it: room around the star for hops, tilts and the z's, without taking space.
+        .frame(width: size * (1 + 2 * Self.margin), height: size * (1 + 2 * Self.margin))
+        .padding(-size * Self.margin)
         .frame(width: size, height: size)
         .onChange(of: effort) { _, _ in hopStart = Date() }
         .accessibilityElement()

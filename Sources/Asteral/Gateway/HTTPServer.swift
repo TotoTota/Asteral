@@ -7,6 +7,14 @@ struct HTTPRequest {
     let target: String
     let headers: [String: String] // lower-cased names
     let body: Data
+    /// The other end of the connection is this Mac, not another device.
+    var fromThisMac = false
+
+    /// Also asked for under this Mac's own name: a web page that points its own domain at 127.0.0.1 still sends that domain.
+    var isLocal: Bool {
+        guard fromThisMac, let host = header("host")?.lowercased() else { return false }
+        return ["127.0.0.1", "localhost", "[::1]"].contains { host == $0 || host.hasPrefix($0 + ":") }
+    }
 
     var path: String { String(target.split(separator: "?", maxSplits: 1).first ?? "") }
     func header(_ name: String) -> String? { headers[name.lowercased()] }
@@ -140,6 +148,15 @@ private final class ConnectionSession {
     var current: HTTPResponder?
     var busy = false
 
+    static func isThisMac(_ e: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = e else { return false }
+        switch host {
+        case .ipv4(let a): return a.isLoopback
+        case .ipv6(let a): return a.isLoopback || a.asIPv4?.isLoopback == true
+        default: return false
+        }
+    }
+
     init(connection: NWConnection, queue: DispatchQueue, maxBody: Int, handler: @escaping HTTPServer.Handler) {
         self.connection = connection
         self.queue = queue
@@ -206,7 +223,7 @@ private final class ConnectionSession {
         buffer = Data(buffer)
 
         let keepAlive = headers["connection"]?.lowercased() != "close"
-        let request = HTTPRequest(method: String(parts[0]), target: String(parts[1]), headers: headers, body: Data(body))
+        let request = HTTPRequest(method: String(parts[0]), target: String(parts[1]), headers: headers, body: Data(body), fromThisMac: Self.isThisMac(connection.endpoint))
         busy = true
         let responder = HTTPResponder(connection: connection, queue: queue, keepAlive: keepAlive) { [weak self] reuse in
             guard let self else { return }

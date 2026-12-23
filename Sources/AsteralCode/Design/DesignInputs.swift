@@ -328,6 +328,17 @@ enum OOXML {
 
     /// Excel: each sheet as a Markdown table (first 100 rows, 20 columns).
     static func xlsx(_ root: URL) -> (String, Int) {
+        let sheets = workbook(root, maxRows: 100, maxColumns: 20)
+        let out = sheets.map { s -> String in
+            let maxCol = s.cells.values.flatMap(\.keys).max() ?? -1
+            let rows = s.cells.keys.sorted().map { r in (0...max(0, maxCol)).map { s.cells[r]?[$0] ?? "" } }
+            return "## Sheet: \(s.name)\n\n" + (rows.isEmpty ? "(empty)" : table(rows))
+        }
+        return (out.joined(separator: "\n\n"), sheets.count)
+    }
+
+    /// The cells of each sheet, by row number (from 1) and column (from 0).
+    static func workbook(_ root: URL, maxRows: Int, maxColumns: Int) -> [(name: String, cells: [Int: [Int: String]])] {
         var shared: [String] = []
         var cur = "", inSI = false, inT = false
         for e in XMLEvents.parse(root.appendingPathComponent("xl/sharedStrings.xml")) {
@@ -358,7 +369,7 @@ enum OOXML {
                 sheets.append((name, t.hasPrefix("/") ? String(t.dropFirst()) : "xl/" + t))
             }
         }
-        var out: [String] = []
+        var out: [(name: String, cells: [Int: [Int: String]])] = []
         for (name, path) in sheets {
             var grid: [Int: [Int: String]] = [:]
             var ref = "", type = "", value = "", inV = false, formula = "", inF = false
@@ -373,9 +384,9 @@ enum OOXML {
                 case .text(let t) where inV: value += t
                 case .end("c"):
                     let letters = ref.prefix { $0.isLetter }.uppercased()
-                    guard let rowN = Int(ref.dropFirst(letters.count)), rowN <= 100 else { continue }
+                    guard let rowN = Int(ref.dropFirst(letters.count)), rowN <= maxRows else { continue }
                     let col = letters.unicodeScalars.reduce(0) { $0 * 26 + Int($1.value) - 64 } - 1
-                    guard col >= 0, col < 20 else { continue }
+                    guard col >= 0, col < maxColumns else { continue }
                     var v = value
                     if type == "s", let i = Int(value), i < shared.count { v = shared[i] }
                     if type == "b" { v = value == "1" ? "TRUE" : "FALSE" }
@@ -385,11 +396,9 @@ enum OOXML {
                 default: break
                 }
             }
-            let maxCol = grid.values.flatMap(\.keys).max() ?? -1
-            let rows = grid.keys.sorted().map { r in (0...max(0, maxCol)).map { grid[r]?[$0] ?? "" } }
-            out.append("## Sheet: \(name)\n\n" + (rows.isEmpty ? "(empty)" : table(rows)))
+            out.append((name, grid))
         }
-        return (out.joined(separator: "\n\n"), sheets.count)
+        return out
     }
 }
 

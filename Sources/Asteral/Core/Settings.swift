@@ -12,7 +12,7 @@ final class AppSettings: ObservableObject {
         didSet { Catalog.model = modelChoice.spec; save("modelChoice", modelChoice.rawValue) }
     }
     @Published var contextTokens: Int { didSet { save("contextTokens", contextTokens) } }
-    /// Auto context: when `contextTokens` doesn't fit at start (GPU limit or the memory free then), start with the
+    /// Auto context: when `contextTokens` doesn't fit at start (the ceiling or the GPU limit), start with the
     /// largest context that does instead of refusing. `contextTokens` is then the most it uses.
     @Published var autoContext: Bool { didSet { save("autoContext", autoContext) } }
     /// Most memory the engine may use, in GiB (24 GB Mac → ~19 GiB leaves room for macOS).

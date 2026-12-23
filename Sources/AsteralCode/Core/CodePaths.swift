@@ -116,6 +116,20 @@ final class CodeSettings: ObservableObject {
     /// Hide it while Asteral Code is the app in front.
     @Published var floatingOnlyInBackground: Bool { didSet { save() } }
 
+    /// How much of Nova's work the chats show.
+    @Published var transcriptView: TranscriptView { didSet { save() } }
+
+    /// Sidebar rows the user took away ("duo", "imagine").
+    @Published var hiddenRows: [String] { didSet { save() } }
+
+    // MARK: Desktop (Desktop/)
+    @Published var notifyDone: Bool { didSet { save() } }
+    @Published var notifyNeedsYou: Bool { didSet { save() } }
+    @Published var quickEntry: Bool { didSet { save() } }
+    @Published var quickKey: HotKey { didSet { save() } }
+    /// The first-launch welcome was seen.
+    @Published var welcomed: Bool { didSet { save() } }
+
     // MARK: Design workspace
     /// The chat's width beside the canvas, set by dragging its edge; 0 = automatic (about 38% of the window).
     @Published var designChatWidth: Double { didSet { save() } }
@@ -164,6 +178,14 @@ final class CodeSettings: ObservableObject {
         floatingOnlyInBackground = d["floatingOnlyInBackground"] as? Bool ?? false
         designChatWidth = max(0, d["designChatWidth"] as? Double ?? 0)
         designPanelWidth = d["designPanelWidth"] as? Double ?? 280
+        transcriptView = TranscriptView(rawValue: d["transcriptView"] as? String ?? "") ?? .normal
+        hiddenRows = d["hiddenRows"] as? [String] ?? []
+        notifyDone = d["notifyDone"] as? Bool ?? true
+        notifyNeedsYou = d["notifyNeedsYou"] as? Bool ?? true
+        quickEntry = d["quickEntry"] as? Bool ?? true
+        quickKey = HotKey(d["quickKey"] as? [Int]) ?? .standard
+        // Whoever used the app before the welcome existed doesn't need it.
+        welcomed = d["welcomed"] as? Bool ?? !d.isEmpty
         if d["effortAutoDefault"] == nil, !d.isEmpty { save() }
     }
 
@@ -187,19 +209,29 @@ final class CodeSettings: ObservableObject {
             "floatingCompanion": floatingCompanion, "floatingSize": floatingSize, "floatingStatus": floatingStatus,
             "floatingOnlyInBackground": floatingOnlyInBackground,
             "designChatWidth": designChatWidth, "designPanelWidth": designPanelWidth,
-            "reasoningLoopCheck": reasoningLoopCheck,
+            "reasoningLoopCheck": reasoningLoopCheck, "transcriptView": transcriptView.rawValue, "hiddenRows": hiddenRows,
+            "notifyDone": notifyDone, "notifyNeedsYou": notifyNeedsYou, "quickEntry": quickEntry, "quickKey": quickKey.stored, "welcomed": welcomed,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: Self.file, options: .atomic)
         }
     }
 
-    /// The workspace lock: the agent can't touch anything outside this project folder (commands run sandboxed).
+    /// The workspace lock: files and commands stay in this project folder (the web and connectors have their own setting).
     func isLocked(_ project: String) -> Bool { projectDefaults[project]?["locked"] == "true" }
 
     func setLocked(_ project: String, _ on: Bool) {
         var d = projectDefaults[project] ?? [:]
         d["locked"] = on ? "true" : nil
+        projectDefaults[project] = d
+    }
+
+    /// Web access in a locked folder: full unless the user chose less (searching still needs a search service).
+    func webLevel(_ project: String) -> WebLevel { WebLevel(rawValue: projectDefaults[project]?["web"] ?? "") ?? .full }
+
+    func setWebLevel(_ project: String, _ level: WebLevel) {
+        var d = projectDefaults[project] ?? [:]
+        d["web"] = level.rawValue
         projectDefaults[project] = d
     }
 

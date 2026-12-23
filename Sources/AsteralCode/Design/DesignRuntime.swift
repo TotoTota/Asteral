@@ -28,6 +28,14 @@ enum DesignRuntime {
     html.asteral-mode-comment *, html.asteral-mode-edit * { cursor: crosshair !important; }
     [contenteditable="true"].asteral-editing { outline: 2px solid #A88FE6 !important; outline-offset: 2px; cursor: text !important; }
     .asteral-outline.asteral-selected { box-shadow: 0 0 0 4px rgba(168,143,230,.25); }
+    .asteral-outline.asteral-also { border-width: 1.5px; box-shadow: none; }
+    .asteral-handle { position: absolute; width: 10px; height: 10px; box-sizing: border-box; border: 2px solid #A88FE6; border-radius: 3px; background: #fff; pointer-events: auto; }
+    .asteral-handle.e { right: -6px; top: calc(50% - 5px); cursor: ew-resize !important; }
+    .asteral-handle.s { bottom: -6px; left: calc(50% - 5px); cursor: ns-resize !important; }
+    .asteral-handle.se { right: -6px; bottom: -6px; cursor: nwse-resize !important; }
+    .asteral-guide { position: absolute; z-index: 2147483645; background: #E08BB0; pointer-events: none; display: none; }
+    html.asteral-mode-edit, html.asteral-mode-edit * { -webkit-user-select: none; user-select: none; }
+    html.asteral-mode-edit [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
     /* Speaker notes live inside each slide and only show in the presenter view. */
     aside.notes { display: none !important; }
     """
@@ -194,12 +202,21 @@ enum DesignRuntime {
           outline.style.display = 'block'; place(outline, el);
         }, true);
 
-        // Edit mode: one click selects an element for the Edit inspector, a double-click edits its text.
-        let selected = null, editing = null;
+        // Edit mode: a click selects an element for Properties (⇧ adds more), a drag moves it, the handles resize it,
+        // the arrow keys nudge it, a double-click edits its text.
+        let selected = null, editing = null, also = [];
         const selBox = document.createElement('div');
         selBox.className = 'asteral-outline asteral-selected';
         document.body.appendChild(selBox);
-        const placeSel = () => { if (selected && selected.isConnected) { selBox.style.display = 'block'; place(selBox, selected); } else selBox.style.display = 'none'; };
+        ['e', 's', 'se'].forEach(d => { const h = document.createElement('div'); h.className = 'asteral-handle ' + d; h.dataset.dir = d; selBox.appendChild(h); });
+        const guideX = document.createElement('div'), guideY = document.createElement('div');
+        [guideX, guideY].forEach(g => { g.className = 'asteral-guide'; document.body.appendChild(g); });
+        const placeSel = () => {
+          if (selected && selected.isConnected) { selBox.style.display = 'block'; place(selBox, selected); } else selBox.style.display = 'none';
+          document.querySelectorAll('.asteral-also').forEach(b => b.remove());
+          also = also.filter(el => el.isConnected && el !== selected);
+          also.forEach(el => { const b = document.createElement('div'); b.className = 'asteral-outline asteral-also'; b.style.display = 'block'; document.body.appendChild(b); place(b, el); });
+        };
         // The element's position as a chain of tag:nth-of-type steps from its frame (or the body): stable while
         // classes change, and the same on the canvas and in exports.
         const chainOf = el => {
@@ -213,15 +230,21 @@ enum DesignRuntime {
           return { frame: fi >= 0 ? fi + 1 : 0, chain };
         };
         const px = v => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+        const byChain = (frame, chain) => {
+          let e = frame > 0 ? frames()[frame - 1] : document.body;
+          for (const [t, n] of chain) { if (!e) return null; e = Array.from(e.children).filter(c => c.tagName.toLowerCase() === t)[n - 1]; }
+          return e || null;
+        };
         const pick = el => {
           selected = el; placeSel();
           const p = chainOf(el), cs = getComputedStyle(el), r = el.getBoundingClientRect();
           host.postMessage({ type: 'pick', frame: p.frame, chain: p.chain, label: labelOf(el), text: leafText(el),
+            also: also.map(a => { const c = chainOf(a); return { frame: c.frame, chain: c.chain, label: labelOf(a) }; }),
             x: r.left, y: r.top, w: r.width, h: r.height,
             styles: { color: cs.color, background: cs.backgroundColor, fontSize: px(cs.fontSize), fontWeight: parseInt(cs.fontWeight, 10) || 400,
               lineHeight: cs.lineHeight === 'normal' ? 0 : px(cs.lineHeight), letterSpacing: cs.letterSpacing === 'normal' ? 0 : px(cs.letterSpacing),
               paddingV: px(cs.paddingTop), paddingH: px(cs.paddingLeft), radius: px(cs.borderTopLeftRadius), opacity: +cs.opacity,
-              width: el.offsetWidth || Math.round(r.width), translate: cs.translate || 'none' } });
+              width: el.offsetWidth || Math.round(r.width), height: el.offsetHeight || Math.round(r.height), translate: cs.translate || 'none' } });
         };
         const startEdit = el => {
           if (el.contentEditable === 'true') return;
@@ -264,9 +287,170 @@ enum DesignRuntime {
           } else if (mode === 'edit') {
             if (el.contentEditable === 'true') return; // a click inside the text being edited
             e.preventDefault(); e.stopPropagation();
-            pick(el);
+            if (justDragged) { justDragged = false; return; }
+            if (e.shiftKey && selected && el !== selected) {
+              if (also.includes(el)) also = also.filter(a => a !== el); else also.push(el);
+              pick(selected);
+            } else { also = []; pick(el); }
           }
         }, true);
+
+        // Moving and resizing. The element follows the pointer with inline styles; the result goes to the app, which
+        // writes it to edits.css and sends it back (setEditsCSS), and the inline styles go away.
+        let drag = null, justDragged = false, live = [];
+        const scaleOf = el => { const r = el.getBoundingClientRect(); return el.offsetWidth ? r.width / el.offsetWidth || 1 : 1; };
+        const shiftOf = el => { const t = getComputedStyle(el).translate; if (!t || t === 'none') return [0, 0]; const p = t.split(' ').map(parseFloat); return [p[0] || 0, p[1] || 0]; };
+        const movable = el => {
+          // An inline element can't be moved by itself: its block moves.
+          while (el && !isOurs(el) && getComputedStyle(el).display === 'inline' && !/^(IMG|SVG|VIDEO|CANVAS|INPUT)$/i.test(el.tagName)) el = el.parentElement;
+          return !el || isOurs(el) || frames().includes(el) ? null : el;
+        };
+        const paint = (el, k, v) => { el.style.setProperty(k, v, 'important'); live.push([el, k]); };
+        const settle = () => { live.forEach(([el, k]) => el.style.removeProperty(k)); live = []; };
+        // Lines to snap to: the edges and centres of the frame, the parent and the siblings.
+        const lines = els => {
+          const el = els[0], out = { x: [], y: [] };
+          const fi = frameOf(el), root = fi >= 0 ? frames()[fi] : document.body;
+          const near = [root, el.parentElement, ...Array.from(el.parentElement ? el.parentElement.children : []).filter(c => !els.includes(c) && !isOurs(c))].slice(0, 60);
+          near.forEach(n => { const r = n.getBoundingClientRect(); if (r.width && r.height) { out.x.push(r.left, r.left + r.width / 2, r.right); out.y.push(r.top, r.top + r.height / 2, r.bottom); } });
+          return out;
+        };
+        const snap = (edges, targets) => {
+          let best = null;
+          edges.forEach(a => targets.forEach(t => { const d = t - a; if (Math.abs(d) <= 6 && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, at: t }; }));
+          return best;
+        };
+        const guide = (g, axis, at) => {
+          if (at === null) { g.style.display = 'none'; return; }
+          g.style.display = 'block';
+          if (axis === 'x') { g.style.left = (at + window.scrollX) + 'px'; g.style.top = window.scrollY + 'px'; g.style.width = '1px'; g.style.height = window.innerHeight + 'px'; }
+          else { g.style.top = (at + window.scrollY) + 'px'; g.style.left = window.scrollX + 'px'; g.style.height = '1px'; g.style.width = window.innerWidth + 'px'; }
+        };
+        const report = (items, coalesce) => host.postMessage({ type: 'moved', coalesce: !!coalesce, items: items.map(([el, props]) => { const c = chainOf(el); return { frame: c.frame, chain: c.chain, label: labelOf(el), props }; }) });
+        document.addEventListener('mousedown', e => {
+          justDragged = false;
+          if (mode !== 'edit' || editing || e.button) return;
+          const handle = e.target.closest && e.target.closest('.asteral-handle');
+          if (handle && selected) {
+            const el = selected, cs = getComputedStyle(el), r = el.getBoundingClientRect();
+            const extra = cs.boxSizing === 'border-box' ? [0, 0] : [px(cs.paddingLeft) + px(cs.paddingRight) + px(cs.borderLeftWidth) + px(cs.borderRightWidth), px(cs.paddingTop) + px(cs.paddingBottom) + px(cs.borderTopWidth) + px(cs.borderBottomWidth)];
+            drag = { dir: handle.dataset.dir, el, x: e.clientX, y: e.clientY, rect: r, scale: scaleOf(el), w: el.offsetWidth || r.width, h: el.offsetHeight || r.height, extra, limit: px(cs.maxWidth), lines: lines([el]), moved: false };
+            e.preventDefault(); e.stopPropagation();
+            return;
+          }
+          const hit = target(e);
+          if (!hit) return;
+          e.preventDefault();
+          const group = [selected, ...also].filter(Boolean);
+          const inside = group.some(s => s === hit || s.contains(hit));
+          if (e.shiftKey) return;
+          const els = (inside ? group : [hit]).map(movable).filter(Boolean);
+          if (els.length) drag = { els: Array.from(new Set(els)), pickFirst: inside ? null : els[0], x: e.clientX, y: e.clientY, moved: false };
+        }, true);
+        document.addEventListener('mousemove', e => {
+          if (!drag) return;
+          let dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+          if (!drag.moved) {
+            if (Math.abs(dx) + Math.abs(dy) < 4) return;
+            drag.moved = true;
+            outline.style.display = 'none';
+            if (drag.els) {
+              if (drag.pickFirst) { also = []; pick(drag.pickFirst); }
+              drag.from = drag.els.map(shiftOf); drag.scales = drag.els.map(scaleOf);
+              drag.rect = drag.els[0].getBoundingClientRect(); drag.lines = lines(drag.els);
+            }
+          }
+          e.preventDefault();
+          const r = drag.rect;
+          let sx = null, sy = null;
+          if (drag.els) {
+            if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+            if (!e.metaKey) {
+              sx = snap([r.left + dx, r.left + r.width / 2 + dx, r.right + dx], drag.lines.x);
+              sy = snap([r.top + dy, r.top + r.height / 2 + dy, r.bottom + dy], drag.lines.y);
+              if (sx) dx += sx.d; if (sy) dy += sy.d;
+            }
+            drag.out = drag.els.map((el, i) => {
+              const v = Math.round(drag.from[i][0] + dx / drag.scales[i]) + 'px ' + Math.round(drag.from[i][1] + dy / drag.scales[i]) + 'px';
+              paint(el, 'translate', v);
+              return [el, { translate: v }];
+            });
+          } else {
+            const props = {};
+            if (drag.dir.includes('e')) {
+              if (!e.metaKey) { sx = snap([r.right + dx], drag.lines.x); if (sx) dx += sx.d; }
+              const w = Math.max(4, Math.round(drag.w + dx / drag.scale - drag.extra[0]));
+              props.width = w + 'px'; if (drag.limit && w > drag.limit) props['max-width'] = 'none';
+            }
+            if (drag.dir.includes('s')) {
+              if (!e.metaKey) { sy = snap([r.bottom + dy], drag.lines.y); if (sy) dy += sy.d; }
+              props.height = Math.max(4, Math.round(drag.h + dy / drag.scale - drag.extra[1])) + 'px';
+            }
+            Object.entries(props).forEach(([k, v]) => paint(drag.el, k, v));
+            drag.out = [[drag.el, props]];
+          }
+          guide(guideX, 'x', sx ? sx.at : null); guide(guideY, 'y', sy ? sy.at : null);
+          placeSel();
+        }, true);
+        const endDrag = () => {
+          if (!drag) return;
+          const d = drag; drag = null;
+          guide(guideX, 'x', null); guide(guideY, 'y', null);
+          if (!d.moved || !d.out) return;
+          justDragged = true; setTimeout(() => { justDragged = false; }, 80);
+          report(d.out);
+        };
+        document.addEventListener('mouseup', endDrag, true);
+        window.addEventListener('blur', endDrag);
+        document.addEventListener('keydown', e => {
+          if (mode !== 'edit' || editing || !selected || e.metaKey || e.altKey || e.ctrlKey) return;
+          const step = e.shiftKey ? 10 : 1;
+          const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+          if (!by) return;
+          e.preventDefault(); e.stopPropagation();
+          const els = Array.from(new Set([selected, ...also].map(movable).filter(Boolean)));
+          report(els.map(el => { const [x, y] = shiftOf(el); const v = (x + by[0]) + 'px ' + (y + by[1]) + 'px'; paint(el, 'translate', v); return [el, { translate: v }]; }), true);
+          placeSel();
+        }, true);
+
+        // The layers list: the page's elements with names people recognise.
+        const words = s => s.replace(/[-_]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim().replace(/^./, c => c.toUpperCase());
+        const layerOf = el => {
+          const tag = el.tagName.toLowerCase(), text = (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 48);
+          const cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).filter(c => c && !c.startsWith('asteral'))[0];
+          const named = el.getAttribute('aria-label') || (el.id ? words(el.id) : cls ? words(cls) : '');
+          if (/^h[1-6]$/.test(tag)) return ['heading', text || 'Heading'];
+          if (tag === 'img') return ['image', el.alt || (el.getAttribute('src') || 'Image').split('/').pop()];
+          if (/^(svg|canvas|video|picture)$/.test(tag)) return ['image', named || (tag === 'video' ? 'Video' : 'Graphic')];
+          if (tag === 'button' || (tag === 'a' && /btn|button|cta/i.test(cls || ''))) return ['button', text || named || 'Button'];
+          if (/^(input|textarea|select)$/.test(tag)) return ['input', el.placeholder || named || 'Field'];
+          if (tag === 'a') return ['link', text || 'Link'];
+          if (leafText(el) || /^(p|li|blockquote|label|figcaption)$/.test(tag)) return ['text', text || 'Text'];
+          return ['group', named || { nav: 'Navigation', header: 'Header', footer: 'Footer', main: 'Main', section: 'Section', article: 'Article', aside: 'Side', ul: 'List', ol: 'List', form: 'Form', table: 'Table' }[tag] || 'Group'];
+        };
+        const sendLayers = () => {
+          const out = [];
+          const walk = (el, depth) => {
+            for (const c of el.children) {
+              if (out.length >= 500) return;
+              if (isOurs(c) || /^(script|style|link|template|br|hr|source|meta|title)$/i.test(c.tagName) || c.matches('aside.notes')) continue;
+              const p = chainOf(c), [kind, name] = layerOf(c);
+              const deep = kind !== 'image' && c.children.length > 0 && !(kind === 'heading' || kind === 'button');
+              out.push({ frame: p.frame, chain: p.chain, depth, kind, name, more: deep, hidden: getComputedStyle(c).display === 'none' });
+              if (deep && depth < 9) walk(c, depth + 1);
+            }
+          };
+          const all = frames();
+          if (all.length) all.forEach((f, i) => { out.push({ frame: i + 1, chain: [], depth: 0, kind: 'frame', name: (kind === 'slides' ? 'Slide ' : kind === 'onepager' ? 'Page ' : 'Post ') + (i + 1), more: f.children.length > 0, hidden: false }); walk(f, 1); });
+          else walk(document.body, 0);
+          host.postMessage({ type: 'layers', items: out });
+        };
+        let layerTimer = null;
+        new MutationObserver(list => {
+          if (mode !== 'edit' || drag || editing) return;
+          if (!list.some(m => m.target === document.body ? [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === 1 && !/asteral-/.test(n.className || '')) : !isOurs(m.target))) return;
+          clearTimeout(layerTimer); layerTimer = setTimeout(sendLayers, 350);
+        }).observe(document.body, { childList: true, subtree: true });
         document.addEventListener('dblclick', e => {
           if (mode !== 'edit') return;
           const el = target(e);
@@ -275,7 +459,7 @@ enum DesignRuntime {
           startEdit(el);
         }, true);
         document.addEventListener('keydown', e => {
-          if (mode === 'edit' && e.key === 'Escape' && selected && !editing) { e.preventDefault(); selected = null; placeSel(); host.postMessage({ type: 'deselect' }); }
+          if (mode === 'edit' && e.key === 'Escape' && selected && !editing) { e.preventDefault(); selected = null; also = []; placeSel(); host.postMessage({ type: 'deselect' }); }
         });
 
         let pins = [];
@@ -300,7 +484,23 @@ enum DesignRuntime {
             document.documentElement.classList.remove('asteral-mode-comment', 'asteral-mode-edit');
             if (m !== 'view') document.documentElement.classList.add('asteral-mode-' + m);
             outline.style.display = 'none';
-            if (m !== 'edit') { selected = null; placeSel(); }
+            if (m !== 'edit') { selected = null; also = []; drag = null; placeSel(); } else sendLayers();
+          },
+          layers: sendLayers,
+          // From the layers list.
+          select(frame, chain, add) {
+            const el = byChain(frame, chain);
+            if (!el) return;
+            if (add && selected && el !== selected) { if (also.includes(el)) also = also.filter(a => a !== el); else also.push(el); pick(selected); return; }
+            also = [];
+            const r = el.getBoundingClientRect();
+            if (r.bottom < 0 || r.top > window.innerHeight) el.scrollIntoView({ block: 'center' });
+            requestAnimationFrame(() => pick(el));
+          },
+          hover(frame, chain) {
+            const el = chain ? byChain(frame, chain) : null;
+            if (!el) { outline.style.display = 'none'; return; }
+            outline.style.display = 'block'; place(outline, el);
           },
           showPins(list) { pins = list || []; drawPins(); },
           setVar(name, value) { document.documentElement.style.setProperty(name, value); setTimeout(() => { drawPins(); placeSel(); }, 0); },
@@ -311,11 +511,12 @@ enum DesignRuntime {
             if (!st) { st = document.createElement('style'); st.id = 'asteral-edits-live'; st.setAttribute('data-asteral-edits', ''); document.head.appendChild(st); }
             st.textContent = css;
             document.querySelectorAll('link[href*="edits.css"]').forEach(l => { l.disabled = true; });
+            settle();
             requestAnimationFrame(() => { placeSel(); drawPins(); });
           },
           refreshSelection() { if (selected && selected.isConnected) requestAnimationFrame(() => pick(selected)); },
           editSelected() { if (selected && leafText(selected)) startEdit(selected); },
-          clearSelection() { selected = null; placeSel(); },
+          clearSelection() { selected = null; also = []; placeSel(); },
           resolves(frame, path) { return !!resolve(frame, path); },
           pathOfSelector(css) { const el = document.querySelector(css); return el ? pathOf(el) : null; },
         };

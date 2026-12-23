@@ -216,6 +216,6 @@ enum Sandbox {
     This workspace is locked to its folder. Every command runs in a macOS sandbox: you can only read and write inside \
     the project folder (system tools stay readable), the network is limited to localhost, and other apps can't be \
     opened. File tools refuse paths outside the folder. Don't try to work around it: if a task needs something \
-    outside the folder or the internet (installing packages, for example), tell the user what's needed instead.
+    outside the folder, or a command that needs the internet (installing packages, for example), tell the user what's needed instead.
     """
 }

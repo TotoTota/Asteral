@@ -117,7 +117,9 @@ struct PaletteOverlay: View {
             Row(id: "files", title: "Show files", detail: "⌥⌘1", symbol: "doc.text") { app.sidePane = .files },
             Row(id: "changes", title: "Review changes", detail: "⌥⌘2", symbol: "plusminus") { app.sidePane = .changes },
             Row(id: "terminal", title: "Show terminal", detail: "⌥⌘3", symbol: "terminal") { app.sidePane = .terminal },
-            Row(id: "hide", title: "Hide side pane", detail: "⌥⌘0", symbol: "sidebar.right") { app.sidePane = nil },
+            Row(id: "plan", title: "Show plan", detail: "⌥⌘7", symbol: "checklist") { app.sidePane = .plan },
+            Row(id: "tasks", title: "Show background tasks", detail: "⌥⌘9", symbol: "square.stack.3d.up") { app.sidePane = .tasks },
+            Row(id: "hide", title: "Show or hide the side panel", detail: "⌥⌘0", symbol: "sidebar.right") { app.togglePanes() },
             Row(id: "auto", title: settings.autocomplete ? "Turn autocomplete off" : "Turn autocomplete on", detail: "Editor", symbol: "text.cursor") {
                 settings.autocomplete.toggle()
             },

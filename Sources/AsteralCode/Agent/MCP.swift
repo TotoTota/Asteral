@@ -503,6 +503,15 @@ final class MCPManager: ObservableObject {
         for i in servers.indices { if servers[i].status != .disabled { servers[i].status = .stopped } }
     }
 
+    /// A connector with one tool that reads and one that sends, without a server behind it (tests).
+    static func sample() -> MCPManager {
+        let m = MCPManager()
+        m.servers = [Server(config: MCPServerConfig(name: "notes", source: "test"), status: .ready, tools: [
+            MCPTool(server: "notes", name: "find", description: "", inputSchema: ["type": "object"], readOnly: true),
+            MCPTool(server: "notes", name: "send", description: "", inputSchema: ["type": "object"], readOnly: false)])]
+        return m
+    }
+
     var tools: [MCPTool] { servers.filter { $0.status == .ready }.flatMap(\.tools) }
 
     func tool(named qualified: String) -> MCPTool? { tools.first { $0.qualifiedName == qualified } }

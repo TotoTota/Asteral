@@ -455,7 +455,8 @@ enum M5Test {
                 let otherEfforts = Set(log2.filter { ["m5 staged", "Check the work"].contains($0["scenario"] as? String ?? "") }.compactMap { $0["effort"] as? String })
                 check(stepEfforts == ["medium"] && otherEfforts == ["xhigh"],
                       "cowork task: Faster steps runs the steps at Medium, planning and the check at the task's effort (\(stepEfforts), \(otherEfforts))")
-                check(toolCounts == [13], "cowork task: new tasks get the smaller tool set (\(toolCounts) tools)")
+                // find … create_artifact: the task list in CoworkTools, without video, web or connectors.
+                check(toolCounts == [CoworkTools.taskDefinitions(web: false, video: false).count] && toolCounts.max() ?? 99 <= 15, "cowork task: new tasks get the smaller tool set (\(toolCounts) tools)")
                 let looked = mockLog(log).filter { ($0["scenario"] as? String) == "Check the work" && ($0["images"] as? Int ?? 0) > 0 }
                 check(!looked.isEmpty && s.record.items.contains { $0.toolName == "look_at" && $0.images?.isEmpty == false },
                       "cowork task: the check step looks at what it wrote (the page images reach the model)")
@@ -465,6 +466,45 @@ enum M5Test {
                 let stepTwo = mockLog(log).first { $0["scenario"] as? String == "Do step 2 of 2" }
                 check(briefs.count >= 3 && (stepTwo?["messages"] as? Int ?? 99) == 2,
                       "cowork task: each step starts from a fresh context (system and its brief: \(stepTwo?["messages"] as? Int ?? -1) messages)")
+                CoworkNotes.delete(s.id)
+            }
+
+            // 11b2. One conversation: a question, small work and a job of several steps from the same box.
+            do {
+                let p = dir.appendingPathComponent("cowork-flow")
+                try? fm.createDirectory(at: p, withIntermediateDirectories: true)
+                write("Invoice A 1200\n", p.appendingPathComponent("invoices.md"))
+                var r = SessionRecord(project: p.path)
+                r.purpose = "cowork"; r.mode = .acceptEdits; r.cowork = CoworkOptions(staged: true, flow: true)
+                created.append(r.id)
+                let s = AgentSession(record: r, engine: engine, settings: settings, mcp: MCPManager())
+                var asked: [String] = []
+                @MainActor func turn(_ text: String) async {
+                    var finished = false
+                    s.onTaskFinished = { finished = true }
+                    s.send(text)
+                    let deadline = Date().addingTimeInterval(45)
+                    while !finished && Date() < deadline {
+                        if s.pendingPermission != nil { asked.append(s.record.items.last { $0.status == .awaitingPermission }?.detail ?? "?"); s.answer(.once) }
+                        if s.pendingPlan != nil { asked.append("plan"); s.answerPlan(approve: true) }
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                    check(finished, "one conversation: \"\(text)\" ends")
+                }
+                await turn("m5 flow ask: what is an invoice?")
+                check(asked.isEmpty && s.record.todos.isEmpty && s.record.cowork?.approved == false && !s.record.items.contains { $0.kind == .tool || $0.kind == .plan },
+                      "one conversation: a question is just answered, without a plan")
+                check(CoworkSteps.rows(s.record.items, flow: true).allSatisfy { if case .item = $0 { return true }; return false }, "one conversation: the answer isn't folded into a step")
+                await turn("m5 flow small: write new.md and fix invoices.md")
+                check(asked == ["invoices.md"] && fm.fileExists(atPath: p.appendingPathComponent("new.md").path),
+                      "one conversation: new files and changes to them just happen; a file you already had asks first (\(asked))")
+                asked = []
+                await turn("m5 flow big: list the invoices and write a letter")
+                check(asked.isEmpty && s.record.todos.count == 3 && s.record.todos.allSatisfy { $0.status == "completed" }
+                      && ["list.md", "letter.md"].allSatisfy { fm.fileExists(atPath: p.appendingPathComponent($0).path) },
+                      "one conversation: three steps run one by one and are ticked off (\(s.record.todos.map(\.status)))")
+                await turn("m5 flow ask: thanks, one more question")
+                check(s.record.todos.isEmpty && s.record.cowork?.approved == false, "one conversation: the next question starts clean")
                 CoworkNotes.delete(s.id)
             }
 
@@ -490,6 +530,16 @@ enum M5Test {
                 try? await DocumentWriter.write("# Q3 summary\n\n| Store | Revenue |\n|---|---|\n| Harbor | 420 |", format: "docx", to: p.appendingPathComponent("s.docx"), root: p)
                 let docText = DocumentText.markdown(p.appendingPathComponent("s.docx")) ?? ""
                 check(docText.contains("Q3 summary") && docText.contains("| Harbor | 420 |"), "documents: Word files keep their headings and real tables (\(docText.count) chars)")
+
+                // The viewer: a workbook is a grid with its formulas worked out, and rows keep their numbers.
+                let grid = SheetBook(await OfficeFile.sheet(p.appendingPathComponent("inv.xlsx")) ?? "")
+                let total = SheetFormula.Evaluator(grid.sheets[0].rows).value(CellRef(row: 3, col: 1)).display
+                check(grid.sheets.map(\.name) == ["Invoices", "Clients"] && grid.sheets[0].rows.count == 4 && total.contains("3") && !total.contains("SUM"),
+                      "viewer: a workbook opens as sheets with its total worked out (\(total))")
+                let gap = SheetBook(OfficeFile.source([("One", [["Name"], [""], ["A"]])]))
+                check(gap.sheets[0].rows.count == 3 && gap.sheets[0].rows[2][0] == "A", "viewer: an empty row keeps its place")
+                let shownDeck = await OfficeFile.deck(p.appendingPathComponent("q3.pptx"))
+                check(shownDeck.placed && shownDeck.images.count == 5, "viewer: a deck opens as its slides (\(shownDeck.images.count))")
 
                 // look_at: every kind of document becomes page images, and the layout report catches overflow.
                 let deckLook = await LookAt.render(p.appendingPathComponent("q3.pptx"), pages: nil)

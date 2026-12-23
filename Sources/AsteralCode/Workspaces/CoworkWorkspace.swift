@@ -49,7 +49,6 @@ struct CoworkMain: View {
         Group {
             switch app.coworkPage {
             case .connectors?: CoworkConnectorsPage()
-            case .artifacts?: CoworkArtifactsPage()
             case nil:
                 if let s = app.coworkCurrent { CoworkChatView(session: s).id(s.id) } else { CoworkHome() }
             }
@@ -64,38 +63,72 @@ private struct CoworkChatView: View {
     @ObservedObject var session: AgentSession
     @EnvironmentObject var engine: EngineConnection
     @EnvironmentObject var app: CodeApp
-    enum Panel { case task, side }
+    enum Panel { case task, side, made }
+    /// A made file or artifact open beside the chat, in place of the task panel.
+    @State private var viewing: MadeThing?
+    @State private var viewerWidth: Double = 600
     /// The side chat replaces the task panel while it's open.
     @State private var side = false
     @State private var prefs = CoworkPanelPrefs.load()
-    @State private var wide = false
     /// The width you dragged the task panel to.
     @State private var panelWidth = PaneWidths.load().cowork ?? 360
 
     private var isChat: Bool { session.record.cowork?.template == "chat" }
     /// A chat has no task panel and no side chat (it is the chat).
-    private var panel: Panel? { isChat ? nil : side ? .side : (prefs.open ? .task : nil) }
+    private var panel: Panel? { viewing != nil ? .made : isChat ? nil : side ? .side : (prefs.open && hasPanel ? .task : nil) }
+    private var isFlow: Bool { session.record.cowork?.flow == true }
+    /// One conversation keeps the panel away until there's something in it.
+    private var hasPanel: Bool {
+        !isFlow || session.browser != nil || !session.coworkChanges.isEmpty || session.record.items.contains { $0.made?.isEmpty == false }
+    }
+    /// The folder's name, when it's one the user knows (not a conversation's private one).
+    private var folderName: String? {
+        session.workspace.root.path.hasPrefix(CoworkStore.folder.path) && isFlow ? nil : session.workspace.root.lastPathComponent
+    }
 
     var body: some View {
-        HStack(spacing: 0) {
-            ConversationView(session: session, customHeader: AnyView(header), emptyState: AnyView(empty))
-                .environment(\.coworkPanelOpen, panel == .task)
-                .frame(minWidth: 420, maxWidth: .infinity).clipped()
-            if let panel {
-                ResizeDivider(width: Binding(get: { wide ? max(panelWidth, 560) : panelWidth }, set: { panelWidth = $0; wide = false }),
-                              range: 300...760,
-                              onReset: { panelWidth = 360; wide = false; var p = PaneWidths.load(); p.cowork = nil; p.save() },
-                              onEnd: { var p = PaneWidths.load(); p.cowork = panelWidth; p.save() })
-                Group {
-                    switch panel {
-                    case .task: CoworkTaskPanel(session: session, prefs: $prefs, wide: $wide)
-                    case .side: sideChat
-                    }
+        GeometryReader { geo in
+            let total = geo.size.width, chat: CGFloat = 420
+            HStack(spacing: 0) {
+                // Too narrow for both (another chat beside this one): what it made takes the whole space until it's closed.
+                if panel != .made || PanelFit.fits(total: total, chat: chat, minimum: 380) {
+                    ConversationView(session: session, customHeader: AnyView(header), emptyState: AnyView(empty))
+                        .environment(\.coworkPanelOpen, panel == .task)
+                        .frame(minWidth: chat, maxWidth: .infinity).clipped()
                 }
-                .frame(width: wide ? max(panelWidth, 560) : panelWidth).background(Palette.sidebar).clipped()
-                .transition(.move(edge: .trailing))
+                if panel == .made, let viewing {
+                    let beside = PanelFit.fits(total: total, chat: chat, minimum: 380)
+                    let w = beside ? PanelFit.width(viewerWidth, total: total, chat: chat, minimum: 380) : total
+                    if beside {
+                        ResizeDivider(width: Binding(get: { w }, set: { viewerWidth = $0 }), range: 380...PanelFit.most(total: total, chat: chat, minimum: 380),
+                                      onReset: { viewerWidth = 600 }, onEnd: {})
+                    }
+                    MadeThingView(thing: viewing, project: session.workspace.root, artifacts: app.artifacts, session: session) { withAnimation(.snappy(duration: 0.2)) { self.viewing = nil } }
+                        .frame(width: w).background(Palette.canvas).clipped()
+                        .transition(.move(edge: .trailing))
+                } else if let panel, PanelFit.fits(total: total, chat: chat, minimum: 300) {
+                    let w = PanelFit.width(panelWidth, total: total, chat: chat, minimum: 300)
+                    ResizeDivider(width: Binding(get: { w }, set: { panelWidth = $0 }),
+                                  range: 300...max(300, min(760, PanelFit.most(total: total, chat: chat, minimum: 300))),
+                                  onReset: { panelWidth = 360; var p = PaneWidths.load(); p.cowork = nil; p.save() },
+                                  onEnd: { var p = PaneWidths.load(); p.cowork = panelWidth; p.save() })
+                    Group {
+                        switch panel {
+                        case .task: CoworkTaskPanel(session: session, prefs: $prefs)
+                        case .side, .made: sideChat
+                        }
+                    }
+                    .frame(width: w).background(Palette.sidebar).clipped()
+                    .transition(.move(edge: .trailing))
+                }
             }
+            .frame(width: total, height: geo.size.height)
         }
+        .onChange(of: session.showMade) { _, r in
+            guard let r else { return }
+            withAnimation(.snappy(duration: 0.2)) { viewing = r.thing }
+        }
+        .onAppear { if let r = session.showMade { viewing = r.thing } }
     }
 
     /// The side chat shares the one engine, so it's off while a task works.
@@ -118,21 +151,21 @@ private struct CoworkChatView: View {
         WorkspaceChatHeader(title: session.record.title,
                             status: (isChat ? [session.running ? novaStatus(session, engine: engine) : "Chat", engine.modelShortName]
                                      : [session.record.cowork?.staged == true ? CoworkPhase.text(session) : (session.running ? novaStatus(session, engine: engine) : nil),
-                                        session.workspace.root.lastPathComponent, engine.modelShortName]).compactMap { $0 }.joined(separator: " · "),
+                                        folderName, engine.modelShortName]).compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
                             working: session.running) {
             PetView(mood: novaMood(session, engine: engine), effort: session.displayEffort, size: 30,
                     waiting: session.pendingPermission != nil || session.pendingPause != nil)
         } trailing: {
             if !isChat {
             HeaderIconButton(symbol: "plus.bubble", active: panel == .side, help: "Side chat: ask anything that isn't this work") {
-                withAnimation(.snappy(duration: 0.2)) { side.toggle() }
+                withAnimation(.snappy(duration: 0.2)) { if viewing != nil { viewing = nil; side = true } else { side.toggle() } }
             }
-            HeaderIconButton(symbol: "sidebar.right", active: panel == .task, help: "Progress, outputs, context and changes") {
+            if hasPanel { HeaderIconButton(symbol: "sidebar.right", active: panel == .task, help: "Outputs, changes and context") {
                 withAnimation(.snappy(duration: 0.2)) {
-                    if side { side = false; prefs.open = true } else { prefs.open.toggle() }
+                    if viewing != nil { viewing = nil; side = false; prefs.open = true } else if side { side = false; prefs.open = true } else { prefs.open.toggle() }
                 }
                 prefs.save()
-            }
+            } }
             }
         }
     }
@@ -159,9 +192,26 @@ private struct CoworkChatView: View {
 // MARK: Viewer
 
 /// Shows a document inside Asteral, without Quick Look (nothing is cached outside the Asteral folder): decks as
-/// slide cards, documents and sheets as text and tables, PDFs, images and HTML pages as themselves.
+/// slides, workbooks as a grid, documents as text, PDFs, images and HTML pages as themselves.
 struct DocumentViewer: View {
     let url: URL
+    /// Points Nova at a part of the file ("Ask Nova about B2:B4…"); nil where there's no chat to ask in.
+    var onAsk: ((ArtifactSelection) -> Void)?
+    /// Cells and slides can be changed here (off while Nova works on the file).
+    var editable = true
+    /// Read again when the file changes (Nova wrote it again).
+    private let modified: Date
+
+    init(url: URL, editable: Bool = true, onAsk: ((ArtifactSelection) -> Void)? = nil) {
+        self.url = url
+        self.editable = editable
+        self.onAsk = onAsk
+        modified = OfficeFile.modified(url)
+    }
+
+    /// Files the text editor can't show.
+    static let binaryTypes: Set<String> = ["pptx", "xlsx", "docx", "pdf", "png", "jpg", "jpeg", "gif", "heic", "webp", "tiff"]
+
     @State private var text: String?
     @State private var loaded = false
 
@@ -202,7 +252,17 @@ struct DocumentViewer: View {
             PDFFileView(url: url)
         case "html", "htm":
             HTMLFileView(url: url)
+        case "pptx":
+            DeckFileView(url: url, modified: modified, editable: editable, onAsk: onAsk) { textView }
+        case let e where OfficeFile.sheetTypes.contains(e):
+            SheetFileView(url: url, modified: modified, editable: editable, onAsk: onAsk)
         default:
+            textView
+        }
+    }
+
+    /// The document's text (Word files, Markdown, and decks that can't be drawn).
+    private var textView: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if !loaded {
@@ -223,12 +283,11 @@ struct DocumentViewer: View {
                 }
                 .padding(12)
             }
-            .task(id: url) {
+            .task(id: "\(url.path)-\(modified.timeIntervalSince1970)") {
                 let u = url
                 text = await Task.detached(priority: .userInitiated) { DocumentText.markdown(u) }.value
                 loaded = true
             }
-        }
     }
 
     /// "## Slide N: title" sections of a deck's text.
@@ -416,7 +475,7 @@ private struct CoworkConnectorsPage: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Banner(text: "Work chats use connectors when their Connectors option is on (Notes, Calendar and Inbox chats start with it on). Duo agents always can. Nova asks before sending or changing anything.",
+                    Banner(text: "Cowork tasks can use connectors unless you turn Web off in the + menu. Duo agents always can. Nova asks before sending or changing anything.",
                            kind: .ready)
                     MCPMarketplace(mcp: app.mcp, only: Self.work)
                     Text("Notion Calendar shows your Google calendars, so connect Google Calendar to manage it. Gmail has no connector here yet: forward what matters to Outlook, or drop exported mail into the chat's folder.")
@@ -431,69 +490,3 @@ private struct CoworkConnectorsPage: View {
 }
 
 // MARK: Artifacts
-
-/// Everything the work chats made, newest first, with the viewer.
-struct CoworkArtifactsPage: View {
-    @EnvironmentObject var app: CodeApp
-    @State private var selected: URL?
-
-    private var items: [(url: URL, chat: SessionRecord, date: Date)] {
-        app.coworkSessions.flatMap { r in CoworkOutputs.files(r).map { u in
-            (u, r, ((try? FileManager.default.attributesOfItem(atPath: u.path)[.modificationDate]) as? Date) ?? r.updated)
-        } }.sorted { $0.date > $1.date }
-    }
-
-    var body: some View {
-        let list = items
-        VStack(spacing: 0) {
-            WorkspaceChatHeader(title: "Artifacts", status: "\(list.count) made by your work chats: decks, spreadsheets, documents") {
-                Image(systemName: "square.on.square").font(.system(size: 15)).foregroundStyle(Palette.lilacStrong)
-            } trailing: { EmptyView() }
-            if list.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "square.on.square").font(.system(size: 30)).foregroundStyle(Palette.ink3)
-                    Text("Nothing yet. What your work chats make collects here.").font(Typo.body).foregroundStyle(Palette.ink2)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HStack(spacing: 0) {
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-                            ForEach(list, id: \.url) { item in card(item) }
-                        }
-                        .padding(18)
-                    }
-                    .frame(minWidth: 260, maxWidth: .infinity)
-                    if let sel = selected, list.contains(where: { $0.url == sel }) {
-                        Rectangle().fill(Palette.hairline).frame(width: 1)
-                        DocumentViewer(url: sel).id(sel).frame(width: 420).background(Palette.sidebar)
-                    }
-                }
-            }
-        }
-    }
-
-    private func card(_ item: (url: URL, chat: SessionRecord, date: Date)) -> some View {
-        let on = selected == item.url
-        return Button { selected = on ? nil : item.url } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.selection.opacity(0.6))
-                    Image(systemName: DocumentViewer.symbol(item.url)).font(.system(size: 28)).foregroundStyle(Palette.lilacStrong)
-                }
-                .frame(height: 86)
-                Text(item.url.lastPathComponent).font(Typo.label).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.middle)
-                Text("\(item.chat.title) · \(shortAge(item.date))").font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(on ? Palette.selection : Palette.surface))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Palette.lilacStrong : Palette.hairline))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("Go to chat") { app.coworkPage = nil; app.openCowork(item.chat.id) }
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-        }
-    }
-}

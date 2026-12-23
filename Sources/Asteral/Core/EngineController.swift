@@ -131,6 +131,8 @@ final class EngineController {
         var streamedLayers = 0
         /// Speculative decoding with the model's draft, when Settings has it on (off when it alone doesn't fit).
         var draft = true
+        /// Splash's KV format from the memory plan (nil = the model's usual one).
+        var kvFormat: String? = nil
     }
 
     static func arguments(_ o: LaunchOptions) -> (URL, [String], [String: String])? {
@@ -156,16 +158,16 @@ final class EngineController {
         return (exe, llamaArguments(o), env)
     }
 
-    /// splash serve's flags (docs/server.md, 1.9.0): the local GGUF (its first part; the n-gram table is linked as the
-    /// last part), the memory budget and context, nvfp4 KV, the reasoning effort and the persistent prompt cache.
+    /// splash serve's flags (docs/server.md, 1.9.1): the local GGUF (its first part; the n-gram table is linked as the
+    /// last part) or the copy made for Splash, the memory budget and context, the model's KV format, the reasoning effort and the persistent prompt cache.
     static func splashArguments(_ o: LaunchOptions) -> [String] {
         let model = Catalog.model
         let gib = Int((o.memoryCeilingGB * 1024).rounded(.down))
         var args = [
-            "serve", "--model", "asteral/\(Catalog.servedName)", "--model-dir", Paths.targetFile.path,
+            "serve", "--model", "asteral/\(Catalog.servedName)", "--model-dir", (model.splash?.converted).map(Paths.modelFile)?.path ?? Paths.targetFile.path,
             "--host", "127.0.0.1", "--port", "\(o.port)",
             "--max-memory", "\(gib)M",
-            "--kv-format", "nvfp4",
+            "--kv-format", o.kvFormat ?? model.splash?.kvFormat ?? "int8",
             "--default-reasoning-effort", model.templateEffort(o.effort.templateLevel.rawValue),
             "--idle-release", o.keepWarm ? "off" : "15m",
             "--max-concurrent-requests", "1",
@@ -173,9 +175,8 @@ final class EngineController {
         ]
         if o.context > 0 { args += ["--max-context", "\(o.context / 1024)K"] }
         if o.vision { args += ["--mmproj", Paths.projectorFile.path] }
-        if o.draft, FileManager.default.fileExists(atPath: SplashEngine.draftFolder.appendingPathComponent("model.safetensors").path) {
-            args += ["--draft-model", SplashEngine.draftFolder.path]
-        }
+        // Always: Splash can't run without a draft and would otherwise look for the family's default one.
+        if let splash = model.splash { args += ["--draft-model", splash.draftURL.path] }
         if let kv = o.kvFolder {
             args += ["--persistent-cache", "--cache-dir", kv.path, "--max-cache-disk", "\(Int(o.kvCapGB))G"]
         }
@@ -202,6 +203,7 @@ final class EngineController {
         // Speculative decoding: the draft on the GPU, its KV at q8_0 like the target's; its type comes from the file.
         if o.draft, let draft = Catalog.activeLlamaDraft, model.llamaDraft != nil {
             args += ["-md", Paths.llamaDraftFile(draft).path, "-ngld", "99", "-ctkd", "q8_0", "-ctvd", "q8_0"]
+            args += model.llamaDraftArgs
         }
         // Looped Qwen 4: the loop file next to the model and the passes through its core layers.
         if let loop = model.llamaLoop {

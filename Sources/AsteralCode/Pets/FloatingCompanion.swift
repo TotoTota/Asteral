@@ -115,15 +115,13 @@ final class FloatingCompanion {
             panel = p
             p.setFrameOrigin(savedOrigin() ?? defaultOrigin(for: p))
         }
-        fit()
+        if lastSize == .zero, let h = hosting { fit(h.fittingSize) }
         if panel?.isVisible == false { panel?.orderFrontRegardless() }
     }
 
-    /// Fits the window to the pet and its bubble (transparent space would block clicks to the apps below).
-    private func fit() {
-        guard let p = panel, let h = hosting else { return }
-        let size = h.fittingSize
-        guard size != lastSize, size.width > 0 else { return }
+    /// Fits the window to the pet and its bubble, called the moment their size changes: a smaller window would cut them off.
+    func fit(_ size: CGSize) {
+        guard let p = panel, size != lastSize, size.width > 0 else { return }
         lastSize = size
         var frame = p.frame
         frame.size = size
@@ -134,8 +132,10 @@ final class FloatingCompanion {
         let screen = NSScreen.screens.first { $0.frame.intersects(f) } ?? NSScreen.main
         guard let v = screen?.visibleFrame else { return f }
         var r = f
-        r.origin.x = min(max(r.origin.x, v.minX), v.maxX - r.width)
-        r.origin.y = min(max(r.origin.y, v.minY), v.maxY - r.height)
+        // The empty margin may leave the screen, so the pet itself can sit at the edge.
+        let m = FloatingCompanionView.margin - 6
+        r.origin.x = min(max(r.origin.x, v.minX - m), v.maxX - r.width + m)
+        r.origin.y = min(max(r.origin.y, v.minY - m), v.maxY - r.height + m)
         return r
     }
 
@@ -182,8 +182,16 @@ final class FloatingCompanion {
 
     func setSize(_ s: Double) {
         app?.settings.floatingSize = s
-        lastSize = .zero
-        DispatchQueue.main.async { [weak self] in self?.fit() }
+    }
+}
+
+extension FloatingCompanion {
+    /// The companion in one of its states (tests and pictures).
+    static func sample(_ i: Int, settings: CodeSettings) -> FloatingCompanionView {
+        let m = CompanionModel()
+        (m.mood, m.line, m.detail) = [(.ready, "Done", "Fix the greeting typo"), (.thinking, "Thinking…", "A chat with a much longer name than the bubble can hold"), (.napping, "Engine is off", nil), (.error, "Something went wrong", "Login fix")][i]
+        m.attention = i == 0
+        return FloatingCompanionView(model: m, settings: settings, controller: FloatingCompanion())
     }
 }
 
@@ -197,14 +205,14 @@ struct FloatingCompanionView: View {
     @ObservedObject var settings: CodeSettings
     let controller: FloatingCompanion
     @State private var dragging = false
+    /// Room for the bubble's shadow and the pet's moves; the window ends here.
+    static let margin: CGFloat = 24
 
     var body: some View {
         HStack(spacing: 6) {
             PetView(mood: model.mood, size: settings.floatingSize, waiting: model.waiting)
             if settings.floatingStatus { bubble }
         }
-        .padding(8)
-        .fixedSize()
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
             .onChanged { _ in dragging = true; controller.drag(ended: false) }
@@ -222,6 +230,9 @@ struct FloatingCompanionView: View {
             Divider()
             Button("Hide the floating companion") { controller.hide() }
         }
+        .padding(Self.margin)
+        .fixedSize()
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { controller.fit($0) }
         .help(model.detail.map { "\(model.line): \($0) · click to open" } ?? "Click to open Asteral Code · right-click for options")
     }
 

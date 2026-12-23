@@ -16,7 +16,7 @@ enum CanvasEdits {
 
     /// The properties the inspector writes, in the order they're written.
     static let order = ["color", "background-color", "font-size", "font-weight", "line-height", "letter-spacing",
-                        "padding", "border-radius", "opacity", "translate", "width"]
+                        "padding", "border-radius", "opacity", "translate", "width", "max-width", "height", "display"]
 
     static func url(_ d: DesignProject) -> URL { d.folder.appendingPathComponent("edits.css") }
 
@@ -142,24 +142,77 @@ struct CanvasPick: Equatable {
     var rect: CGRect
     var styles: [String: Double]
     var colors: [String: String]
+    /// The other selected elements (⇧-click): a change in Properties applies to all of them.
+    var also: [Target] = []
 
-    init?(_ body: [String: Any], zoom: Double) {
+    struct Target: Equatable { var selector: String; var label: String }
+
+    /// An element as the page names it: `chain` is its tag:nth-of-type steps from the frame.
+    static func target(_ body: [String: Any]) -> Target? {
         guard let chain = body["chain"] as? [[Any]] else { return nil }
-        frame = body["frame"] as? Int ?? 0
         let steps = chain.compactMap { step -> (String, Int)? in
             guard step.count == 2, let tag = step[0] as? String else { return nil }
             return (tag, (step[1] as? Int) ?? Int((step[1] as? Double) ?? 0))
         }
-        selector = CanvasEdits.selector(frame: frame, chain: steps)
-        label = body["label"] as? String ?? ""
+        return Target(selector: CanvasEdits.selector(frame: body["frame"] as? Int ?? 0, chain: steps), label: body["label"] as? String ?? "")
+    }
+
+    init?(_ body: [String: Any], zoom: Double) {
+        guard let me = Self.target(body) else { return nil }
+        frame = body["frame"] as? Int ?? 0
+        selector = me.selector
+        label = me.label
+        also = (body["also"] as? [[String: Any]] ?? []).compactMap(Self.target)
         isText = body["text"] as? Bool ?? false
         func d(_ k: String, _ from: [String: Any] = body) -> Double { (from[k] as? Double) ?? Double(from[k] as? Int ?? 0) }
         rect = CGRect(x: d("x") * zoom, y: d("y") * zoom, width: d("w") * zoom, height: d("h") * zoom)
         let st = body["styles"] as? [String: Any] ?? [:]
         styles = [:]
-        for k in ["fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingV", "paddingH", "radius", "opacity", "width"] { styles[k] = d(k, st) }
+        for k in ["fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingV", "paddingH", "radius", "opacity", "width", "height"] { styles[k] = d(k, st) }
         colors = ["color": st["color"] as? String ?? "", "background": st["background"] as? String ?? "", "translate": st["translate"] as? String ?? "none"]
     }
+}
+
+/// One row of the layers list.
+struct CanvasLayer: Identifiable, Equatable {
+    var id: String { selector }
+    let selector: String
+    let frame: Int
+    /// The element's steps as JSON, to send back to the page.
+    let chain: String
+    let depth: Int
+    let kind: String
+    let name: String
+    let more: Bool
+    let hidden: Bool
+
+    init?(_ body: [String: Any]) {
+        guard let t = CanvasPick.target(body), let data = try? JSONSerialization.data(withJSONObject: body["chain"] ?? []) else { return nil }
+        selector = t.selector
+        frame = body["frame"] as? Int ?? 0
+        chain = String(decoding: data, as: UTF8.self)
+        depth = body["depth"] as? Int ?? 0
+        kind = body["kind"] as? String ?? "group"
+        name = body["name"] as? String ?? ""
+        more = body["more"] as? Bool ?? false
+        hidden = body["hidden"] as? Bool ?? false
+    }
+
+    var symbol: String {
+        switch kind {
+        case "heading": return "textformat.size.larger"
+        case "text": return "text.alignleft"
+        case "image": return "photo"
+        case "button": return "button.horizontal"
+        case "input": return "character.cursor.ibeam"
+        case "link": return "link"
+        case "frame": return "rectangle"
+        default: return "square.on.square.dashed"
+        }
+    }
+
+    /// Whether this row holds the element with that selector.
+    func contains(_ other: String) -> Bool { other.hasPrefix(selector + " > ") }
 }
 
 /// The Edit tool's state: the selected element, the rules and an undo list. Every change is shown live on the
@@ -168,6 +221,7 @@ struct CanvasPick: Equatable {
 final class CanvasEditor: ObservableObject {
     @Published var pick: CanvasPick?
     @Published private(set) var rules: [CanvasEdits.Rule] = []
+    @Published private(set) var layers: [CanvasLayer] = []
     @Published private(set) var undoStack: [[CanvasEdits.Rule]] = []
     /// True while text is being edited in the page (⌘Z then belongs to the page).
     private(set) var textEditing = false
@@ -198,6 +252,11 @@ final class CanvasEditor: ObservableObject {
         case "pick": pick = CanvasPick(body, zoom: Double(canvas?.webView.pageZoom ?? 1))
         case "deselect", "ready": pick = nil; textEditing = false
         case "editing": textEditing = body["on"] as? Bool ?? false
+        case "layers": layers = (body["items"] as? [[String: Any]] ?? []).compactMap(CanvasLayer.init)
+        case "moved":
+            let items = (body["items"] as? [[String: Any]] ?? []).compactMap { i in CanvasPick.target(i).map { ($0, i["props"] as? [String: String] ?? [:]) } }
+            apply(items.map { ($0.0, $0.1.mapValues { $0 as String? }) }, key: body["coalesce"] as? Bool == true ? "nudge" : nil)
+            canvas?.run("window.__asteralCanvas && __asteralCanvas.refreshSelection()")
         default: break
         }
     }
@@ -219,27 +278,53 @@ final class CanvasEditor: ObservableObject {
     /// (a slider drag, stepper clicks) are one step to undo.
     func set(_ prop: String, _ value: String?) {
         guard let p = pick else { return }
-        let key = p.selector + "|" + prop
-        if lastChange?.key != key || Date().timeIntervalSince(lastChange?.at ?? .distantPast) > 1.2 { remember() }
-        lastChange = (key, Date())
+        let all = [CanvasPick.Target(selector: p.selector, label: p.label)] + p.also
+        apply(all.map { ($0, [prop: value]) }, key: p.selector + "|" + prop)
+    }
+
+    /// Changes several elements as one step to undo; quick repeats with the same `key` stay one step.
+    private func apply(_ changes: [(CanvasPick.Target, [String: String?])], key: String?) {
         var list = rules
-        if let i = list.firstIndex(where: { $0.selector == p.selector }) {
-            list[i].props[prop] = value
-            list[i].label = p.label
-            if list[i].props.isEmpty { list.remove(at: i) }
-        } else if let value {
-            list.append(CanvasEdits.Rule(selector: p.selector, label: p.label, props: [prop: value]))
+        for (t, props) in changes {
+            for (prop, value) in props {
+                if let i = list.firstIndex(where: { $0.selector == t.selector }) {
+                    list[i].props[prop] = value
+                    list[i].label = t.label
+                    if list[i].props.isEmpty { list.remove(at: i) }
+                } else if let value {
+                    list.append(CanvasEdits.Rule(selector: t.selector, label: t.label, props: [prop: value]))
+                }
+            }
         }
         guard list != rules else { return }
+        if key == nil || lastChange?.key != key || Date().timeIntervalSince(lastChange?.at ?? .distantPast) > 1.2 { remember() }
+        lastChange = key.map { ($0, Date()) }
         rules = list
         persist()
     }
 
+    // MARK: Layers
+
+    func select(_ l: CanvasLayer, adding: Bool) { canvas?.run("window.__asteralCanvas && __asteralCanvas.select(\(l.frame), \(l.chain), \(adding))") }
+    func hover(_ l: CanvasLayer?) { canvas?.run("window.__asteralCanvas && __asteralCanvas.hover(\(l?.frame ?? 0), \(l?.chain ?? "null"))") }
+
+    /// The eye in the list: hides an element (or shows one hidden this way) without removing it from the page.
+    func toggleHidden(_ l: CanvasLayer) {
+        let mine = rules.first { $0.selector == l.selector }?.props["display"] == "none"
+        apply([(CanvasPick.Target(selector: l.selector, label: l.name), ["display": mine ? nil : l.hidden ? "revert" : "none"])], key: nil)
+        canvas?.run("window.__asteralCanvas && __asteralCanvas.layers()")
+    }
+
+    /// Snapshots and tests fill the list without a page.
+    func setLayers(_ l: [CanvasLayer]) { layers = l }
+
     func resetElement() {
-        guard let p = pick, rules.contains(where: { $0.selector == p.selector }) else { return }
+        guard let p = pick else { return }
+        let all = Set([p.selector] + p.also.map(\.selector))
+        guard rules.contains(where: { all.contains($0.selector) }) else { return }
         remember()
         lastChange = nil
-        rules.removeAll { $0.selector == p.selector }
+        rules.removeAll { all.contains($0.selector) }
         persist()
         canvas?.run("window.__asteralCanvas && __asteralCanvas.refreshSelection()")
     }
@@ -283,13 +368,19 @@ final class CanvasEditor: ObservableObject {
 struct EditInspector: View {
     @ObservedObject var editor: CanvasEditor
     let pick: CanvasPick
+    /// In the column beside the canvas instead of a card over it.
+    var docked = false
 
     var body: some View {
+        if docked { card.frame(maxHeight: .infinity, alignment: .top) } else { card.frame(width: 284).floatingCard() }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Edit").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
-                    Text(pick.label).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
+                    Text(pick.also.isEmpty ? "Properties" : "\(pick.also.count + 1) elements").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Text(pick.also.isEmpty ? pick.label : "A change applies to all of them").font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
                 Button { editor.deselect() } label: {
@@ -300,13 +391,15 @@ struct EditInspector: View {
             .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 10)
             Divider().overlay(Palette.hairline)
             // Grows with its rows; scrolls only when the canvas is shorter than the card.
-            ViewThatFits(in: .vertical) {
-                controls
-                ScrollView { controls }
+            if docked { ScrollView { controls } } else {
+                ViewThatFits(in: .vertical) {
+                    controls
+                    ScrollView { controls }
+                }
             }
             Divider().overlay(Palette.hairline)
             HStack(spacing: 8) {
-                if pick.isText {
+                if pick.isText, pick.also.isEmpty {
                     Button { editor.editText() } label: { Label("Edit text", systemImage: "character.cursor.ibeam") }
                         .buttonStyle(SecondaryButtonStyle(height: 24)).help("Edit the text (or double-click it)")
                 }
@@ -314,13 +407,11 @@ struct EditInspector: View {
                 Button { editor.undo() } label: { Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(editor.canUndo ? Palette.ink2 : Palette.ink3.opacity(0.5)).disabled(!editor.canUndo)
                     .help("Undo the last change")
-                Button("Reset element") { editor.resetElement() }.buttonStyle(SecondaryButtonStyle(height: 24)).disabled(!editor.hasEdits)
-                    .help("Remove your edits to this element")
+                Button("Reset") { editor.resetElement() }.buttonStyle(SecondaryButtonStyle(height: 24)).disabled(!editor.hasEdits)
+                    .help("Remove your edits to what's selected")
             }
             .padding(.horizontal, 12).frame(height: 44)
         }
-        .frame(width: 284)
-        .floatingCard()
     }
 
     private var controls: some View {
@@ -356,6 +447,7 @@ struct EditInspector: View {
                         numberRow("X offset", value: offset.0, unit: "px", step: 1, range: -4000...4000) { set("translate", "\(px($0)) \(px(offset.1))") }
                         numberRow("Y offset", value: offset.1, unit: "px", step: 1, range: -4000...4000) { set("translate", "\(px(offset.0)) \(px($0))") }
                         numberRow("Width", value: num("width", pick.styles["width"] ?? 0), unit: "px", step: 4, range: 0...8000) { set("width", px($0)) }
+                        numberRow("Height", value: num("height", pick.styles["height"] ?? 0), unit: "px", step: 4, range: 0...8000) { set("height", px($0)) }
                     }
                 }
                 .padding(14)
@@ -533,7 +625,7 @@ enum DesignHistory {
     /// Before a message: saves the design as it is. After an undo, the versions past the restored one are dropped.
     static func snapshot(_ d: DesignProject, prompt: String) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: d.folder.path) else { return }
+        guard fm.fileExists(atPath: d.rootFolder.path) else { return }
         var m = manifest(d)
         let dir = root(d)
         if let p = m.position {
@@ -546,7 +638,7 @@ enum DesignHistory {
         m.next += 1
         let target = dir.appendingPathComponent(String(n))
         try? fm.removeItem(at: target)
-        copy(d.folder, to: target)
+        copy(d.rootFolder, to: target)
         let line = prompt.split(separator: "\n").first.map(String.init) ?? prompt
         m.entries.append(Entry(n: n, prompt: line.trimmingCharacters(in: .whitespaces)))
         while m.entries.count > keep {
@@ -563,10 +655,10 @@ enum DesignHistory {
         if m.position == nil {
             // Keep the latest version, so Redo can bring it back.
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("head"))
-            copy(d.folder, to: dir.appendingPathComponent("head"))
+            copy(d.rootFolder, to: dir.appendingPathComponent("head"))
         }
         let p = (m.position ?? m.entries.count) - 1
-        restore(dir.appendingPathComponent(String(m.entries[p].n)), into: d.folder)
+        restore(dir.appendingPathComponent(String(m.entries[p].n)), into: d.rootFolder)
         m.position = p
         save(m, d)
         return "Restored the version before ‘\(short(m.entries[p].prompt))’"
@@ -578,11 +670,11 @@ enum DesignHistory {
         let dir = root(d)
         let note: String
         if p + 1 < m.entries.count {
-            restore(dir.appendingPathComponent(String(m.entries[p + 1].n)), into: d.folder)
+            restore(dir.appendingPathComponent(String(m.entries[p + 1].n)), into: d.rootFolder)
             m.position = p + 1
             note = "Restored the version before ‘\(short(m.entries[p + 1].prompt))’"
         } else {
-            restore(dir.appendingPathComponent("head"), into: d.folder)
+            restore(dir.appendingPathComponent("head"), into: d.rootFolder)
             m.position = nil
             note = "Restored the latest version, after ‘\(short(m.entries[p].prompt))’"
         }
@@ -877,15 +969,15 @@ extension CanvasEdits {
         // Persistence and history on a scratch design.
         let d = DesignProject(title: "Self-test", kind: .slides, systemID: "builtin-nebula", sessionID: UUID())
         let fm = FileManager.default
-        try? fm.createDirectory(at: d.folder.appendingPathComponent(".asteral"), withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: d.folder); DesignHistory.delete(d) }
+        try? fm.createDirectory(at: d.rootFolder.appendingPathComponent(".asteral"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: d.rootFolder); DesignHistory.delete(d) }
         let page = { (v: String) in try? "<html><head></head><body><section class=\"slide\">\(v)</section></body></html>".write(to: d.entry, atomically: true, encoding: .utf8) }
         let shown = { (try? String(contentsOf: d.entry, encoding: .utf8)) ?? "" }
         page("v1")
         save(rules, d)
         save(rules, d)
         check(load(d).map(\.props) == rules.map(\.props) && load(d).map(\.selector) == rules.map(\.selector) && shown().components(separatedBy: "edits.css").count == 2, "edit tool: rules persist in edits.css and the page links it once")
-        try? "[]".write(to: d.folder.appendingPathComponent(".asteral/comments.json"), atomically: true, encoding: .utf8)
+        try? "[]".write(to: d.rootFolder.appendingPathComponent(".asteral/comments.json"), atomically: true, encoding: .utf8)
         page("v1")
         DesignHistory.snapshot(d, prompt: "Make it blue")
         page("v2")
@@ -900,7 +992,7 @@ extension CanvasEdits {
         _ = DesignHistory.redo(d)
         let latest = shown()
         check(afterUndo.contains("v2") && u1 == "Restored the version before ‘Bigger title’" && first.contains("v1") && blocked && latest.contains("v3")
-              && DesignHistory.manifest(d).position == nil && fm.fileExists(atPath: d.folder.appendingPathComponent(".asteral/comments.json").path),
+              && DesignHistory.manifest(d).position == nil && fm.fileExists(atPath: d.rootFolder.appendingPathComponent(".asteral/comments.json").path),
               "history: undo and redo restore the versions before and after each message; comments stay")
         _ = DesignHistory.undo(d)
         DesignHistory.snapshot(d, prompt: "A new direction")

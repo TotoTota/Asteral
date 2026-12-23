@@ -74,7 +74,10 @@ Your four goals map to the layers like this:
 | MCP stdio servers | Seatbelt profile (network on; writes only to their home, caches and the project; credentials unreadable). Project-defined servers need your approval, pinned to a hash of their command. `trusted` and `sandbox: false` only work from the global file. |
 | MCP tools that change things (remote effects) | Ask in every mode, Auto included, unless the global config trusts the server; denied in unattended runs |
 | `ios_build_run` (xcodebuild runs the project's build scripts) | Allow-once in every mode (it runs outside the sandbox) |
-| `fetch_url` (Duo, and Cowork with web) | Harness network; journaled, and scanned by SafeAgents (its built-in host checks) |
+| `fetch_url` (Duo, and chats with web on) | Harness network; journaled, and scanned by SafeAgents (its built-in host checks) |
+| `web_search`, and opening results (locked folders too, unless Web is Off) | Harness network, to the service you picked in Settings → Web; every query shows in the chat. With Web on Search, only found pages and addresses you gave open without asking; never this Mac or its network, no redirect to another site, no cookies |
+| Commit, merge, worktrees (your click only) | Sandbox: may write the repository but not its hooks or config; no internet; the project's commit hooks run inside it |
+| Push and `gh` (your click only) | Outside the sandbox with your own sign-in, from the main folder, without hooks; refused for a repository created during the session |
 | Package installs, `curl`, `git clone` | Sandbox: internet only through the allowlist proxy (registries and GitHub) |
 | `git push`, `npm publish`, deploys | No credentials are reachable (`~/.ssh`, keychain and tokens blocked; secret environment variables stripped); SafeAgents blocks them |
 | `osascript`, Finder, `open`, `launchctl` | Sandbox: no Apple events, LaunchServices or launchd (checked on this Mac) |
@@ -219,7 +222,7 @@ model can't plant such links itself.
   - very large projects (no per-command snapshot) are compared against the task checkpoint instead.
 - **Summary after each task:** "N new · N overwritten · N deleted · N moved · N outside-project attempts · N hosts
   blocked", with the file lists.
-- **Unattended runs fail closed:** Duo to-dos and scheduled Cowork tasks never ask. Every question becomes a "no"
+- **Unattended runs fail closed:** Duo to-dos never ask. Every question becomes a "no"
   (reported as "Needs you"), and every pause stops the run.
 - **Runaway detection instead of output caps** (`Safety/LoopGuard.swift`):
   - the same call with the same result 3 times in a row (6 for `job_output` polling);
@@ -292,6 +295,9 @@ These hold as long as macOS's sandbox works as documented and you don't approve 
 5. **The change report is measured by the harness**, never taken from the model.
 6. **Credential stores and Asteral's safety data can't be read by model-run commands or tools.**
 7. **No internet from commands except through the allowlist proxy.** Locked workspaces get none.
+   Web is a separate setting (on unless you turn it off): with it on, a locked folder's chat can still search,
+   browse and use your connectors, so data can leave that way. In Auto, an address Nova wrote itself asks once per session. A connector's read-only tools run without asking, so hidden instructions in a file could
+   use one to send data out; turn Web off for folders where that matters.
 8. **Nothing leaves the sandbox, writes outside the project, or runs an Xcode build without your click on that one
    action.** Unattended runs can't do these at all.
 9. **If the sandbox or SafeAgents (when enabled) is unavailable, the agent doesn't run commands.**
@@ -303,7 +309,7 @@ These hold as long as macOS's sandbox works as documented and you don't approve 
 - **Not tracked in checkpoints:** dependency and build folders (`node_modules`, `.build`, `.venv`…), cloud-only files,
   files over the size limit, and projects past 400,000 entries. They're listed on the report when affected. Undo
   doesn't bring back a deleted `node_modules`; reinstall it.
-- **Remote effects:** MCP tools you approve, and `fetch_url` (Duo, and Cowork with web), act on remote services. Those
+- **Remote effects:** MCP tools you approve, and `fetch_url` (Duo, and chats with web on), act on remote services. Those
   effects (sent messages, deleted remote items) can't be undone.
 - **Exfiltration through allowed channels isn't impossible:**
   - through allowlisted hosts, although credentials are unreachable, so pushing or publishing fails;

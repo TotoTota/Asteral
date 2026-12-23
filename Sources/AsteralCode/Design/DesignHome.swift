@@ -158,7 +158,7 @@ extension CodeApp {
         guard changed.systemID != s.id else { return }
         changed.systemID = s.id
         DesignStore.save(changed)
-        DesignStore.installRuntime(in: changed.folder, system: s)
+        for f in DesignBoard.load(changed).frames where f.view == nil { DesignStore.installRuntime(in: DesignBoard.folder(f.id, changed), system: s) }
         if let i = designs.firstIndex(where: { $0.id == d.id }) { designs[i] = changed }
         if openDesign?.id == d.id { openDesign = changed }
         if let session = liveSession(id: d.sessionID), let ctx = session.design {
@@ -185,6 +185,17 @@ final class DesignThumbnails: ObservableObject {
 
     nonisolated static func url(in folder: URL) -> URL { folder.appendingPathComponent(".asteral/thumbnail.png") }
 
+    /// A page's picture; a frame shown at a phone's or tablet's width has its own.
+    nonisolated static func url(_ d: DesignProject) -> URL {
+        d.frameWidth.map { d.folder.appendingPathComponent(".asteral/thumbnail-\($0).png") } ?? url(in: d.folder)
+    }
+
+    /// The picture for the board: only what this page looks like now, nothing while it's empty.
+    nonisolated static func picture(_ d: DesignProject) -> URL? {
+        let u = url(d)
+        return FileManager.default.fileExists(atPath: u.path) && !DesignBoard.isEmpty(d.folder) ? u : nil
+    }
+
     /// The picture to show for a design folder, if there is one.
     nonisolated static func image(in folder: URL) -> URL? {
         let fm = FileManager.default
@@ -199,13 +210,13 @@ final class DesignThumbnails: ObservableObject {
     /// True when the design has real content and no picture newer than its files.
     nonisolated static func isStale(_ d: DesignProject) -> Bool {
         guard let html = try? String(contentsOf: d.entry, encoding: .utf8), !html.contains("asteral-empty") else { return false }
-        let date = (try? FileManager.default.attributesOfItem(atPath: url(in: d.folder).path))?[.modificationDate] as? Date
+        let date = (try? FileManager.default.attributesOfItem(atPath: url(d).path))?[.modificationDate] as? Date
         return date.map { $0 < DesignStore.edited(d) } ?? true
     }
 
     func refresh(_ designs: [DesignProject]) {
-        let ids = Set(queue.map(\.id))
-        queue += designs.prefix(24).filter { !ids.contains($0.id) && Self.isStale($0) }
+        let waiting = Set(queue.map { Self.url($0) })
+        queue += designs.prefix(24).filter { !waiting.contains(Self.url($0)) && Self.isStale($0) }
         guard !running, !queue.isEmpty else { return }
         running = true
         Task { await drain() }
@@ -224,10 +235,11 @@ final class DesignThumbnails: ObservableObject {
                 await r.load(d, width: 1920, height: 1080)
                 try? await Task.sleep(nanoseconds: 600_000_000)
             } else {
-                await r.load(d, width: 1440, height: 900)
+                let w = d.frameWidth ?? 1440
+                await r.load(d, width: CGFloat(w), height: w < 600 ? 844 : w < 1000 ? 1112 : 900)
             }
-            if let img = await r.snapshot(), let png = Self.downscaled(img, width: 560) {
-                let dest = Self.url(in: d.folder)
+            if let img = await r.snapshot(), let png = Self.downscaled(img, width: 1040) {
+                let dest = Self.url(d)
                 try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? png.write(to: dest, options: .atomic)
                 version += 1
@@ -253,39 +265,17 @@ final class DesignThumbnails: ObservableObject {
     }
 }
 
-// MARK: Examples
-
-/// Example prompts for the home's Examples tab: briefs to start from (no files, no shipped templates).
-enum DesignExamples {
-    struct Example: Identifiable { let title: String; let kind: DesignKind; let prompt: String; var id: String { title } }
-
-    static let all: [Example] = [
-        Example(title: "Habit tracker app", kind: .prototype, prompt: "A mobile habit tracker for people building a morning routine: today's checklist with streaks, a weekly heatmap, and a sheet to add a habit with a reminder time. Clickable between the three screens."),
-        Example(title: "Seed pitch deck", kind: .slides, prompt: "A 10-slide seed pitch deck for \"Harbor\", a bookkeeping assistant for independent cafés: the problem, how it works, traction (240 cafés, 18% monthly growth), business model, team and the ask (€1.5M)."),
-        Example(title: "Product launch page", kind: .landing, prompt: "A landing page for \"Halden\", a desk lamp that follows the color of daylight. A hero with the lamp, three benefits, a morning-to-evening comparison, reviews, specs and a pre-order call to action at €149."),
-        Example(title: "Case study one-pager", kind: .onepager, prompt: "A printable one-page case study: how a 40-person design studio cut handoff time by 35% with a shared component library. Problem, approach, three big result numbers and a client quote."),
-        Example(title: "Operations dashboard", kind: .wireframe, prompt: "A wireframe for a bike-sharing operations dashboard: fleet status, stations that need rebalancing, a map area, alerts and a filter bar. Annotate the key interactions."),
-        Example(title: "Workshop announcement", kind: .social, prompt: "Three square social posts announcing a weekend ceramics workshop in Lisbon: a bold title card, a \"what you'll make\" card, and a card with the date, place and price."),
-        Example(title: "Podcast logo sting", kind: .motion, prompt: "A 6-second pixel-art logo sting for a podcast called \"Night Shift\": a moon rises over a dithered city skyline, windows light up one by one, then the title types in and holds."),
-        Example(title: "Settings with an assistant", kind: .prototype, prompt: "A settings page for a note-taking app: account, appearance, sync, and an assistant that drafts a weekly review from sample notes. Toggles, a theme picker and a danger zone."),
-    ]
-}
-
 // MARK: Home
 
 struct DesignHomeView: View {
-    enum Tab: String, CaseIterable, Identifiable {
-        case recent = "Recent", yours = "Your designs", examples = "Examples", systems = "Design systems"
-        var id: String { rawValue }
-    }
-    /// Snapshots pick the tab.
-    nonisolated(unsafe) static var snapshotTab: Tab?
-
     @EnvironmentObject var app: CodeApp
     @EnvironmentObject var engine: EngineConnection
     @ObservedObject private var thumbs = DesignThumbnails.shared
-    @State private var tab: Tab = .recent
     @State private var prompt = ""
+    /// The kind you picked; nil follows the description.
+    @State private var picked: DesignKind?
+    /// Three directions side by side to pick from, instead of one design.
+    @State private var three = false
     @State private var files: [URL] = []
     @State private var site = ""
     @State private var askSite = false
@@ -297,13 +287,12 @@ struct DesignHomeView: View {
     @State private var confirmDelete: DesignProject?
     @FocusState private var focused: Bool
 
-    private var kind: DesignKind { DesignKind.infer(from: prompt) }
+    private var kind: DesignKind { picked ?? DesignKind.infer(from: prompt) }
     private var system: DesignSystem? { NewDesignPanel.defaultSystem(app.systems, preferred: systemID) }
     private var canSend: Bool { (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !site.isEmpty) && system != nil }
     private var sorted: [DesignProject] { app.designs.sorted { DesignStore.edited($0) > DesignStore.edited($1) } }
 
     var body: some View {
-        ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
                     VStack(spacing: 14) {
@@ -311,11 +300,10 @@ struct DesignHomeView: View {
                         Text("What do you want to design?").font(Typo.largeTitle).foregroundStyle(Palette.ink)
                     }
                     .padding(.top, 64).padding(.bottom, 20)
-                    .id("top")
                     promptCard.frame(maxWidth: 680)
-                    VStack(alignment: .leading, spacing: 22) {
-                        tabBar
-                        content(proxy)
+                    VStack(alignment: .leading, spacing: 18) {
+                        listHeader
+                        list
                     }
                     .frame(maxWidth: 1120)
                     .padding(.top, 52)
@@ -324,7 +312,6 @@ struct DesignHomeView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.automatic)
-        }
         .overlay(alignment: .top) { Color.clear.frame(height: 40).contentShape(Rectangle()).gesture(WindowDragGesture()) }
         .sheet(isPresented: $showPanel) { NewDesignSheet(prompt: prompt, files: files, site: site) }
         .confirmationDialog("Delete \u{201C}\(confirmDelete?.title ?? "")\u{201D}?", isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
@@ -337,7 +324,6 @@ struct DesignHomeView: View {
         .onAppear {
             app.designs = DesignStore.loadDesigns()
             if app.systems.isEmpty { app.systems = DesignStore.loadSystems() }
-            if let t = Self.snapshotTab { tab = t }
             thumbs.refresh(sorted)
             focused = true
         }
@@ -373,24 +359,41 @@ struct DesignHomeView: View {
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .help("Attach mockups, screenshots, logos, Word, PowerPoint, Excel, PDF, or a website to match (or drop files here)")
                 .popover(isPresented: $askSite, arrowEdge: .bottom) { sitePopover }
-                Button { showPanel = true } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: kind.symbol).font(.system(size: 10.5))
-                        Text(prompt.isEmpty ? "Type, fidelity, name…" : kind.title).font(Typo.caption.weight(.medium))
-                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                Menu {
+                    Toggle("Automatic", isOn: Binding(get: { picked == nil }, set: { if $0 { picked = nil } }))
+                    ForEach(DesignKind.allCases) { k in
+                        Toggle(isOn: Binding(get: { picked == k }, set: { picked = $0 ? k : nil })) { Label(k.title, systemImage: k.symbol) }
                     }
-                    .foregroundStyle(Palette.ink2).padding(.horizontal, 8).frame(height: 26)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.sidebar))
+                    Divider()
+                    Button("Name, fidelity, templates…") { showPanel = true }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: picked == nil && prompt.isEmpty ? "wand.and.stars" : kind.symbol).font(.system(size: 10.5))
+                        Text(picked == nil && prompt.isEmpty ? "Any kind" : kind.title).font(Typo.caption.weight(.medium))
+                    }
+                    .foregroundStyle(picked == nil ? Palette.ink3 : Palette.ink2).padding(.horizontal, 6).frame(height: 26).contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("The kind follows your description, unless you pick one")
+                Button { three.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "rectangle.split.3x1").font(.system(size: 10.5))
+                        Text("3 options").font(Typo.caption.weight(.medium))
+                    }
+                    .foregroundStyle(three ? Palette.onPastel : Palette.ink2).padding(.horizontal, 8).frame(height: 26)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(three ? Palette.lilac : .clear))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help("The kind follows your description. Open the new design panel to choose the type, fidelity, speaker notes, a template and a name.")
+                .buttonStyle(.plain).accessibilityAddTraits(three ? .isSelected : [])
+                .help("Nova draws three quick directions side by side; you pick one and only that gets finished")
                 Spacer(minLength: 6)
                 Menu {
                     ForEach(app.systems) { s in
                         Toggle(s.pickerLabel, isOn: Binding(get: { s.id == system?.id }, set: { if $0 { systemID = s.id } }))
                     }
                     Divider()
+                    if let system { Button("Open \(system.name)…") { app.open(system: system) } }
+                    Button("All design systems…") { CustomizePage.initialTab = .systems; app.page = .customize }
                     Button("New design system…") { app.showNewSystem = true }
                 } label: {
                     HStack(spacing: 5) {
@@ -452,26 +455,16 @@ struct DesignHomeView: View {
 
     private func send() {
         guard canSend, let system else { return }
-        app.newDesign(title: "", kind: kind, system: system, prompt: prompt, files: files, site: site)
+        app.newDesign(title: "", kind: kind, system: system, prompt: prompt, files: files, site: site, options: three ? 3 : 1)
     }
 
-    // MARK: Tabs
+    // MARK: Your designs
 
-    private var tabBar: some View {
-        HStack(alignment: .bottom, spacing: 24) {
-            ForEach(Tab.allCases) { t in
-                Button { tab = t } label: {
-                    VStack(spacing: 8) {
-                        Text(t.rawValue).font(.system(size: 13, weight: tab == t ? .semibold : .medium))
-                            .foregroundStyle(tab == t ? Palette.ink : Palette.ink2)
-                        Rectangle().fill(tab == t ? Palette.ink : .clear).frame(height: 2)
-                    }
-                    .fixedSize().contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+    private var listHeader: some View {
+        HStack(spacing: 12) {
+            Text("Your designs").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
             Spacer(minLength: 12)
-            if tab == .yours && !app.designs.isEmpty {
+            if app.designs.count > 4 {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Palette.ink3)
                     TextField("Search designs", text: $filter).textFieldStyle(.plain).font(Typo.body)
@@ -479,55 +472,20 @@ struct DesignHomeView: View {
                 .padding(.horizontal, 9).frame(width: 200, height: 26)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.surface))
                 .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.hairline))
-                .padding(.bottom, 8)
             }
-            Button { prompt = ""; files = []; site = ""; showPanel = true } label: { Label("New design", systemImage: "plus") }
-                .buttonStyle(SecondaryButtonStyle(height: 26)).padding(.bottom, 8)
-                .help("New design: prototype, slide deck, from one of your templates, or another kind (⌘N)")
         }
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
+        .frame(height: 28)
     }
 
-    @ViewBuilder private func content(_ proxy: ScrollViewProxy) -> some View {
-        switch tab {
-        case .recent:
-            if app.designs.isEmpty {
-                empty("No designs yet", "Describe one above, or start from one of the examples.", action: ("See examples", { tab = .examples }))
-            } else {
-                designGrid(Array(sorted.prefix(8)))
-            }
-        case .yours:
-            let q = filter.trimmingCharacters(in: .whitespaces).lowercased()
-            let list = sorted.filter { q.isEmpty || $0.title.lowercased().contains(q) || $0.kind.title.lowercased().contains(q) }
-            if app.designs.isEmpty {
-                empty("Your designs appear here", "Every design you make is kept in the designs folder on this Mac.", action: nil)
-            } else if list.isEmpty {
-                empty("No designs match \u{201C}\(filter)\u{201D}", "Try another word from a title or a kind.", action: nil)
-            } else {
-                designGrid(list)
-            }
-        case .examples:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 360), spacing: 18)], alignment: .leading, spacing: 18) {
-                ForEach(DesignExamples.all) { ex in
-                    ExampleCard(example: ex) {
-                        prompt = ex.prompt
-                        focused = true
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("top", anchor: .top) }
-                    }
-                }
-            }
-        case .systems:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 320), spacing: 20)], alignment: .leading, spacing: 22) {
-                NewSystemCard { app.showNewSystem = true }
-                ForEach(app.systems) { s in
-                    SystemCard(system: s, uses: app.designs.filter { $0.systemID == s.id }.count) { app.open(system: s) }
-                        .contextMenu {
-                            Button("Open") { app.open(system: s) }
-                            Button("Start a design with it") { systemID = s.id; focused = true; withAnimation { proxy.scrollTo("top", anchor: .top) } }
-                            if !s.builtIn { Divider(); Button("Delete design system", role: .destructive) { app.delete(system: s) } }
-                        }
-                }
-            }
+    @ViewBuilder private var list: some View {
+        let q = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        let list = sorted.filter { q.isEmpty || $0.title.lowercased().contains(q) || $0.kind.title.lowercased().contains(q) }
+        if app.designs.isEmpty {
+            empty("Your designs appear here", "Describe a page, an app, a deck or a poster above. Everything stays on this Mac.", action: nil)
+        } else if list.isEmpty {
+            empty("No designs match \u{201C}\(filter)\u{201D}", "Try another word from a title or a kind.", action: nil)
+        } else {
+            designGrid(list)
         }
     }
 
@@ -620,107 +578,12 @@ private struct DesignThumb: View {
     }
 }
 
-private struct ExampleCard: View {
-    let example: DesignExamples.Example
-    let use: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 9) {
-                Image(systemName: example.kind.symbol).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.onPastel)
-                    .frame(width: 26, height: 26).background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.lilac))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(example.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink).lineLimit(1)
-                    Text(example.kind.title).font(Typo.caption).foregroundStyle(Palette.ink3)
-                }
-            }
-            Text(example.prompt).font(.system(size: 12)).foregroundStyle(Palette.ink2).lineSpacing(2)
-                .lineLimit(6).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            Button("Use this prompt", action: use).buttonStyle(SecondaryButtonStyle(height: 26))
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(hover ? Palette.lilacStrong.opacity(0.8) : Palette.hairline))
-        .onHover { hover = $0 }
-    }
-}
-
-/// A design system's colors as a small strip.
-private struct SystemSwatches: View {
-    let system: DesignSystem
-    var body: some View {
-        let colors = system.structuredTokens?.color ?? [:]
-        let keys = ["bg", "subtle", "accent", "warm", "cool", "text"].filter { colors[$0] != nil }
-        HStack(spacing: 0) {
-            if keys.isEmpty { Palette.sidebar } else {
-                ForEach(keys, id: \.self) { k in (Color(hexString: colors[k]?.light ?? "") ?? Palette.sidebar) }
-            }
-        }
-    }
-}
-
 /// A design system's accent as a dot (in the prompt box's system menu).
 private struct SystemDot: View {
     let system: DesignSystem?
     var body: some View {
         Circle().fill(system?.structuredTokens?.color["accent"].flatMap { Color(hexString: $0.light) } ?? Palette.lilac)
             .frame(width: 9, height: 9).overlay(Circle().strokeBorder(Palette.ink.opacity(0.15)))
-    }
-}
-
-private struct SystemCard: View {
-    let system: DesignSystem
-    let uses: Int
-    let open: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SystemSwatches(system: system)
-                .frame(height: 72)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(hover ? Palette.lilacStrong.opacity(0.8) : Palette.hairline))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(system.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink).lineLimit(1)
-                Text(caption).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
-            }
-            .padding(.horizontal, 2)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: open)
-        .onHover { hover = $0 }
-        .help("Open the style guide and its chat")
-    }
-
-    private var caption: String {
-        let origin = system.builtIn ? "Built in" : system.source.map { "From \(($0 as NSString).lastPathComponent)" } ?? "Yours"
-        return uses == 0 ? origin : "\(origin) · \(uses) design\(uses == 1 ? "" : "s")"
-    }
-}
-
-private struct NewSystemCard: View {
-    let action: () -> Void
-    @State private var hover = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? Palette.sidebar : .clear)
-                RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.ink3.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                Image(systemName: "plus").font(.system(size: 18, weight: .light)).foregroundStyle(Palette.ink2)
-            }
-            .frame(height: 72)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("New design system").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
-                Text("From a codebase, a website or your notes").font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
-            }
-            .padding(.horizontal, 2)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: action)
-        .onHover { hover = $0 }
     }
 }
 
@@ -1156,12 +1019,7 @@ enum DesignHomeSnapshot {
             }
         }
         let width = args.firstIndex(of: "--width").flatMap { args.indices.contains($0 + 1) ? Double(args[$0 + 1]) : nil } ?? 1440
-        for tab in DesignHomeView.Tab.allCases {
-            DesignHomeView.snapshotTab = tab
-            let slug = tab.rawValue.lowercased().replacingOccurrences(of: " ", with: "-")
-            render(AnyView(CodeRootView()), "design-home-\(slug)-\(Int(width))", size: CGSize(width: width, height: 900))
-        }
-        DesignHomeView.snapshotTab = nil
+        render(AnyView(CodeRootView()), "design-home-\(Int(width))", size: CGSize(width: width, height: 900))
         for t in NewDesignPanel.TypeTab.allCases {
             let slug = t.rawValue.lowercased().replacingOccurrences(of: " ", with: "-")
             render(AnyView(NewDesignPanel(prompt: t == .deck ? "A 10-slide pitch deck for a local-first AI coding app" : "", type: t)), "design-panel-\(slug)", size: CGSize(width: 640, height: 640))

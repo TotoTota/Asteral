@@ -92,7 +92,7 @@ enum ToolCatalog {
     /// Design sessions: file tools plus the design checks; no shell, MCP or sub-agents.
     static func designDefinitions(canSee: Bool, images: Bool = false, motion: Bool = false) -> [[String: Any]] {
         [readFile, listDir, globTool, grepTool, editFile, writeFile, todoWrite]
-            + (motion ? [inspectMotion] + (canSee ? [lookAtMotion] : []) : [inspectDesign] + (canSee ? [lookAtDesign] : []))
+            + (motion ? [inspectMotion] + (canSee ? [lookAtMotion] : []) : [addFrame, inspectDesign] + (canSee ? [lookAtDesign] : []))
             + (images ? [generateImage] : []) + figmaDefinitions + [createArtifact]
     }
 
@@ -131,19 +131,31 @@ enum ToolCatalog {
     /// Design-system builder: read anything in the source project, write only in the system folder.
     static let systemBuilderDefinitions: [[String: Any]] = [readFile, listDir, globTool, grepTool, editFile, writeFile, todoWrite]
 
+    static let addFrame = fn("add_frame", """
+    Add a frame to the design's board: a separate page next to the existing ones, in its own folder (frames/<id>/). Use \
+    it for an alternative, another screen, or another piece of a set (site, app, social post). Then write its files.
+    """, [
+        "name": ["type": "string", "description": "What the frame shows, in 1 to 4 words"],
+        "kind": ["type": "string", "enum": DesignKind.allCases.filter { $0 != .motion }.map(\.rawValue), "description": "Default: the design's kind"],
+        "width": ["type": "integer", "description": "Page width to show it at, for prototypes, landing pages and wireframes (390 for a phone screen; default 1440)"],
+    ], required: ["name"])
+
     static let inspectDesign = fn("inspect_design", """
     Render the design and get an automatic layout report: content overflowing or clipped in a frame, text with low \
     contrast, text that is too small, broken images, horizontal scrolling (desktop and mobile) and console errors. \
     Call it after building or changing layout, and fix what it reports.
-    """, [:], required: [])
+    """, ["board_frame": boardFrame], required: [])
 
     static let lookAtDesign = fn("look_at_design", """
     See screenshots of the rendered design: every frame (slide, page, post), or the full page at desktop and mobile \
     widths for prototypes and landing pages. The images arrive in the next message. Use it to judge the visual result \
     as an art director would, then fix what's off.
     """, [
-        "frames": ["type": "array", "items": ["type": "integer"], "description": "Frame numbers to capture (default: all, up to 8)"],
+        "frames": ["type": "array", "items": ["type": "integer"], "description": "Numbers of the slides, pages or posts to capture (default: all, up to 8)"],
+        "board_frame": boardFrame,
     ], required: [])
+
+    private static let boardFrame: [String: Any] = ["type": "string", "description": "The board frame's name (default: the one you changed last)"]
 
     static func fn(_ name: String, _ description: String, _ properties: [String: Any], required: [String]) -> [String: Any] {
         ["type": "function", "function": [
@@ -369,8 +381,8 @@ enum Permission {
             if Workspace(root: CodePaths.data.appendingPathComponent("outputs", isDirectory: true)).isInside(path) { return .allow }
             return sessionAllows.contains("read-outside") ? .allow : .ask(reason: "Reads outside the project")
         case "figma_file", "figma_node", "figma_image":
-            return locked ? .deny("This workspace is locked to its folder: Figma can't be reached.") : .allow
-        case "todo_write", "exit_plan_mode", "ask_user", "note", "use_skill", "task", "job_output", "job_stop", "inspect_design", "look_at_design", "inspect_motion", "look_at_motion", "ios_screenshot", "ios_logs", "create_artifact", "preview_screenshot":
+            return .allow
+        case "todo_write", "exit_plan_mode", "ask_user", "note", "use_skill", "task", "job_output", "job_stop", "add_frame", "inspect_design", "look_at_design", "inspect_motion", "look_at_motion", "ios_screenshot", "ios_logs", "create_artifact", "preview_screenshot":
             return .allow
         case "ios_build_run":
             if mode == .plan { return .deny("Plan mode is read-only. Present your plan with exit_plan_mode first.") }
@@ -390,16 +402,13 @@ enum Permission {
             if mode == .acceptEdits || mode == .auto || sessionAllows.contains("edits") { return .allow }
             return .ask(reason: "Applies a patch to \(paths.count) file\(paths.count == 1 ? "" : "s")")
         case "browser_read", "browser_screenshot":
-            return locked ? .deny("This workspace is locked to its folder: the web can't be reached.") : .allow
+            return .allow
         case "browser_open":
-            if locked { return .deny("This workspace is locked to its folder: the web can't be reached.") }
             return mode == .auto || sessionAllows.contains("web") ? .allow : .ask(reason: "Opens a web page in Nova's browser")
         case "browser_act":
-            if locked { return .deny("This workspace is locked to its folder: the web can't be reached.") }
             if mode == .plan { return .deny("Plan mode is read-only: Nova can read pages but not click or type in them until the plan is approved.") }
             return mode == .auto || sessionAllows.contains("browser") ? .allow : .ask(reason: "Clicks or types in a web page in Nova's browser")
         case "web_fetch":
-            if locked { return .deny("This workspace is locked to its folder: the web can't be reached.") }
             return mode == .auto || sessionAllows.contains("web") ? .allow : .ask(reason: "Fetches a web page")
         case "edit_file", "write_file":
             if mode == .plan { return .deny("Plan mode is read-only. Present your plan with exit_plan_mode first.") }

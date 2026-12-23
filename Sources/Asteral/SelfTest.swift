@@ -221,6 +221,11 @@ enum SelfTest {
             check(abs(mapped.hostBytes - 0.08e9) < 1 && abs(mapped.mappedBytes - 22.8e9) < 1
                   && MemoryPlanner.fitsFreeMemory(mapped, availableBytes: 18.6 * gib, totalBytes: mac24),
                   "free memory: mapped host weights don't count (Qwen 4 at 64K fits 18.6 GB available)")
+            // Planning counts on every other app being closed: only the ceiling, macOS's 4 GB and the GPU limit bound it.
+            check(MemoryPlanner.plannedAvailableBytes == MemoryPlanner.totalRAMBytes
+                  && MemoryPlanner.fitsFreeMemory(seventeen, availableBytes: mac24, totalBytes: mac24)
+                  && MemoryPlanner.roomNow(availableBytes: mac24, totalBytes: mac24) == 20 * gib,
+                  "memory plan: the whole Mac counts, not what's free now; a 24 GB Mac has 20 GB beside macOS")
             check((Hardware.availableMemoryBytes() ?? 0) > 0, "free memory: macOS reports available memory")
         }
         do {
@@ -284,16 +289,30 @@ enum SelfTest {
                   && sp.contains("--max-memory 17920M") && sp.contains("--max-context 132K") && sp.contains("--kv-format nvfp4")
                   && sp.contains("--default-reasoning-effort high") && sp.contains("--mmproj ") && sp.contains("--port 7") && sp.contains("--idle-release off"),
                   "splash: local GGUF part 1, 17.5 GB budget, 132K, nvfp4 KV, Medium → high, vision projector")
+            // A new Mac: Splash counts as installed only with Asteral's own complete copy, or its download is skipped.
+            let newMac = Paths.temp.appendingPathComponent("engines-\(UUID().uuidString)", isDirectory: true)
+            func put(_ part: String) {
+                let u = newMac.appendingPathComponent(SplashEngine.folder).appendingPathComponent(part)
+                try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: u.path, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+            }
+            let nothing = SplashEngine.binary(in: newMac) == nil
+            put("splash"); put("engine/splash")
+            let noPython = SplashEngine.binary(in: newMac) == nil
+            put("python/bin/python3")
+            check(nothing && noPython && SplashEngine.binary(in: newMac) != nil, "splash: a new Mac installs Asteral's own copy; Homebrew's or a partial one doesn't count")
+            try? FileManager.default.removeItem(at: newMac)
             check(EngineChoice.auto.resolve(for: Catalog.qwen4, splashInstalled: false) == .llama
                   && EngineChoice.auto.resolve(for: Catalog.qwen4, splashInstalled: true) == .splash
                   && EngineChoice.splash.resolve(for: Catalog.qwen4, splashInstalled: false) == .splash
                   && EngineChoice.llama.resolve(for: Catalog.qwen4, splashInstalled: true) == .llama
-                  && EngineChoice.splash.resolve(for: Catalog.glimmer, splashInstalled: true) == .llama,
+                  && EngineChoice.auto.resolve(for: Catalog.glimmer, splashInstalled: true) == .splash
+                  && EngineChoice.splash.resolve(for: Catalog.inkling, splashInstalled: true) == .llama,
                   "engine picker: Auto uses Splash only when installed; Splash/llama.cpp pin; other models stay on llama.cpp")
             let spp = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: 17.5 * gib, vision: true)
-            check(spp.fits && spp.streamedBytes > 10 * gib && Catalog.qwen4.splashSupported && !Catalog.glimmer.splashSupported
-                  && KVStore.key(.splash).hasPrefix("splash-1.9.0-"),
-                  String(format: "splash: 132K + vision fits 17.5 GB (floors %.2f GB, %.1f GB streams from the SSD); Qwen 4 only", spp.usedBytes / gib, spp.streamedBytes / gib))
+            check(spp.fits && spp.streamedBytes > 10 * gib && Catalog.qwen4.splashSupported && Catalog.glimmer.splashSupported
+                  && !Catalog.inkling.splashSupported && !Catalog.qwen4Loop.splashSupported && KVStore.key(.splash).hasPrefix("splash-1.9.1-"),
+                  String(format: "splash: 132K + vision fits 17.5 GB (floors %.2f GB, %.1f GB streams from the SSD); Qwen 4 and Glimmer only", spp.usedBytes / gib, spp.streamedBytes / gib))
             Catalog.model = Catalog.qwen4Loop
             let ql = EngineController.llamaArguments(EngineController.LaunchOptions(
                 kind: .llama, port: 1, context: 65_536, memoryCeilingGB: 19, effort: .xhigh, vision: false, keepWarm: true, ubatch: 512)).joined(separator: " ")
@@ -353,14 +372,59 @@ enum SelfTest {
             go.draft = false
             let gln = EngineController.llamaArguments(go).joined(separator: " ")
             let gp = MemoryPlanner.plan(engine: .llama, context: 135_168, budgetBytes: 19 * gib, vision: false)
-            check(Catalog.llama.folder == "llama-b4db4eb" && gl.contains("Muse Glimmer 1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
+            check(Catalog.llama.folder == "llama-b4db4eb" && gl.contains("Muse Glimmer 1.5/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf")
                   && gl.contains("--temp 1.0 --top-p 0.95 --top-k 64") && gl.contains("-fa on -ctk q8_0 -ctv q8_0")
-                  && gl.contains("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf -ngld 99") && gl.contains(#""reasoning_effort":"high""#)
+                  && gl.contains("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf -ngld 99")
+                  && gl.contains("--spec-draft-n-max 4 --spec-draft-sampling probabilistic") && !gln.contains("--spec-draft") && gl.contains(#""reasoning_effort":"high""#)
                   && !gl.contains("--n-cpu") && gls.hasSuffix("-ub 512 --n-cpu-ffn 8") && !gln.contains("-md ")
                   && Catalog.glimmer.streamLayers == 52 && Catalog.glimmer.streamsDenseFFN && !Catalog.glimmer.supportsAuto,
                   "glimmer: b4db4eb build, card sampling, DFlash-2 draft (off on request), --n-cpu-ffn N for its 52 dense layers, Medium → high")
-            check(abs(gp.usedBytes / gib - 17.61) < 0.15 && abs(MemoryPlanner.kvBytesPerToken(.llama) - 7072) < 1,
-                  String(format: "glimmer: 132K plan %.2f GB matches the measured 17.61 GB (KV 7,072 bytes per token)", gp.usedBytes / gib))
+            check(abs(gp.usedBytes / gib - 12.74) < 0.15 && abs(MemoryPlanner.kvBytesPerToken(.llama) - 7072) < 1,
+                  String(format: "glimmer: 132K plan %.2f GB matches the measured 12.74 GB (KV 7,072 bytes per token)", gp.usedBytes / gib))
+            // Splash for Glimmer: the copy with the Q8_0 embedding, 8-bit KV and Meta's INT4 draft, whatever the draft
+            // switch says; text fits a 24 GB Mac's default limit (16 GiB less Splash's 1) and vision needs it raised.
+            Catalog.draftEnabled = false
+            let gs = EngineController.splashArguments(EngineController.LaunchOptions(
+                kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 15, effort: .xhigh, vision: false, keepWarm: true)).joined(separator: " ")
+            Catalog.draftEnabled = true
+            let g15 = SplashEngine.budget(gpuLimit: 16 * gib)
+            let gst = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: g15, vision: false)
+            let gsv = MemoryPlanner.plan(engine: .splash, context: 135_168, budgetBytes: g15, vision: true)
+            check(gs.contains("IQ3_XXS-embd-Q8_0.gguf") && gs.contains("--kv-format int8") && gs.contains("--max-memory 15360M")
+                  && gs.contains("--draft-model ") && gs.contains("Muse-Glimmer-1.5-30B-INT4-assistant") && !gs.contains("--mmproj"),
+                  "glimmer on Splash: Q8_0-embedding copy, 8-bit KV, 15 GB budget, always the INT4 draft")
+            check(g15 == 15 * gib && gst.fits && !gsv.fits && gsv.withBudget(18 * gib).fits && gst.streamedBytes == 0
+                  && abs(Double(gst.maxContext) - 159_633) < 4_096,
+                  String(format: "glimmer on Splash: 132K is %.2f GB and fits 15 GB (up to %@; Splash's own plan says 159,633 tokens); vision (%.2f GB) needs a raised limit",
+                         gst.usedBytes / gib, MemoryPlanner.formatTokens(gst.maxContext), gsv.usedBytes / gib))
+            // Images on, on a 24 GB Mac: Splash starts without them at the full context instead of refusing.
+            let gStart = MemoryPlanner.splashStart(context: 135_168, budgetBytes: g15, vision: true, autoContext: true)
+            let gRoomy = MemoryPlanner.splashStart(context: 135_168, budgetBytes: 18 * gib, vision: true, autoContext: true)
+            check(gStart?.vision == false && gStart?.plan.contextTokens == 135_168 && gRoomy?.vision == true
+                  && MemoryPlanner.splashStart(context: 135_168, budgetBytes: 12 * gib, vision: true, autoContext: true) == nil,
+                  "glimmer on Splash, 24 GB Mac: with Vision input on it starts without images, at 132K; with room it keeps them")
+            // The user's M4 Pro: macOS gives its GPU 17.8 GB, so Splash gets 16.8 and images fit with the 4-bit KV.
+            let m4 = SplashEngine.budget(gpuLimit: 17.75 * gib)
+            let gM4 = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: true, autoContext: true)
+            let gText = MemoryPlanner.splashStart(context: 135_168, budgetBytes: m4, vision: false, autoContext: true)
+            var gOpt = EngineController.LaunchOptions(kind: .splash, port: 7, context: 135_168, memoryCeilingGB: 16.75, effort: .xhigh, vision: true, keepWarm: true)
+            gOpt.kvFormat = gM4?.plan.kvFormat
+            let gArgs = EngineController.splashArguments(gOpt).joined(separator: " ")
+            check(gM4?.vision == true && gM4?.plan.contextTokens == 135_168 && gM4?.plan.kvFormat == "q4_gs32_zpf16"
+                  && gText?.plan.kvFormat == "int8" && gArgs.contains("--kv-format q4_gs32_zpf16") && gArgs.contains("--mmproj"),
+                  "glimmer on Splash, 17.8 GB GPU limit: images at 132K with the 4-bit KV; text alone keeps the 8-bit KV")
+            check(!MemoryPlanner.struggling(pressure: 1, availableBytes: 2 * gib) && !MemoryPlanner.struggling(pressure: 2, availableBytes: 2 * gib)
+                  && MemoryPlanner.struggling(pressure: 4, availableBytes: 2 * gib) && MemoryPlanner.struggling(pressure: 1, availableBytes: 0.4 * gib)
+                  && MemoryPlanner.runningStrikes > 1,
+                  "memory guard: stops the engine at critical pressure or under 0.5 GB, not at a warning or one short dip")
+            // A 24 GB Mac: the start check counts Splash's own RAM too, and shortens the context before it refuses.
+            let gNeed = gst.usedBytes + MemoryPlanner.splashHostBytes + MemoryPlanner.startHeadroomBytes
+            let gTight = MemoryPlanner.freeMemoryPlan(gst, availableBytes: gNeed - 0.6 * gib, vision: false, totalBytes: 24 * gib)
+            check(gst.hostBytes == MemoryPlanner.splashHostBytes
+                  && MemoryPlanner.fitsFreeMemory(gst, availableBytes: gNeed + 1, totalBytes: 24 * gib)
+                  && MemoryPlanner.freeMemoryShortfall(gst, availableBytes: gNeed - 0.3 * gib, totalBytes: 24 * gib) == .notAvailableNow
+                  && gTight.maxContext >= 16_384 && gTight.maxContext < 135_168,
+                  String(format: "glimmer on Splash, 24 GB Mac: starts at 132K with %.2f GB available; 0.6 GB less gives %@", gNeed / gib, MemoryPlanner.formatTokens(gTight.maxContext)))
             var glink = EngineLink(kind: .llama, base: URL(string: "http://127.0.0.1:1")!, modelID: "m", context: 1000, apiKey: nil)
             glink.model = .glimmer
             var gOff: [String: Any] = ["chat_template_kwargs": ["enable_thinking": false]]
@@ -596,6 +660,37 @@ enum SelfTest {
             let okStatus = postModel("inkling"), badStatus = postModel("gpt")
             check(okStatus == 200 && badStatus == 400 && switched.value == "inkling",
                   "gateway: /asteral/model switches the model for Asteral Code (\(okStatus), \(badStatus))")
+            // Asteral Code's Memory tab: read, add, change, forget; never from a web page.
+            let memoryFolder = Paths.temp.appendingPathComponent("memory-selftest-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: memoryFolder) }
+            gw.learning = LearningStore(folder: memoryFolder)
+            func memory(_ body: [String: Any]?, origin: String? = nil) -> (Int, [[String: Any]]) {
+                var r = URLRequest(url: URL(string: "http://127.0.0.1:\(gatewayPort)/asteral/learning")!)
+                if let body { r.httpMethod = "POST"; r.httpBody = try? JSONSerialization.data(withJSONObject: body) }
+                if let origin { r.setValue(origin, forHTTPHeaderField: "Origin") }
+                let request = r
+                let out = blocking { () -> (Int, Data)? in
+                    guard let (d, res) = try? await URLSession.shared.data(for: request) else { return nil }
+                    return ((res as? HTTPURLResponse)?.statusCode ?? 0, d)
+                }
+                let json = out.flatMap { try? JSONSerialization.jsonObject(with: $0.1) as? [String: Any] }
+                return (out?.0 ?? 0, json?["preferences"] as? [[String: Any]] ?? [])
+            }
+            let added = memory(["action": "add", "text": "Prefers tabs"])
+            let prefID = added.1.first?["id"] as? String ?? ""
+            let changed = memory(["action": "save", "id": prefID, "text": "Prefers spaces", "enabled": false])
+            check(added.0 == 200 && changed.1.first?["text"] as? String == "Prefers spaces" && changed.1.first?["enabled"] as? Bool == false && gw.learning?.note == nil,
+                  "memory: Asteral Code adds, edits and switches off a preference")
+            check(memory(nil, origin: "https://example.com").0 == 403 && memory(["action": "remove", "id": prefID], origin: "null").0 == 403 && memory(nil).1.count == 1,
+                  "memory: a web page can neither read nor change it")
+            func from(_ host: String, _ thisMac: Bool) -> Bool { HTTPRequest(method: "GET", target: "/", headers: ["host": host], body: Data(), fromThisMac: thisMac).isLocal }
+            check(from("127.0.0.1:7777", true) && from("localhost:7777", true) && !from("evil.example:7777", true) && !from("localhost.evil.example", true) && !from("127.0.0.1:7777", false),
+                  "memory: only for this Mac under its own name, not a disguised page or another device")
+            check(memory(["action": "remove", "id": prefID]).1.isEmpty && memory(["action": "nope"]).0 == 400, "memory: a preference is forgotten when asked")
+            gw.engineNote = "Not enough memory"; gw.progress = ("Downloading", 5, 10)
+            let health = blocking { try? await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(gatewayPort)/health")!).0 }
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            check(health?["note"] as? String == "Not enough memory" && (health?["progress"] as? [String: Any])?["done"] as? Int == 5, "health: says why the engine is off and how far a download is")
             gw.stop(); fake.stop()
             let repaired = outcomes.value!.filter { $0 == .repaired }.count
             check(delivered == 500 && invalid == 0 && repaired == 100,

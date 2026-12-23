@@ -103,6 +103,17 @@ final class Gateway {
         set { lock.lock(); _engineStatus = newValue; lock.unlock() }
     }
     private var _engineStatus = "stopped"
+    /// Why the engine wasn't started, and what's being downloaded or measured, for Asteral Code (in /health).
+    var engineNote: String? {
+        get { lock.lock(); defer { lock.unlock() }; return _engineNote }
+        set { lock.lock(); _engineNote = newValue; lock.unlock() }
+    }
+    private var _engineNote: String?
+    var progress: (label: String, done: Int64, total: Int64)? {
+        get { lock.lock(); defer { lock.unlock() }; return _progress }
+        set { lock.lock(); _progress = newValue; lock.unlock() }
+    }
+    private var _progress: (label: String, done: Int64, total: Int64)?
     private var inFlight = 0
     private var _imageBusy = false
     var requestsInFlight: Int { lock.withLock { inFlight } }
@@ -139,6 +150,36 @@ final class Gateway {
         server = nil
     }
 
+    /// Asteral Code's Memory settings: the learned preferences, to read, change, add and forget. Only for
+    /// programs on this Mac: not for other devices, and not for web pages (their Origin or Host gives them away).
+    private func learningRoute(_ req: HTTPRequest, _ res: HTTPResponder) {
+        guard req.isLocal, req.header("origin") == nil, let learning else {
+            return res.sendJSON(status: 403, ["error": ["message": "Not available here.", "type": "forbidden"]])
+        }
+        if req.method == "POST" {
+            let d = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+            let id = (d["id"] as? String).flatMap(UUID.init(uuidString:))
+            let text = (d["text"] as? String).map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)) }
+            switch d["action"] as? String {
+            case "add":
+                guard let text, !text.isEmpty else { return res.sendJSON(status: 400, ["error": ["message": "text is missing"]]) }
+                learning.update(LearnedPreference(text: text, evidence: "Added by you"))
+            case "save":
+                guard var p = learning.preferences.first(where: { $0.id == id }) else { return res.sendJSON(status: 404, ["error": ["message": "No such preference"]]) }
+                if let text, !text.isEmpty { p.text = text }
+                if let on = d["enabled"] as? Bool { p.enabled = on }
+                learning.update(p)
+            case "remove":
+                guard let id else { return res.sendJSON(status: 400, ["error": ["message": "id is missing"]]) }
+                learning.remove(id)
+            default: return res.sendJSON(status: 400, ["error": ["message": "action must be add, save or remove"]])
+            }
+        } else if req.method != "GET" { return res.sendJSON(status: 405, ["error": ["message": "GET or POST"]]) }
+        res.sendJSON(["on": config.learn, "preferences": learning.preferences.map {
+            ["id": $0.id.uuidString, "text": $0.text, "evidence": $0.evidence, "enabled": $0.enabled] as [String: Any]
+        }] as [String: Any])
+    }
+
     // MARK: Routing
 
     private func handle(_ req: HTTPRequest, _ res: HTTPResponder) {
@@ -147,12 +188,16 @@ final class Gateway {
             return res.send(status: 204, headers: corsHeaders, body: Data())
         }
         if path == "/" || path == "/health" {
-            return res.sendJSON(["status": link == nil ? "starting" : "ok", "name": "Asteral",
-                                 "model": Catalog.servedName, "engine": engineStatus,
-                                 "images": imagesAvailable() ? "ready" : "not installed"])
+            var health: [String: Any] = ["status": link == nil ? "starting" : "ok", "name": "Asteral",
+                                         "model": Catalog.servedName, "engine": engineStatus,
+                                         "images": imagesAvailable() ? "ready" : "not installed"]
+            if let n = engineNote { health["note"] = n }
+            if let p = progress { health["progress"] = ["label": p.label, "done": p.done, "total": p.total] as [String: Any] }
+            return res.sendJSON(health)
         }
         // Local companion apps (Asteral Code) can ask Asteral to start its engine.
         if req.method == "POST", path == "/asteral/ignite", !(config.apiKey.map { !$0.isEmpty && req.header("authorization") != "Bearer \($0)" } ?? false) {
+            engineNote = nil // the reason for the last refusal; a new one comes if it still stands
             onIgnite?()
             return res.sendJSON(status: 200, ["status": "starting"])
         }
@@ -172,6 +217,7 @@ final class Gateway {
                 return res.sendJSON(status: 401, ["error": ["message": "Invalid API key", "type": "authentication_error"]])
             }
         }
+        if path == "/asteral/learning" { return learningRoute(req, res) }
         if req.method == "GET", path == "/asteral/metrics" {
             return res.sendJSON(encodeSnapshot())
         }

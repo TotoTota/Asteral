@@ -1,6 +1,7 @@
 import AppKit
 import AsteralBrand
 import SwiftUI
+import WebKit
 
 /// `Asteral\ Code --snapshot <out-dir> <project> [--dark]`: renders the window with a demo session to PNG.
 enum CodeSnapshot {
@@ -320,12 +321,33 @@ enum CodeSnapshot {
             shots = [("shell-code", .files, nil), ("code-new", .files, nil), ("cowork-new", .files, nil), ("shell-projects", .files, nil), ("shell-customize", .files, nil),
                      ("cowork-staged", .files, nil), ("imagine-page", .files, nil), ("imagine-chat", .files, nil), ("imagine-chats", .files, nil), ("imagine-images", .files, nil), ("imagine-switcher", .files, nil), ("duo-page", .files, nil), ("duo-tasks", .files, nil), ("duo-computer", .files, nil), ("cowork-live", .files, nil), ("cowork-browser", .files, nil), ("cowork-menu-model", .files, nil), ("cowork-menu-folder", .files, nil), ("chat-menu-add", .files, nil)]
         }
+        // What a Cowork task made: the cards in the chat, then a deck and a workbook open beside it (`--made`).
+        if args.contains("--made") {
+            shots = [("cowork-made-cards", .files, nil), ("cowork-made-deck", .files, nil), ("cowork-made-sheet", .files, nil), ("cowork-made-artifact", .files, nil),
+                     ("code-made-sheet", .files, nil), ("code-artifacts", .files, nil)]
+        }
+        // The new box, picker, menus and conversation (`--box`).
+        if args.contains("--box") {
+            shots = [("cowork-new", .files, nil), ("cowork-menu-model", .files, nil), ("cowork-menu-add", .files, nil), ("cowork-menu-ask", .files, nil),
+                     ("cowork-flow", .files, nil), ("cowork-flow-steps", .files, nil), ("code-chat", .files, nil), ("duo-page", .files, nil)]
+        }
+        // Panes, a chat beside, the commit form and the start screen (`--layout`, in a git repository).
+        if args.contains("--layout") {
+            shots = [("layout-panes", .changes, nil), ("layout-files", .files, nil), ("layout-beside", .changes, nil), ("layout-btw", .files, nil), ("layout-new", .files, nil), ("layout-verbose", .files, nil),
+                     ("layout-general", .files, nil), ("layout-welcome", .files, nil), ("layout-quick", .files, nil), ("layout-panel", .files, nil), ("layout-companion", .files, nil)]
+            for (i, t) in ["Login fix", "Docs", "Faster search"].enumerated() {
+                var d = SessionRecord(title: t, project: project.path); d.updated = Date().addingTimeInterval(-Double(i + 1) * 4000)
+                d.items = [TranscriptItem(kind: .user, text: t), TranscriptItem(kind: .assistant, text: "Done.")]
+                SessionStore.save(d)
+            }
+            app.shell.reload(app)
+        }
         if args.contains("--simulator") {
             SimulatorModel.frozen = true
             shots = [("code-simulator-noxcode", .simulator, nil), ("code-simulator-noruntime", .simulator, nil), ("code-simulator-ready", .simulator, nil)]
         }
         for (name, tab, palette) in shots {
-            app.sidePane = tab
+            app.panes = PaneLayout(); app.sidePane = tab
             app.palette = palette
             if name == "code-simulator-noxcode" { app.simulator.state = .noXcode }
             if name == "code-simulator-noruntime" { app.simulator.state = .noRuntime(XcodeEnv.Install(app: URL(fileURLWithPath: "/Applications/Xcode.app"), version: "26.1")) }
@@ -363,7 +385,7 @@ enum CodeSnapshot {
                     app.coworkCurrent = AgentSession(record: r, engine: app.engine, settings: app.settings, mcp: app.mcp)
                 }
             }
-            if name == "code-artifacts" { app.page = .artifacts(.pages); app.artifacts.reload(project: project) }
+            if name == "code-artifacts" { app.page = .artifacts; app.artifacts.reload(project: project) }
             if name.hasPrefix("artifact-"), let id = demoArtifacts[String(name.dropFirst(9))] {
                 // Each picture shows the viewer's controls in use: the slide editor, a selected passage, a picked
                 // area, a formula Nova proposed with the version history open.
@@ -371,12 +393,12 @@ enum CodeSnapshot {
                 DocViewer.snapshotSelect = name == "artifact-doc" ? "a four-week trial" : nil
                 BoardViewer.snapshotPick = name == "artifact-whiteboard" ? ["orders", "bar"] : []
                 SheetViewer.snapshotProposal = name == "artifact-sheet" ? ("B8", "=average cups per drink", "=ROUND(AVERAGE(B2:B6),0)") : nil
-                app.page = .artifacts(.pages)
+                app.page = .artifacts
                 app.artifacts.open(id)
                 app.artifacts.historyShown = name == "artifact-sheet"
                 if name == "artifact-deck" { app.artifacts.selection = ArtifactSelection(label: "Slide 2", detail: "slide 2") }
             }
-            if name == "code-images" { app.page = .artifacts(.images) }
+            if name == "code-images" { app.page = .artifacts }
             // Cowork is a mode; Duo and Imagine are pages of the main window.
             app.space = name.hasPrefix("cowork") ? .cowork : nil
             if name.hasPrefix("duo") { app.page = .duo }
@@ -395,9 +417,36 @@ enum CodeSnapshot {
                 else { app.imagine.useDemo(imagineDemo(out), tab: name == "imagine-chats" ? .chats : name == "imagine-images" ? .images : .chat) }
             }
             if name == "shell-projects" { app.page = .projects }
-            CoworkHome.snapshotMenu = name == "cowork-menu-model" ? .model : name == "cowork-menu-folder" ? .folder : name == "chat-menu-add" ? .add : nil
-            CoworkHome.snapshotKind = name.hasPrefix("chat") ? .chat : nil
+            CoworkHome.snapshotMenu = name == "cowork-menu-model" ? .model : name == "cowork-menu-folder" ? .folder : name == "cowork-menu-add" ? .add : name == "cowork-menu-ask" ? .ask : nil
             if name.hasPrefix("cowork-menu") || name.hasPrefix("chat-menu") { app.coworkCurrent = nil; app.space = .cowork }
+            if name.hasPrefix("cowork-made") { app.space = .cowork; app.page = nil; madeDemo(app: app, project: project, name: name) }
+            if name == "code-made-sheet" { app.space = nil; app.page = nil; app.openFile(project.appendingPathComponent("invoices.xlsx")) }
+            if name.hasPrefix("cowork-flow") {
+                var t = SessionRecord(project: project.path)
+                t.purpose = "cowork"; t.title = "Invoice reminders"; t.mode = .acceptEdits; t.model = "qwen4"
+                t.cowork = CoworkOptions(search: true, staged: true, flow: true)
+                func tool(_ n: String, _ title: String, _ d: String, _ out: String) -> TranscriptItem {
+                    TranscriptItem(kind: .tool, toolName: n, title: title, detail: d, output: out, status: .done)
+                }
+                t.items = [TranscriptItem(kind: .user, text: "What's a fair late fee on an invoice in France?"),
+                           tool("web_search", "Search the web", "“late payment penalty rate France invoices”", "6 results"),
+                           tool("fetch_url", "Read a page", "https://service-public.example.com/late-fees", "4,120 characters"),
+                           TranscriptItem(kind: .assistant, text: "Between businesses, the rate on the invoice applies, and there's a fixed charge on top. Check the current rate before you send anything: it changes twice a year ([source](https://service-public.example.com/late-fees)).")]
+                if name == "cowork-flow-steps" {
+                    t.items += [TranscriptItem(kind: .user, text: "Write a reminder for each late client, and a sheet with the totals"),
+                                tool("find", "Find", "layout", "4 entries"), tool("todo_write", "Update tasks", "", "0 of 3 done"),
+                                TranscriptItem(kind: .notice, text: "Step 1 of 3: Find the late invoices"), tool("read_document", "Read", "invoices.xlsx", "42 words"),
+                                TranscriptItem(kind: .assistant, text: "Two are late: Acme and Globex."),
+                                TranscriptItem(kind: .notice, text: "Step 2 of 3: Write the reminders"),
+                                TranscriptItem(kind: .tool, toolName: "write_document", title: "Write", detail: "acme-reminder.docx", status: .running)]
+                    t.todos = [TodoItem(content: "Find the late invoices", status: "completed"), TodoItem(content: "Write the reminders", status: "in_progress"),
+                               TodoItem(content: "Write totals.xlsx", status: "pending")]
+                    t.cowork?.approved = true
+                }
+                let live = AgentSession(record: t, engine: app.engine, settings: app.settings, mcp: app.mcp)
+                if name == "cowork-flow-steps" { live.running = true; live.activity = .tool("write_document") }
+                app.space = .cowork; app.page = nil; app.coworkCurrent = live
+            }
             if name == "cowork-staged" || name == "cowork-live" || name == "cowork-browser" {
                 // A task after its steps: the plan, two folded steps and the report, with the task panel.
                 var t = SessionRecord(project: project.path)
@@ -464,7 +513,29 @@ enum CodeSnapshot {
                 app.newInMode()
                 print("code-new: mode \(app.mode) page \(String(describing: app.page)) current \(app.current?.record.purpose ?? "none") items \(app.current?.record.items.count ?? -1)")
             }
-            let root = AnyView(CodeRootView())
+            if name.hasPrefix("layout") {
+                app.space = nil; app.beside = nil; app.panes = PaneLayout(); app.settings.transcriptView = name == "layout-verbose" ? .verbose : .normal
+                if name == "layout-panes" { app.sidePane = .changes; app.panes.move(.terminal, to: .bottom, of: .changes); app.current?.pendingPlan = nil }
+                if name == "layout-panel" { app.sidePane = .changes }
+                if name == "layout-files" { app.sidePane = .files; app.filesMode = .problems }
+                if name == "layout-beside", let i = app.shell.items.first(where: { $0.title == "Login fix" }) { app.openBeside(i) }
+                if name == "layout-btw" {
+                    var q = AgentSession.SideQuestion(question: "And which one is faster?")
+                    q.earlier = [.init(question: "What does print do here?", answer: "It writes the greeting to the terminal.")]
+                    q.answer = "They're the same: `print` is the only call."; q.running = false; q.ended = q.started.addingTimeInterval(3)
+                    app.current?.btw = q
+                }
+                if name == "layout-new" { app.current?.btw = nil; app.newSession(); app.shell.reload(app) }
+                if name == "layout-verbose" { app.select(r.id) }
+            }
+            let root: AnyView
+            switch name {
+            case "layout-general": root = AnyView(CodeSettingsSheet().frame(height: 820))
+            case "layout-companion": root = AnyView(HStack(spacing: 30) { ForEach(0..<4) { FloatingCompanion.sample($0, settings: app.settings) } }.background(Color.white))
+            case "layout-welcome": root = AnyView(WelcomeSheet())
+            case "layout-quick": QuickEntry.shared.text = "What's on my list today?"; root = AnyView(QuickEntryView(model: .shared))
+            default: root = AnyView(CodeRootView())
+            }
             let view = root.environmentObject(app).environmentObject(app.settings).environmentObject(app.engine)
             let host = NSHostingView(rootView: view)
             let w = args.firstIndex(of: "--width").flatMap { args.indices.contains($0 + 1) ? Double(args[$0 + 1]) : nil } ?? 1320
@@ -530,6 +601,46 @@ enum CodeSnapshot {
         }
         app.mcp.stopAll()
         exit(0)
+    }
+
+    /// A finished Cowork task that wrote a deck and a workbook and made a spreadsheet artifact.
+    @MainActor
+    private static func madeDemo(app: CodeApp, project: URL, name: String) {
+        let deck = "# Q3 results\nHarbor Coffee · October 2026\n\n## Revenue grew 12% in Q3\n- Revenue **1.24 M€**, up from 1.10 M€ in Q2\n- Three new stores opened on time\n- Online orders now 18% of sales\n\n"
+            + "## Two columns: Before and after the loyalty app\n- 2.1 visits a month\n---\n- 3.4 visits a month"
+        let book = "## Sheet: Invoices\nClient,Date,Amount,Paid\nAcme,2026-10-01,1200,yes\nGlobex,2026-10-05,2450.5,no\nInitech,2026-10-09,980,yes\nTotal,,=SUM(C2:C4),\n## Sheet: Clients\nClient,City\nAcme,Helsinki\nGlobex,Tampere"
+        try? DocumentWriter.pptx(deck, theme: DocTheme.current(), to: project.appendingPathComponent("q3.pptx"), root: project)
+        try? DocumentWriter.xlsx(book, theme: DocTheme.current(), to: project.appendingPathComponent("invoices.xlsx"))
+        let art = try? ArtifactKinds.save(.sheet, id: nil, title: "Invoices by client", summary: "", content: book, project: project, locked: true).artifact
+        var t = SessionRecord(project: project.path)
+        t.purpose = "cowork"; t.title = "Q3 pack"; t.mode = .acceptEdits
+        t.cowork = CoworkOptions(staged: true); t.cowork?.approved = true
+        func tool(_ n: String, _ title: String, _ d: String, _ made: String?) -> TranscriptItem {
+            var i = TranscriptItem(kind: .tool, toolName: n, title: title, detail: d, output: "24 KB", status: .done)
+            i.made = made.map { [$0] }
+            return i
+        }
+        let user = TranscriptItem(kind: .user, text: "Make a Q3 deck and an invoice workbook")
+        t.items = [user, TranscriptItem(kind: .notice, text: "Step 1 of 2: Write the deck"), tool("write_document", "Write", "q3.pptx", "file:q3.pptx"),
+                   TranscriptItem(kind: .assistant, text: "Wrote the deck: three slides on revenue and the loyalty app."),
+                   TranscriptItem(kind: .notice, text: "Step 2 of 2: Write the workbook"), tool("write_document", "Write", "invoices.xlsx", "file:invoices.xlsx")]
+            + (art.map { [tool("create_artifact", "Artifact", $0.title, "artifact:" + $0.id)] } ?? [])
+            + [TranscriptItem(kind: .assistant, text: "The invoices come to **4,630.5** in total.")]
+        var cp = Checkpoint(itemID: user.id, itemCount: 0, messageCount: 0, todos: [], prompt: user.text)
+        cp.shell = [ShellChange(time: 1, command: "Write q3.pptx", created: ["q3.pptx"]), ShellChange(time: 2, command: "Write invoices.xlsx", created: ["invoices.xlsx"])]
+        t.checkpoints = [cp]
+        t.todos = [TodoItem(content: "Write the deck", status: "completed"), TodoItem(content: "Write the workbook", status: "completed")]
+        let live = AgentSession(record: t, engine: app.engine, settings: app.settings, mcp: app.mcp)
+        switch name {
+        case "cowork-made-deck": live.showMade = MadeRequest(thing: .file(project.appendingPathComponent("q3.pptx")))
+        case "cowork-made-sheet":
+            let u = project.appendingPathComponent("invoices.xlsx")
+            live.showMade = MadeRequest(thing: .file(u))
+            live.pointed = Pointed(thing: .file(u), name: "invoices.xlsx", selection: ArtifactSelection(label: "B2:B4", detail: "cells B2:B4"))
+        case "cowork-made-artifact": if let art { live.showMade = MadeRequest(thing: .artifact(art.id)) }
+        default: break
+        }
+        app.coworkCurrent = live
     }
 
     /// `--fade`: a reply mid-stream, its last pieces at different ages, drawn once (`<out>/fade.png`).
@@ -660,6 +771,88 @@ enum CodeSnapshot {
         exit(0)
     }
 
+    /// The board: three options (two drawn), a phone view, a frame picked and one with problems; then a frame with its
+    /// layers, really selected, dragged and resized in the page.
+    @MainActor
+    static func boardShots(app: CodeApp, _ d: DesignProject, out: URL) -> Never {
+        DesignCanvas.initialPanel = nil; DesignCanvas.initialMode = .view; DesignCanvas.initialPick = nil; DesignCanvas.initialDraft = nil
+        func wait(_ s: Double) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
+        let system = app.systems.first { $0.id == d.systemID }
+        var land = d; land.kind = .landing
+        DesignStore.save(land)
+        DesignStore.writeStarter(in: d.folder, title: "x", kind: .landing)
+        app.designs = [land]
+        app.open(design: land)
+        var board = DesignBoard.load(land)
+        let options = board.addOptions(3, land, kind: .landing, system: system)
+        func page(_ f: BoardFrame, _ title: String, _ bg: String, _ ink: String, _ font: String) {
+            let dir = DesignBoard.folder(f.id, land)
+            try? """
+            <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>\(title)</title><link rel="stylesheet" href="design-system.css"><link rel="stylesheet" href="asteral-runtime.css"><link rel="stylesheet" href="styles.css"></head>
+            <body data-kind="landing"><header class="top"><strong>Harbor Coffee</strong><nav><a href="#">Beans</a><a href="#">Visit</a></nav></header>
+            <section class="hero"><h1>\(title)</h1><p class="lead">Small-batch coffee, roasted by the water every Tuesday.</p><a class="button" href="#">See this week's beans</a></section>
+            <section class="row"><div class="card"><h3>Light</h3><p>Citrus and honey</p></div><div class="card"><h3>Medium</h3><p>Cocoa and plum</p></div><div class="card"><h3>Dark</h3><p>Smoke and molasses</p></div></section>
+            <script src="asteral-runtime.js"></script></body></html>
+            """.write(to: dir.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+            try? "body{margin:0;background:\(bg);color:\(ink);font-family:\(font)}.top{display:flex;justify-content:space-between;padding:32px 64px}nav{display:flex;gap:24px}a{color:inherit}.hero{padding:110px 64px 90px}h1{font-size:96px;margin:0 0 24px;max-width:900px;line-height:1}.lead{font-size:26px;max-width:560px}.button{display:inline-block;margin-top:24px;padding:16px 28px;border-radius:99px;background:\(ink);color:\(bg);text-decoration:none}.row{display:flex;gap:24px;padding:0 64px;flex-wrap:wrap}.card{flex:1;min-width:220px;border:1px solid currentColor;border-radius:16px;padding:24px}@media(max-width:600px){h1{font-size:54px}.top,.hero,.row{padding-left:24px;padding-right:24px}}"
+                .write(to: dir.appendingPathComponent("styles.css"), atomically: true, encoding: .utf8)
+        }
+        page(options[0], "Morning at the pier", "#F6EFE4", "#3B2A20", "Georgia, serif")
+        page(options[1], "Night roast", "#14202B", "#F2D8A7", "'Helvetica Neue', sans-serif")
+        FrameCheck(issues: ["Low contrast text: frame 1: a \"Visit\" ratio 3.1", "At 390 wide (mobile) the page scrolls horizontally: make the layout responsive."]).save(DesignBoard.folder(options[1].id, land))
+        _ = board.nameOptions(land)
+        board.save(land)
+        app.openFrame = nil
+        let host = NSHostingView(rootView: CodeRootView().environmentObject(app).environmentObject(app.settings).environmentObject(app.engine))
+        host.frame = NSRect(x: 0, y: 0, width: 1440, height: 860)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        func shot(_ name: String, web: WKWebView? = nil) {
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent(name + ".png"))
+            guard let web else { return }
+            // Page content isn't in cacheDisplay's picture: the web view's own snapshot goes beside it.
+            var img: NSImage?, done = false
+            web.takeSnapshot(with: nil) { i, _ in img = i; done = true }
+            let t = Date(); while !done, Date().timeIntervalSince(t) < 4 { wait(0.05) }
+            try? img?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }?.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent(name + "-page.png"))
+        }
+        wait(6); shot("board-options")
+        // Picked, with a phone view beside it and an empty post.
+        for i in board.frames.indices where board.frames[i].id == options[1].id { board.frames[i].picked = true; board.frames[i].option = nil }
+        if let b = board.frames.first(where: { $0.id == options[1].id }) { board.addView(of: b, width: 390) }
+        board.add(land, name: "Launch post", kind: .social, system: system)
+        board.save(land)
+        wait(4); shot("board-set")
+        DesignCanvas.initialMode = .edit
+        app.openFrame = options[0].id
+        wait(3)
+        func find(_ v: NSView) -> WKWebView? { if let w = v as? WKWebView { return w }; for s in v.subviews { if let w = find(s) { return w } }; return nil }
+        if let web = find(host) {
+            web.evaluateJavaScript("typeof __asteralCanvas + ' ' + document.documentElement.className + ' ' + document.scripts.length + ' ' + location.href.slice(-60)") { r, e in print("page:", r ?? "", e ?? "") }
+            web.evaluateJavaScript("__asteralCanvas.select(0, [['section',1],['h1',1]], false); __asteralCanvas.layers(); 'ok'") { r, e in print("select:", r ?? "", (e as NSError?)?.userInfo ?? "") }
+            wait(1); shot("board-edit", web: web)
+            web.evaluateJavaScript("""
+            (() => { const h = document.querySelector('h1'), r = h.getBoundingClientRect();
+              const ev = (t, x, y) => h.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, metaKey: true }));
+              ev('mousedown', r.left + 20, r.top + 20); ev('mousemove', r.left + 60, r.top + 45); ev('mousemove', r.left + 80, r.top + 60); ev('mouseup', r.left + 80, r.top + 60); })()
+            """, completionHandler: nil)
+            wait(0.8)
+            print("moved:", CanvasEdits.load(land).map { "\($0.selector) \($0.props)" })
+            web.evaluateJavaScript("""
+            (() => { const s = document.querySelector('.asteral-handle.se'), r = s.getBoundingClientRect();
+              const ev = (t, x, y, el) => el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, metaKey: true }));
+              ev('mousedown', r.left, r.top, s); ev('mousemove', r.left - 100, r.top + 40, document.body); ev('mouseup', r.left - 100, r.top + 40, document.body); })()
+            """, completionHandler: nil)
+            wait(0.8)
+            print("resized:", CanvasEdits.load(land).map { "\($0.selector) \($0.props)" })
+            shot("board-edited", web: web)
+        } else { print("no page") }
+        DesignStore.delete(land); DesignHistory.delete(land)
+        exit(0)
+    }
+
     @MainActor
     static func designShot(app: CodeApp, out: URL, dark: Bool, args: [String]) -> Never {
         if args.contains("--home") { DesignHomeSnapshot.run(app: app, out: out, dark: dark, args: args) }
@@ -756,6 +949,7 @@ enum CodeSnapshot {
                 }
             }
         }
+        if args.contains("--board") { boardShots(app: app, d, out: out) }
         let view = CodeRootView().environmentObject(app).environmentObject(app.settings).environmentObject(app.engine)
         let host = NSHostingView(rootView: view)
         let dw = args.firstIndex(of: "--width").flatMap { args.indices.contains($0 + 1) ? Double(args[$0 + 1]) : nil } ?? 1440

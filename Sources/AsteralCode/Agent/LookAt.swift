@@ -12,6 +12,8 @@ enum LookAt {
         /// Pages (or slides) in the document, and which were shown (1-based).
         var total = 0
         var shown: [Int] = []
+        /// False when a deck's text has no position in the slide itself (it inherits a template's), so the drawing is off.
+        var placed = true
     }
 
     static let imageTypes: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff"]
@@ -20,7 +22,7 @@ enum LookAt {
     static func render(_ url: URL, pages wanted: [Int]?, limit: Int = 6) async -> Result {
         let ext = url.pathExtension.lowercased()
         switch ext {
-        case "pptx": return deck(url, wanted: wanted, limit: limit)
+        case "pptx": return await deck(url, wanted: wanted, limit: limit)
         case "pdf":
             guard let doc = PDFDocument(url: url) else { return Result(notes: ["Couldn't open the PDF."]) }
             return pick(pdfPages(doc), wanted: wanted, limit: limit, unit: "page")
@@ -108,10 +110,10 @@ enum LookAt {
 
     /// Each slide drawn from the file itself: pictures, then text boxes at their positions and sizes. Notes text
     /// that runs past its box or off the slide, and slides with nothing on them.
-    private static func deck(_ url: URL, wanted: [Int]?, limit: Int) -> Result {
+    private static func deck(_ url: URL, wanted: [Int]?, limit: Int) async -> Result {
         let stage = CodePaths.data.appendingPathComponent("imports-tmp/\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: stage) }
-        guard DocumentText.unzip(url, to: stage) else { return Result(notes: ["Couldn't open the deck."]) }
+        guard await Task.detached(operation: { DocumentText.unzip(url, to: stage) }).value else { return Result(notes: ["Couldn't open the deck."]) }
         var cx = 12_192_000.0, cy = 6_858_000.0
         for e in XMLEvents.parse(stage.appendingPathComponent("ppt/presentation.xml")) {
             if case .start("p:sldSz", let a) = e { cx = Double(a["cx"] ?? "") ?? cx; cy = Double(a["cy"] ?? "") ?? cy }
@@ -127,6 +129,7 @@ enum LookAt {
         for (n, file) in files.enumerated() {
             let shapes = parseSlide(slidesDir.appendingPathComponent(file), rels: slidesDir.appendingPathComponent("_rels/\(file).rels"), k: k)
             let texts = shapes.filter { !$0.paragraphs.allSatisfy { $0.isEmpty } }
+            if texts.contains(where: { $0.wrap && $0.frame.width <= 0 }) { result.placed = false }
             if texts.isEmpty && !shapes.contains(where: { $0.picture != nil && $0.frame.width < width * 0.98 }) {
                 result.notes.append("Slide \(n + 1) has no text.")
             }

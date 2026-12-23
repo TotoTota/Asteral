@@ -23,6 +23,11 @@ struct Workspace {
         SafetyStore.within(SafetyStore.canonical(url.standardizedFileURL.path), SafetyStore.canonical(root.standardizedFileURL.path))
     }
 
+    /// The same file, whatever links its path goes through.
+    func isSame(_ a: URL, _ b: URL) -> Bool {
+        SafetyStore.canonical(a.standardizedFileURL.path) == SafetyStore.canonical(b.standardizedFileURL.path)
+    }
+
     func relative(_ url: URL) -> String {
         let r = root.standardizedFileURL.path
         let u = url.standardizedFileURL.path

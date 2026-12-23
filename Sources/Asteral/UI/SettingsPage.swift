@@ -18,7 +18,7 @@ struct SettingsPage: View {
 
             Section {
                 Picker("Model", selection: $settings.modelChoice) {
-                    ForEach(ModelChoice.allCases) { m in Text("\(m.spec.displayName) · \(m.spec.variant)").tag(m) }
+                    ForEach(ModelChoice.allCases) { m in Text("\(ModelBrand.of(m.rawValue).title) · \(m.spec.displayName) · \(m.spec.variant)").tag(m) }
                 }
                 .disabled(app.isBusy)
             } header: {
@@ -30,12 +30,13 @@ struct SettingsPage: View {
             Section {
                 Picker("Engine", selection: $settings.engineChoice) {
                     ForEach(EngineChoice.allCases) { c in
-                        Text(c == .auto ? "Auto (\(c.resolve(for: settings.modelChoice.spec).title))" : c.title).tag(c)
+                        Text(c == .auto ? "Auto (\(app.engineKind(for: c).title))" : c.title).tag(c)
                     }
                 }
                 .disabled(app.isBusy || !settings.modelChoice.spec.splashSupported)
                 Toggle("Keep the model loaded while idle", isOn: $settings.keepWarm)
                 Toggle("Vision input (adds about \(MemoryPlanner.formatGiB(Double(settings.modelChoice.spec.projector.size) + 0.25 * MemoryPlanner.gib)))", isOn: $settings.vision)
+                if let why = app.visionNote { note(why) }
                 Toggle("Start the engine when Asteral opens", isOn: $settings.startOnLaunch)
                 if settings.modelChoice.spec.streamLayers > 0 {
                     Toggle(settings.modelChoice.spec.streamsDenseFFN ? "Move layers to the CPU when the model doesn't fit" : "Stream experts from the SSD when the model doesn't fit", isOn: $settings.streamExperts)
@@ -48,7 +49,7 @@ struct SettingsPage: View {
 
             if settings.modelChoice.spec.splashSupported, app.engineKind == .splash || settings.engineChoice == .splash {
                 Section {
-                    Toggle("Speculative decoding with the DFlash2 draft (0.79 GB, downloaded when first used)", isOn: $settings.draftDecoding)
+                    LabeledContent("DFlash2 draft", value: "\(MemoryPlanner.formatGiB(settings.modelChoice.spec.splash?.draftBytes ?? 0)), always on")
                 } header: {
                     Text("Splash")
                 } footer: {
@@ -58,7 +59,7 @@ struct SettingsPage: View {
 
             if settings.modelChoice.spec.llamaDraft != nil, app.engineKind != .splash {
                 Section {
-                    Toggle("Speculative decoding with the DSpark draft", isOn: $settings.draftDecoding)
+                    Toggle("Speculative decoding with the \(settings.modelChoice.spec.draftLabel)", isOn: $settings.draftDecoding)
                 } header: {
                     Text("Speed")
                 } footer: {
@@ -95,7 +96,7 @@ struct SettingsPage: View {
                         Text(String(format: "%.1f GB", settings.memoryCeilingGB)).monospacedDigit().frame(width: 60, alignment: .trailing)
                     }
                 }
-                MemoryBar(plan: app.plan).padding(.vertical, 4)
+                MemoryBar(plan: app.plan, ceilingBytes: settings.memoryCeilingGB * MemoryPlanner.gib).padding(.vertical, 4)
             } header: {
                 Text("Memory")
             } footer: {
@@ -274,7 +275,10 @@ struct SettingsPage: View {
     /// The ceiling, and the GPU limit macOS sets: plans use the lower of the two.
     private var splashExplanation: String {
         let where_ = SplashEngine.binary().map { "Installed: \($0.path)." }
-            ?? "Not installed. Asteral builds Splash \(SplashEngine.version) from source the first time you start it with this on (it needs Xcode 26.3+ and Python 3.12-3.14), or uses a Splash installed with Homebrew."
+            ?? "Not installed. Asteral downloads the official Splash \(SplashEngine.version) release (126 MB, checked by SHA-256) the first time you start it with this on. A Splash installed with Homebrew isn't used."
+        if settings.modelChoice == .glimmer {
+            return "Splash (incoai/splash, Apache-2.0) runs Muse Glimmer 1.5 with its own Metal kernels, about 1.7 times as fast as llama.cpp on the same Mac. The whole model stays in GPU memory with an 8-bit KV cache (6.6 KB per token) and Meta's INT4 DFlash2 draft. It loads a copy of the model whose token embedding is Q8_0, made on this Mac the first time (11.4 GB). Reading images on Splash needs a raised GPU limit on a 24 GB Mac; without it, Splash and Auto start for text only, and llama.cpp can read images. " + where_ + " Takes effect when the engine next starts."
+        }
         return "Splash (incoai/splash, Apache-2.0) runs Qwen4-35B-A3B with its own Metal kernels. It keeps attention and the shared weights in memory, streams the routed experts and the n-gram table from the SSD through what your memory ceiling leaves, stores the KV cache in 4-bit nvfp4 (6.4 KB per token) and drafts with DFlash2. It uses the same model files as llama.cpp. " + where_ + " Takes effect when the engine next starts."
     }
 
@@ -282,7 +286,8 @@ struct SettingsPage: View {
         let gpu = Double(app.hardware.gpuBudgetBytes)
         var t = "19 GB fits a 24 GB Mac and leaves about 5 GB for macOS. macOS currently lets the GPU use \(MemoryPlanner.formatGiB(gpu))\(app.hardware.wiredLimitMB > 0 ? " (raised)" : "")."
         if gpu < settings.memoryCeilingGB * MemoryPlanner.gib - 0.05 * MemoryPlanner.gib {
-            t += " That is below this ceiling, so plans use \(MemoryPlanner.formatGiB(gpu)): press Raise GPU limit on the Overview page when a model needs more (it resets on restart)."
+            let splash = app.engineKind == .splash
+            t += " The GPU's share is part of the ceiling, not another one: the model itself gets \(MemoryPlanner.formatGiB(app.budgetBytes))\(splash ? " (Splash must leave 1 GB of the share free)" : ""), and the rest holds what runs in ordinary memory. If memory runs out while the engine runs, Asteral stops it."
         }
         return t
     }
@@ -291,14 +296,14 @@ struct SettingsPage: View {
         let m = settings.modelChoice.spec
         var t: String
         if m.splashSupported {
-            t = "Engine: Auto uses Splash when it is installed and llama.cpp \(Catalog.llama.version) otherwise; Splash or llama.cpp pins one. Choosing Splash builds it the first time if it isn't installed. Switching takes effect when the engine restarts. Now: \(app.engineKind.title)."
+            t = "Engine: Auto uses Splash when it is installed and llama.cpp \(Catalog.llama.version) otherwise; Splash or llama.cpp pins one. Choosing Splash installs it the first time if it isn't there. Switching takes effect when the engine restarts. Now: \(app.engineKind.title)."
         } else {
-            t = "\(m.displayName) runs on llama.cpp \(Catalog.llama.version); only Qwen 4 can also run on Splash."
+            t = "\(m.displayName) runs on llama.cpp \(Catalog.llama.version); only Qwen 4 and Muse Glimmer 1.5 can also run on Splash."
         }
         if m.streamLayers > 0, m.streamsDenseFFN {
             t += " Moving layers to the CPU: when the model doesn't fit under the GPU limit, the feed-forward weights of its first layers stay in the model file and the CPU runs them. A dense model reads all of them for every token, so they must fit in RAM too (counted in the plan); nothing is read from the drive while it answers. Asteral measures how many layers have to move, as few as possible. Off: the engine doesn't start until it fits."
         } else if m.streamLayers > 0 {
-            t += " Streaming experts: when the model doesn't fit under the GPU limit or in the memory free at start, the experts of its first layers stay in the model file and run on the CPU; macOS keeps what it can in RAM and reads the rest from the drive the models folder is on (keep it on the internal SSD for speed). Asteral measures how many layers have to stream, as few as possible. Off: the engine doesn't start until it fits."
+            t += " Streaming experts: when the model doesn't fit under the GPU limit or your memory ceiling, the experts of its first layers stay in the model file and run on the CPU; macOS keeps what it can in RAM and reads the rest from the drive the models folder is on (keep it on the internal SSD for speed). Asteral measures how many layers have to stream, as few as possible. Off: the engine doesn't start until it fits."
         }
         return t
     }

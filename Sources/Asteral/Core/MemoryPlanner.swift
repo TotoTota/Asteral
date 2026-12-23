@@ -34,6 +34,9 @@ struct MemoryPlan {
     var streamedBytes: Double = 0
     /// The draft was left out so the model fits (it runs without speculative decoding).
     var draftDropped = false
+    /// Splash's `--kv-format` for this plan, and what a context token takes in it (nil = the model's usual one).
+    var kvFormat: String? = nil
+    var kvTokenBytes: Double? = nil
     /// The model weights on the GPU (the "weights" slice).
     var weightsBytes: Double { slices.first { $0.id == "weights" }?.bytes ?? 0 }
 
@@ -41,7 +44,7 @@ struct MemoryPlan {
     func withBudget(_ bytes: Double) -> MemoryPlan {
         MemoryPlan(engine: engine, contextTokens: contextTokens, budgetBytes: bytes, slices: slices, ubatch: ubatch,
                    minPerTokenBytes: minPerTokenBytes, hostBytes: hostBytes, mappedBytes: mappedBytes, measured: measured,
-                   streamedLayers: streamedLayers, streamedBytes: streamedBytes, draftDropped: draftDropped)
+                   streamedLayers: streamedLayers, streamedBytes: streamedBytes, draftDropped: draftDropped, kvFormat: kvFormat, kvTokenBytes: kvTokenBytes)
     }
 
     var usedBytes: Double { slices.reduce(0) { $0 + $1.bytes } }
@@ -50,7 +53,7 @@ struct MemoryPlan {
     var fits: Bool { usedBytes <= budgetBytes }
     /// What doesn't grow with the context.
     var fixedBytes: Double { slices.filter { $0.id != "kv" && $0.id != "attn" }.reduce(0) { $0 + $1.bytes } }
-    var kvBytesPerToken: Double { MemoryPlanner.kvBytesPerToken(engine) }
+    var kvBytesPerToken: Double { kvTokenBytes ?? MemoryPlanner.kvBytesPerToken(engine) }
 
     /// Largest context (multiple of 1K tokens) that fits in the budget.
     var maxContext: Int {
@@ -76,10 +79,29 @@ enum MemoryPlanner {
     /// engine bigger than what's available can freeze the screen until macOS restarts.
     static let startHeadroomBytes = 1 * gib
 
+    /// RAM Splash takes beyond its GPU plan: its Python server (0.7 GB at its peak) and the engine's own buffers.
+    /// Measured with Muse Glimmer at 132K: 15.07 GB at the peaks against a 14.58 GB plan with a 31K-token prompt, and
+    /// the KV cache still grows by up to 0.4 GB as the context fills.
+    static let splashHostBytes = 1 * gib
+
     /// While the engine loads, it is stopped at once if available memory falls below this or pressure turns critical.
     static let watchdogFloorBytes = 0.5 * gib
 
+    /// Whether the Mac is running out of memory: macOS says so, or almost nothing is available.
+    static func struggling(pressure: Int, availableBytes: Double) -> Bool {
+        pressure >= 4 || availableBytes < watchdogFloorBytes
+    }
+
+    /// While the engine runs, it is stopped once the Mac has struggled this many half-second readings in a row, so a
+    /// short dip doesn't end an answer.
+    static let runningStrikes = 4
+
     static var totalRAMBytes: Double { Double(ProcessInfo.processInfo.physicalMemory) }
+
+    /// The memory plans count on: the whole Mac, as if every other app were closed (the user's choice, December 2026).
+    /// The ceiling, macOS's 4 GB and its GPU limit still bound a plan; what other apps hold right now doesn't. macOS
+    /// makes room by compressing or swapping them, and the load watchdog stops the engine if that isn't enough.
+    static var plannedAvailableBytes: Double { totalRAMBytes }
 
     /// Why `plan` can't start with the memory macOS reports now, or nil when it can.
     enum FreeMemoryShortfall: Equatable {
@@ -115,23 +137,52 @@ enum MemoryPlanner {
     }
 
     static func kvBytesPerToken(_ engine: EngineKind, model: ModelSpec = Catalog.model) -> Double {
-        if engine == .splash { return SplashEngine.kvBytesPerToken }
+        if engine == .splash { return model.splash?.kvBytesPerToken ?? 0 }
         return model.kvBytesPerToken(bytesPerElement: model.llamaKVBytesPerElement) // q8_0 blocks
     }
 
+    /// How Splash starts within a budget: as set; with a shorter context (Auto context); then the same without image
+    /// input, which alone can keep a model from fitting (Muse Glimmer on a 24 GB Mac). Nil when not even that fits.
+    static func splashStart(context: Int, budgetBytes: Double, vision: Bool, autoContext: Bool,
+                            model: ModelSpec = Catalog.model) -> (plan: MemoryPlan, vision: Bool)? {
+        for v in vision ? [true, false] : [false] {
+            let p = splashPlan(context: context, budgetBytes: budgetBytes, vision: v, model: model)
+            if p.fits { return (p, v) }
+            if autoContext, p.maxContext >= 16_384 {
+                let smaller = splashPlan(context: p.maxContext / 4096 * 4096, budgetBytes: budgetBytes, vision: v, model: model)
+                if smaller.fits { return (smaller, v) }
+            }
+        }
+        return nil
+    }
+
     /// Splash plans its own memory: its floors (resident weights, state, KV, draft, vision) must fit the budget, and
-    /// the routed experts and n-gram table stream from the SSD through whatever the budget leaves.
+    /// a MoE model's routed experts and n-gram table stream from the SSD through whatever the budget leaves.
+    /// The model's usual KV format is used where it fits, else its smaller one.
     static func splashPlan(context: Int, budgetBytes: Double, vision: Bool, model: ModelSpec = Catalog.model) -> MemoryPlan {
+        let usual = splashPlan(context: context, budgetBytes: budgetBytes, vision: vision, model: model, smallKV: false)
+        guard !usual.fits, model.splash?.smallKV != nil else { return usual }
+        return splashPlan(context: context, budgetBytes: budgetBytes, vision: vision, model: model, smallKV: true)
+    }
+
+    private static func splashPlan(context: Int, budgetBytes: Double, vision: Bool, model: ModelSpec, smallKV: Bool) -> MemoryPlan {
+        guard let splash = model.splash else {
+            return MemoryPlan(engine: .splash, contextTokens: context, budgetBytes: 0, slices: [])
+        }
+        let kv = smallKV ? splash.smallKV ?? (splash.kvFormat, splash.kvBytesPerToken) : (splash.kvFormat, splash.kvBytesPerToken)
         var slices: [MemoryPlan.Slice] = [
-            .init(id: "weights", label: "Weights in memory (the rest streams from the SSD)", bytes: SplashEngine.residentFloorBytes),
-            .init(id: "state", label: "State + arenas", bytes: SplashEngine.stateBytes),
+            .init(id: "weights", label: splash.streams ? "Weights in memory (the rest streams from the SSD)" : "Weights", bytes: splash.residentFloorBytes),
+            .init(id: "state", label: "State + arenas", bytes: splash.stateBytes),
+            .init(id: "draft", label: "DFlash2 draft", bytes: splash.draftBytes),
         ]
-        if Catalog.draftEnabled { slices.append(.init(id: "draft", label: "DFlash2 draft", bytes: SplashEngine.draftBytes)) }
-        if vision { slices.append(.init(id: "vision", label: "Vision", bytes: Double(model.projector.size) + 0.25 * gib)) }
-        slices.append(.init(id: "kv", label: "KV cache (nvfp4)", bytes: Double(context) * SplashEngine.kvBytesPerToken))
-        var p = MemoryPlan(engine: .splash, contextTokens: context, budgetBytes: budgetBytes, slices: slices)
+        if vision { slices.append(.init(id: "vision", label: "Vision", bytes: Double(model.projector.size) + splash.visionScratchBytes)) }
+        slices.append(.init(id: "kv", label: kv.0 == "int8" ? "KV cache (8-bit)" : "KV cache (4-bit)", bytes: Double(context) * kv.1))
+        var p = MemoryPlan(engine: .splash, contextTokens: context, budgetBytes: budgetBytes, slices: slices, hostBytes: splashHostBytes)
+        p.kvFormat = kv.0
+        p.kvTokenBytes = kv.1
+        guard splash.streams else { return p }
         let total = Double(model.target.size) + model.llamaFiles.reduce(0) { $0 + Double($1.file.size) }
-        p.streamedBytes = max(0, total - max(SplashEngine.residentFloorBytes, budgetBytes - p.usedBytes + SplashEngine.residentFloorBytes))
+        p.streamedBytes = max(0, total - max(splash.residentFloorBytes, budgetBytes - p.usedBytes + splash.residentFloorBytes))
         return p
     }
 
@@ -179,7 +230,8 @@ enum MemoryPlanner {
 
     /// The wired limit (MB) that would make `plan` fit with a small margin.
     static func wiredLimitNeeded(_ plan: MemoryPlan) -> Int {
-        Int(((plan.usedBytes + 0.4 * gib) / 1_048_576 / 256).rounded(.up)) * 256
+        // Splash also keeps its own margin (1 GiB) below the limit.
+        Int(((plan.usedBytes + (plan.engine == .splash ? 1.4 : 0.4) * gib) / 1_048_576 / 256).rounded(.up)) * 256
     }
 
     static func formatTokens(_ tokens: Int) -> String {

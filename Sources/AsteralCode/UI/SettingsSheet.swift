@@ -12,8 +12,8 @@ struct CodeSettingsSheet: View {
     /// Snapshots open a given page.
     static var initialTab = "General"
 
-    private let tabs = [("General", "gearshape"), ("Agent", "person.crop.circle.badge.checkmark"), ("Editor", "doc.text"),
-                        ("MCP servers", "point.3.connected.trianglepath.dotted"), ("Safety", "lock.shield"), ("Shortcuts", "keyboard")]
+    private let tabs = [("General", "gearshape"), ("Agent", "person.crop.circle.badge.checkmark"), ("Memory", "brain"), ("Editor", "doc.text"),
+                        ("Web", "globe"), ("MCP servers", "point.3.connected.trianglepath.dotted"), ("Safety", "lock.shield"), ("Shortcuts", "keyboard")]
 
     var body: some View {
         HStack(spacing: 0) {
@@ -40,7 +40,9 @@ struct CodeSettingsSheet: View {
             Group {
                 switch tab {
                 case "Agent": AgentSettings()
+                case "Memory": MemorySettings()
                 case "Editor": EditorSettings()
+                case "Web": WebSettings()
                 case "MCP servers": MCPSettings()
                 case "Safety": SafetySettings()
                 case "Shortcuts": ShortcutList()
@@ -85,6 +87,15 @@ private struct GeneralSettings: View {
                     }
                 } header: { Text("This project · \(URL(fileURLWithPath: project).lastPathComponent)") }
             }
+            Section {
+                Toggle("When work is done or stops", isOn: $settings.notifyDone)
+                Toggle("When Nova needs an answer", isOn: $settings.notifyNeedsYou)
+            } header: { Text("Notifications") } footer: { note("Only while you're in another app. They show the chat's name and what happened, nothing you or Nova wrote.") }
+            QuickEntrySection()
+            Section("Sidebar") {
+                Toggle("Duo", isOn: row("duo"))
+                Toggle("Imagine", isOn: row("imagine"))
+            }
             FigmaSection()
             Section {
                 LabeledContent("Folder") { Text(CodePaths.data.path).font(Typo.mono).lineLimit(1).truncationMode(.middle) }
@@ -93,9 +104,25 @@ private struct GeneralSettings: View {
         .formStyle(.grouped).scrollContentBackground(.hidden)
     }
 
+    private func row(_ id: String) -> Binding<Bool> {
+        Binding(get: { !settings.hiddenRows.contains(id) }, set: { on in settings.hiddenRows.removeAll { $0 == id }; if !on { settings.hiddenRows.append(id) } })
+    }
+
     private func projectBinding(_ project: String, _ key: String, _ fallback: String) -> Binding<String> {
         Binding(get: { settings.projectDefaults[project]?[key] ?? fallback },
                 set: { var d = settings.projectDefaults[project] ?? [:]; d[key] = $0; settings.projectDefaults[project] = d })
+    }
+}
+
+private struct QuickEntrySection: View {
+    @EnvironmentObject var settings: CodeSettings
+    @ObservedObject private var quick = QuickEntry.shared
+    var body: some View {
+        Section {
+            Toggle("Ask from any app", isOn: $settings.quickEntry).onChange(of: settings.quickEntry) { _, _ in quick.update() }
+            if settings.quickEntry { LabeledContent("Shortcut") { HotKeyRecorder() } }
+            if let p = quick.problem { Text(p).font(Typo.caption).foregroundStyle(Palette.roseInk) }
+        } header: { Text("Quick entry") } footer: { note("Opens a small box over the app you're in while Asteral Code is running. The microphone there and in the message boxes writes down what you say on this Mac.") }
     }
 }
 
@@ -316,7 +343,7 @@ private struct ShortcutList: View {
         ("⌘N", "New session"), ("⌘O", "Open project"), ("⌘P", "Go to file (@ for symbols)"), ("⇧⌘P", "Command palette"),
         ("⇧⌘F", "Search in project"), ("⇧⌘M", "Problems"), ("⌘K", "Edit selection with AI (in the editor)"),
         ("Tab / Esc", "Accept / dismiss an autocomplete suggestion"), ("⌘S", "Save file"), ("⌘F", "Find in file"),
-        ("⌘.", "Stop the agent"), ("⌥⌘1 – ⌥⌘4", "Files, Changes, Terminal, Preview"), ("⌥⌘0", "Hide the side pane"), ("⌘,", "Settings"),
+        ("⌘.", "Stop the agent"), ("⌥⌘1 – ⌥⌘4", "Files, Changes, Terminal, Preview"), ("⌥⌘5 – ⌥⌘9", "Simulator, Artifacts, Plan, Dashboard, Tasks"), ("⌥⌘0", "Show or hide the side panel"), ("⌘\\", "Close the part in use"), ("⌥⇧Space", "Ask from any app (change it in General)"), ("⌘,", "Settings"),
     ]
     var body: some View {
         Form {

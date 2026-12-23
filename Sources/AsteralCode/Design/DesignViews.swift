@@ -47,7 +47,7 @@ struct DesignRootView: View {
             }
             Group {
                 if let d = app.openDesign, let session = app.designSession {
-                    DesignCanvas(design: d, session: session).id(d.id)
+                    DesignWorkspace(design: d, session: session).id(d.id)
                 } else if let s = app.openSystem {
                     DesignSystemPage(system: s, session: app.designSession).id(s.id)
                 } else {
@@ -220,7 +220,8 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
     /// A design file still streaming in from the model: render its last complete state, at most every 300 ms.
     func stream(tool: String, arguments: String, design: DesignProject) {
         guard loaded, ["write_file", "edit_file"].contains(tool), let (path, done) = LivePreview.partialString("path", in: arguments), done else { return }
-        let file = path.hasPrefix("/") ? URL(fileURLWithPath: path) : design.folder.appendingPathComponent(path)
+        let file = path.hasPrefix("/") ? URL(fileURLWithPath: path) : design.rootFolder.appendingPathComponent(path)
+        guard design.owns(file) else { return }
         let isEntry = file.standardizedFileURL == design.entry.standardizedFileURL
         let isCSS = file.pathExtension.lowercased() == "css"
         guard isEntry || isCSS else { return }
@@ -280,7 +281,16 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor in self.loaded = true; self.updateHistory(); self.annotator.pageDidLoad() }
+        // The page says "ready" while it's still loading, when scripts are held back: its state goes in now.
+        Task { @MainActor in self.loaded = true; self.applyState(); self.updateHistory(); self.annotator.pageDidLoad() }
+    }
+
+    /// Mode, zoom, pins and live values, after every load.
+    private func applyState() {
+        setMode(mode)
+        if let frameZoom { js("window.__asteralCanvas && __asteralCanvas.setZoom(\(frameZoom))") }
+        showPins(pins)
+        for (k, v) in liveVars { setVar(k, v) }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -291,13 +301,9 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
         }
         switch body["type"] as? String {
         case "ready":
-            // Re-apply state after every reload.
-            setMode(mode)
-            if frameZoom != nil { js("__asteralCanvas.setZoom(\(frameZoom!))") }
-            showPins(pins)
-            for (k, v) in liveVars { setVar(k, v) }
+            applyState()
             onEditMessage?(body)
-        case "pick", "deselect", "editing":
+        case "pick", "deselect", "editing", "layers", "moved":
             onEditMessage?(body)
         case "select":
             let z = webView.pageZoom
@@ -315,9 +321,16 @@ final class CanvasModel: NSObject, ObservableObject, WKScriptMessageHandler, WKN
 struct DesignCanvas: View {
     let design: DesignProject
     @ObservedObject var session: AgentSession
+    /// The whole design and its board; `design` is this frame's page.
+    let base: DesignProject
+    let board: DesignBoard
+    let frame: BoardFrame
     @EnvironmentObject var app: CodeApp
     @EnvironmentObject var engine: EngineConnection
     @StateObject private var canvas = CanvasModel()
+    @State private var bodyWidth: CGFloat = 0
+    @State private var check: FrameCheck?
+    @State private var showIssues = false
     @State private var width: CGFloat? = nil
     /// The canvas zoom: nil fits frames to the width (scrolling pages: actual size).
     @State private var zoom: Double? = nil
@@ -375,6 +388,8 @@ struct DesignCanvas: View {
     static var initialWidth: CGFloat?
 
     private var isFrames: Bool { !design.kind.isScrollingPage }
+    /// Layers and properties get their own column when the canvas keeps enough room beside it.
+    private var docked: Bool { bodyWidth >= 720 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -383,10 +398,10 @@ struct DesignCanvas: View {
                 Banner(text: "Vision is off in Asteral, so Nova checks layout by inspection only. Turn on Vision input in Asteral's settings for screenshot reviews.", dismiss: nil)
                     .padding(.horizontal, 10).padding(.top, 8)
             }
-            pageBar
+            HStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
                 stage
-                if mode == .edit, let pick = editor.pick {
+                if mode == .edit, !docked, let pick = editor.pick {
                     // The inspector sits on the side away from the element, so it never covers it.
                     EditInspector(editor: editor, pick: pick)
                         .frame(maxHeight: max(200, stageSize.height - 24), alignment: .top)
@@ -405,11 +420,20 @@ struct DesignCanvas: View {
             .animation(.easeOut(duration: 0.12), value: editor.pick == nil)
             .overlay(alignment: .bottom) {
                 VStack(spacing: 8) {
-                    if (mode == .edit && editor.pick == nil) || (mode == .comment && panel != .comments && draft == nil) { modeHint }
+                    if (mode == .edit && editor.pick == nil && !docked) || (mode == .comment && panel != .comments && draft == nil) { modeHint }
                     if let note = exportNote { toast(note) }
+                    CanvasTools(mode: $mode, annotator: canvas.annotator, comments: comments.filter { $0.status == .open }.count) { m in
+                        mode = m
+                        if m == .comment { panel = .comments } else if panel == .comments || m == .edit { panel = nil }
+                    }
                 }
                 .padding(.bottom, 14)
             }
+            if mode == .edit, docked {
+                EditColumn(editor: editor) { wholePage }.transition(.move(edge: .trailing))
+            }
+            }
+            .clipped()
             if !canvas.errors.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(Palette.roseInk)
@@ -422,6 +446,10 @@ struct DesignCanvas: View {
                 .padding(.horizontal, 14).frame(height: 32).background(Palette.rose.opacity(0.35))
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bodyWidth = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: .asteralBoardChanged)) { n in
+            if n.object as? String == design.id.uuidString { check = FrameCheck.load(design.folder) }
+        }
         .onChange(of: mode) { _, m in canvas.setMode(m); if m != .edit { editor.pick = nil }; if m != .view { canvas.annotator.stop() } }
         .onChange(of: editor.pick) { _, p in if p != nil { panel = nil } }
         .onChange(of: panel) { _, p in if p != nil, editor.pick != nil { editor.deselect() } }
@@ -430,7 +458,8 @@ struct DesignCanvas: View {
                                  redo: { restoreVersion(forward: true) }))
         .onAppear {
             if let p = Self.initialPanel { panel = p }
-            if let w = Self.initialWidth { width = w }
+            if let w = Self.initialWidth { width = w } else if let w = design.frameWidth { width = CGFloat(w) }
+            check = FrameCheck.load(design.folder)
             mode = Self.initialMode
             canvas.setMode(mode)
             if let initial = Self.initialDraft { draft = initial.0; draftRect = initial.1 }
@@ -464,8 +493,9 @@ struct DesignCanvas: View {
             if !tweaksDirty { tweaks = DesignEditing.loadTweaks(design); canvas.liveVars = [:] }
             // Each successful write or edit updates the canvas in place, right away.
             reload?.cancel()
-            if let file = session.lastWrite, file.lastPathComponent == "edits.css", file.path.hasPrefix(design.folder.path) { editor.reload() }
-            else if let file = session.lastWrite, file.path.hasPrefix(design.folder.path) { canvas.apply(file, design: design) }
+            if let file = session.lastWrite, file.lastPathComponent == "edits.css", design.owns(file) { editor.reload() }
+            else if let file = session.lastWrite, design.owns(file) { canvas.apply(file, design: design) }
+            else if session.running, let file = session.lastWrite, file.path.hasPrefix(design.rootFolder.path) { return } // another frame's file
             else { reload = Task { try? await Task.sleep(nanoseconds: 250_000_000); if !Task.isCancelled { canvas.load(design) } } }
         }
         .sheet(isPresented: $showHandoff) { HandoffSheet(design: design) }
@@ -501,7 +531,7 @@ struct DesignCanvas: View {
     private var modeHint: some View {
         HStack(spacing: 6) {
             Image(systemName: mode == .comment ? "text.bubble" : "slider.horizontal.below.square.and.square.filled")
-            Text(mode == .comment ? "Click an element to comment on it" : "Click an element to style it · double-click text to edit it")
+            Text(mode == .comment ? "Click an element to comment on it" : "Click something to change it · drag to move · double-click text to edit it")
             Button { mode = .view } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
                 .buttonStyle(.plain).help("Done")
         }
@@ -525,9 +555,8 @@ struct DesignCanvas: View {
 
     // MARK: Toolbar
 
-    /// The canvas half of the workspace's one top bar (the title sits over the chat): Tweaks and the Comment and
-    /// Edit tools on the left; zoom, Present, Share and Export (the one dark button) on the right. Three levels so it
-    /// always fits: labelled, icons, and a minimal row whose "⋯" menu holds the rest.
+    /// The canvas half of the workspace's one top bar (the title sits over the chat): the board and the frame on the
+    /// left; zoom, Present, Share and Export (the one dark button) on the right. Three levels so it always fits: labelled, icons, and a minimal row whose "⋯" menu holds the rest.
     private var toolbar: some View {
         ViewThatFits(in: .horizontal) {
             toolbarRow(0)
@@ -543,22 +572,7 @@ struct DesignCanvas: View {
     private func toolbarRow(_ level: Int) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 8) {
-                TweaksSwitch(on: Binding(get: { panel == .tweaks }, set: { panel = $0 ? .tweaks : nil }))
-                ToolbarDivider()
-                ModePill(title: "Comment", symbol: "text.bubble", on: mode == .comment,
-                         badge: comments.filter { $0.status == .open }.count, showTitle: level == 0) {
-                    if mode == .comment { mode = .view; if panel == .comments { panel = nil } } else { mode = .comment; panel = .comments }
-                }
-                .help("Comment: click an element to pin feedback for Nova")
-                ModePill(title: "Edit", symbol: "slider.horizontal.below.square.and.square.filled", on: mode == .edit, badge: 0, showTitle: level == 0) {
-                    mode = mode == .edit ? .view : .edit
-                    if mode == .edit, panel == .comments { panel = nil }
-                }
-                .help("Edit: click an element to change its color, type, spacing or position; double-click text to edit it")
-                DrawPill(annotator: canvas.annotator, showTitle: level == 0) {
-                    if !canvas.annotator.active { mode = .view; if panel == .comments { panel = nil } }
-                    canvas.annotator.toggle()
-                }
+                navigation(level)
             }
             .fixedSize()
             Spacer(minLength: 8)
@@ -622,6 +636,7 @@ struct DesignCanvas: View {
         editor.reload()
         canvas.load(design)
         refreshTokens()
+        NotificationCenter.default.post(name: .asteralBoardChanged, object: design.id.uuidString)
         session.attachContext("(Note: the user restored the design's files: \(note). Read the files again before editing them.)")
         showNote(note)
     }
@@ -676,6 +691,7 @@ struct DesignCanvas: View {
             Button(panel == .comments ? "Hide comments" : "Show comments" + (comments.isEmpty ? "" : " (\(comments.count))")) {
                 panel = panel == .comments ? nil : .comments
             }
+            Button("Tweaks") { panel = nil; editor.deselect(); mode = .edit; if !docked { panel = .tweaks } }
             if system?.structuredTokens != nil {
                 Button(panel == .tokens ? "Hide design tokens" : "Design tokens" + (tokenIssues.isEmpty ? "" : " (\(tokenIssues.count) to fix)")) {
                     panel = panel == .tokens ? nil : .tokens
@@ -686,8 +702,8 @@ struct DesignCanvas: View {
             Button("Open in browser") { NSWorkspace.shared.open(design.entry) }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([design.entry]) }
             Divider()
-            Button("Duplicate") { app.duplicate(design: design, open: true) }
-            Button("Duplicate as template") { app.saveAsTemplate(design) }
+            Button("Duplicate") { app.duplicate(design: base, open: true) }
+            Button("Duplicate as template") { app.saveAsTemplate(base) }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.ink2)
                 .frame(width: 28, height: 28).contentShape(Rectangle())
@@ -741,34 +757,51 @@ struct DesignCanvas: View {
         NSSharingServicePicker(items: [url]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
     }
 
-    // MARK: Page bar
+    // MARK: Where you are
 
-    /// A thin bar over the canvas: history for prototypes that link between pages, the page shown, and its size.
-    private var pageBar: some View {
-        HStack(spacing: 2) {
+    /// Back to the board, the frame's name (a menu of the others), history for prototypes with several pages, and what
+    /// the quiet check found.
+    @ViewBuilder private func navigation(_ level: Int) -> some View {
+        Button { app.show(frame: nil) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "square.grid.2x2").font(.system(size: 11, weight: .medium))
+                if level == 0 { Text("Board").font(Typo.label) }
+            }
+            .foregroundStyle(Palette.ink).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("All frames of this design, and more options")
+        if board.frames.count > 1 {
+            Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.ink3)
+            Menu {
+                ForEach(board.frames) { f in Toggle(f.name, isOn: Binding(get: { f.id == frame.id }, set: { _ in app.show(frame: f.id) })) }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(frame.name).font(Typo.label).foregroundStyle(Palette.ink).lineLimit(1).truncationMode(.tail).frame(maxWidth: level == 2 ? 90 : 190)
+                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(Palette.ink3)
+                }
+                .frame(height: 28).contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        }
+        if frame.option == true, board.choosing {
+            Button("Pick this one") { app.pick(frame, of: base) }.buttonStyle(PrimaryButtonStyle(height: 26)).disabled(session.running || engine.state != .ready)
+        }
+        if canvas.canGoBack || canvas.canGoForward {
             navButton("chevron.left", enabled: canvas.canGoBack, help: "Back") { canvas.goBack() }
             navButton("chevron.right", enabled: canvas.canGoForward, help: "Forward") { canvas.goForward() }
-            navButton("arrow.clockwise", enabled: true, help: "Reload") {
-                if canvas.pageName == design.entry.lastPathComponent { canvas.load(design) } else { canvas.webView.reload() }
-            }
-            HStack(spacing: 5) {
-                Image(systemName: "doc.text").font(.system(size: 10))
-                Text(canvas.pageName).font(Typo.caption.weight(.medium)).lineLimit(1)
-            }
-            .foregroundStyle(Palette.ink2)
-            .padding(.horizontal, 10).frame(height: 22)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.surface))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.hairline))
-            .padding(.leading, 6)
-            if canvas.updating {
-                ProgressView().controlSize(.mini).padding(.leading, 8)
-                Text("Nova is updating…").font(Typo.caption).foregroundStyle(Palette.ink3)
-            }
-            Spacer(minLength: 8)
-            Text(sizeCaption).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
+            Text(canvas.pageName).font(Typo.caption).foregroundStyle(Palette.ink2).lineLimit(1)
         }
-        .padding(.horizontal, 10).frame(height: 34)
-        .background(Palette.sidebar)
+        if let check, !check.issues.isEmpty, !session.running {
+            IssueBadge(count: check.issues.count) { showIssues.toggle() }
+                .popover(isPresented: $showIssues, arrowEdge: .bottom) {
+                    IssueList(issues: check.issues, busy: session.running || engine.state != .ready) {
+                        showIssues = false
+                        session.send("Fix these layout problems:\n" + check.issues.map { "- \($0)" }.joined(separator: "\n"))
+                    }
+                }
+        }
+        if canvas.updating { ProgressView().controlSize(.mini).help("Nova is updating…") }
+        else if level == 0 { Text(sizeCaption).font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1) }
     }
 
     private var sizeCaption: String {
@@ -979,6 +1012,41 @@ struct DesignCanvas: View {
         VStack(alignment: .leading, spacing: 0) {
             cardHeader("Tweaks", close: { tweakRequest = ""; panel = nil }) {}
             Divider().overlay(Palette.hairline)
+            askTweaks
+        }
+        .frame(width: 300)
+        .floatingCard()
+    }
+
+    /// Properties with nothing selected: the sliders for the whole page.
+    @ViewBuilder private var wholePage: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Properties").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Text("Whole page · click something to edit it").font(Typo.caption).foregroundStyle(Palette.ink3).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            Divider().overlay(Palette.hairline)
+            if tweaks.isEmpty { askTweaks } else {
+                ScrollView { tweakControls }
+                if tweaksDirty {
+                    Divider().overlay(Palette.hairline)
+                    HStack { tweakActions; Spacer() }.padding(.horizontal, 12).frame(height: 44)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var tweakActions: some View {
+        Button("Revert") { tweaks = DesignEditing.loadTweaks(design); tweaksDirty = false; canvas.liveVars = [:]; canvas.load(design) }
+            .buttonStyle(PlainLinkStyle())
+        Button("Save") { saveTweaks() }.buttonStyle(PrimaryButtonStyle(height: 22))
+    }
+
+    private var askTweaks: some View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("This design has no tweakable controls yet").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1000,9 +1068,6 @@ struct DesignCanvas: View {
                 }
             }
             .padding(14)
-        }
-        .frame(width: 300)
-        .floatingCard()
     }
 
     private func requestTweakIdeas() {
@@ -1025,14 +1090,16 @@ struct DesignCanvas: View {
     private var tweaksCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             cardHeader("Tweaks", close: { panel = nil }) {
-                if tweaksDirty {
-                    Button("Revert") { tweaks = DesignEditing.loadTweaks(design); tweaksDirty = false; canvas.liveVars = [:]; canvas.load(design) }
-                        .buttonStyle(PlainLinkStyle())
-                    Button("Save") { saveTweaks() }.buttonStyle(PrimaryButtonStyle(height: 22))
-                }
+                if tweaksDirty { tweakActions }
             }
             Divider().overlay(Palette.hairline)
-            fitScroll {
+            fitScroll { tweakControls }
+        }
+        .frame(width: 290)
+        .floatingCard()
+    }
+
+    private var tweakControls: some View {
                 VStack(alignment: .leading, spacing: 18) {
                     if design.kind.isScrollingPage {
                         tweakSection("Device preview") {
@@ -1066,10 +1133,6 @@ struct DesignCanvas: View {
                     }
                 }
                 .padding(14)
-            }
-        }
-        .frame(width: 290)
-        .floatingCard()
     }
 
     private func tweakSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -1214,51 +1277,39 @@ struct DesignCanvas: View {
     }
 }
 
-/// "Tweaks" with a switch: shows or hides the floating tweaks card.
-private struct TweaksSwitch: View {
-    @Binding var on: Bool
-    var body: some View {
-        HStack(spacing: 7) {
-            Text("Tweaks").font(Typo.label).foregroundStyle(Palette.ink)
-            Toggle("", isOn: $on).toggleStyle(.switch).controlSize(.mini).labelsHidden().tint(Palette.lilacStrong)
-        }
-        .padding(.leading, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { on.toggle() }
-        .help("Tweaks: live sliders and options for this design")
-    }
-}
+/// The one tool bar, at the bottom of the canvas: try the design, select and edit, comment, or draw on it.
+private struct CanvasTools: View {
+    @Binding var mode: CanvasModel.Mode
+    @ObservedObject var annotator: PageAnnotator
+    let comments: Int
+    let pick: (CanvasModel.Mode) -> Void
 
-/// A canvas tool as a labelled pill; the active one is filled with the accent.
-private struct ModePill: View {
-    let title: String
-    let symbol: String
-    let on: Bool
-    let badge: Int
-    let showTitle: Bool
-    let action: () -> Void
-    @State private var hover = false
     var body: some View {
+        if !annotator.active {
+            HStack(spacing: 2) {
+                tool("Try", "cursorarrow.click.2", on: mode == .view, help: "Use the design as it is: click, type, scroll") { pick(.view) }
+                tool("Select", "cursorarrow", on: mode == .edit, help: "Click something to change it: drag, resize, layers, properties; double-click edits text") { pick(.edit) }
+                tool("Comment", "text.bubble", on: mode == .comment, badge: comments, help: "Click something to leave a comment for Nova") { pick(.comment) }
+                tool("Draw", "pencil.and.scribble", on: false, badge: annotator.marks, help: "Pin, sketch, box or note on the design, then send the picture to Nova") { pick(.view); annotator.toggle() }
+            }
+            .padding(4)
+            .background(Capsule().fill(Palette.surface)).overlay(Capsule().strokeBorder(Palette.hairline))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        }
+    }
+
+    private func tool(_ title: String, _ symbol: String, on: Bool, badge: Int = 0, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
-                if showTitle { Text(title).font(Typo.label) }
-                if badge > 0 {
-                    Text("\(badge)").font(.system(size: 10, weight: .semibold)).monospacedDigit()
-                        .padding(.horizontal, 5).frame(minWidth: 16, minHeight: 15)
-                        .background(Capsule().fill(on ? Palette.surface.opacity(0.7) : Palette.lilac))
-                        .foregroundStyle(Palette.onPastel)
-                }
+                Text(title).font(Typo.label)
+                if badge > 0 { Text("\(badge)").font(.system(size: 10, weight: .semibold)).monospacedDigit().padding(.horizontal, 5).frame(minWidth: 16, minHeight: 15).background(Capsule().fill(on ? Palette.surface.opacity(0.7) : Palette.lilac)).foregroundStyle(Palette.onPastel) }
             }
             .foregroundStyle(on ? Palette.onPastel : Palette.ink)
-            .padding(.horizontal, showTitle ? 11 : 9).frame(height: 28)
-            .background(Capsule().fill(on ? Palette.lilac : hover ? Palette.sidebar : Palette.surface))
-            .overlay(Capsule().strokeBorder(on ? Palette.lilacStrong.opacity(0.5) : Palette.hairline))
-            .contentShape(Capsule())
+            .padding(.horizontal, 11).frame(height: 28)
+            .background(Capsule().fill(on ? Palette.lilac : .clear)).contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .accessibilityLabel(title).accessibilityAddTraits(on ? .isSelected : [])
+        .buttonStyle(.plain).help(help).accessibilityLabel(title).accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
@@ -1548,17 +1599,6 @@ struct PaneResizeHandle: View {
 
 extension Comparable {
     func clamped(to range: ClosedRange<Self>) -> Self { min(max(self, range.lowerBound), range.upperBound) }
-}
-
-/// The canvas toolbar's Draw toggle (follows the annotator, so it lights up while drawing).
-private struct DrawPill: View {
-    @ObservedObject var annotator: PageAnnotator
-    let showTitle: Bool
-    let action: () -> Void
-    var body: some View {
-        ModePill(title: "Draw", symbol: "pencil.and.scribble", on: annotator.active, badge: annotator.marks, showTitle: showTitle, action: action)
-            .help("Draw: pin, sketch, box or note on the design, then send the picture to Nova")
-    }
 }
 
 /// The drawing tools, floating at the bottom of the canvas while Draw is on.

@@ -68,6 +68,8 @@ struct TranscriptItem: Codable, Identifiable, Equatable {
     var safety: ChangeReport?
     /// Pinned-requirements cards: the list as it was then.
     var pins: [Requirement]?
+    /// Files and artifacts this step made ("file:<path>", "artifact:<id>"), shown as cards (UI/MadeFiles.swift).
+    var made: [String]?
 }
 
 struct TodoItem: Codable, Equatable, Identifiable {
@@ -122,6 +124,10 @@ struct SessionRecord: Codable, Identifiable {
     var updated = Date()
     var mode: AgentMode = .ask
     var effort: String = "medium"
+    /// Asteral's id of the model that last answered here.
+    var model: String?
+    /// Pages web searches found in this chat (Nova may open them without asking).
+    var webResults: [String]?
     var messages: [APIMessage] = []
     var items: [TranscriptItem] = []
     var todos: [TodoItem] = []
@@ -144,6 +150,12 @@ struct SessionRecord: Codable, Identifiable {
     var duo: DuoOptions?
     /// Old pinned requirements (feature removed; kept so saved sessions decode) (see Requirement).
     var pinned: [Requirement] = []
+    /// Code sessions with their own copy of the project (`project` stays the folder it belongs to).
+    var worktree: Worktree?
+    /// The folder the session works in.
+    var workFolder: String { worktree?.path ?? project }
+    /// The user named this chat, so it keeps that name.
+    var named: Bool?
 
     init(id: UUID = UUID(), title: String = "New session", project: String) {
         self.id = id; self.title = title; self.project = project
@@ -158,6 +170,8 @@ struct SessionRecord: Codable, Identifiable {
         updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? Date()
         mode = try c.decodeIfPresent(AgentMode.self, forKey: .mode) ?? .ask
         effort = try c.decodeIfPresent(String.self, forKey: .effort) ?? "medium"
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        webResults = try c.decodeIfPresent([String].self, forKey: .webResults)
         messages = try c.decodeIfPresent([APIMessage].self, forKey: .messages) ?? []
         items = try c.decodeIfPresent([TranscriptItem].self, forKey: .items) ?? []
         todos = try c.decodeIfPresent([TodoItem].self, forKey: .todos) ?? []
@@ -171,6 +185,8 @@ struct SessionRecord: Codable, Identifiable {
         cowork = try c.decodeIfPresent(CoworkOptions.self, forKey: .cowork)
         duo = try c.decodeIfPresent(DuoOptions.self, forKey: .duo)
         pinned = try c.decodeIfPresent([Requirement].self, forKey: .pinned) ?? []
+        worktree = try c.decodeIfPresent(Worktree.self, forKey: .worktree)
+        named = try c.decodeIfPresent(Bool.self, forKey: .named)
     }
 }
 

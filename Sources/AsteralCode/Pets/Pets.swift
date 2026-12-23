@@ -32,8 +32,10 @@ enum PetState: String, CaseIterable, Codable, Identifiable {
 
     var duoMood: DuoMood {
         switch self {
-        case .idle, .error: return .idle
-        case .thinking, .working: return .working
+        case .idle: return .idle
+        case .thinking: return .thinking
+        case .working: return .working
+        case .error: return .error
         case .waiting: return .waiting
         case .sleeping: return .sleeping
         }

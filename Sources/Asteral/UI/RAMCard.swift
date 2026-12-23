@@ -2,7 +2,7 @@ import AsteralBrand
 import SwiftUI
 
 /// This Mac's memory, live: what's locked (macOS and GPU memory), what apps hold, what's compressed, cached and
-/// free, and whether the engine's plan fits in what's free now (the same check that blocks a start).
+/// free, and whether the engine's plan fits in what's free now (advice only: a start counts on other apps being closed).
 struct RAMCard: View {
     @EnvironmentObject var app: AppState
     /// Hovering Apps (in the bar or the legend) shows which apps use the most; clicking keeps the list open.
@@ -131,7 +131,7 @@ struct RAMCard: View {
                         case .exceedsMac:
                             return "Too large for this Mac: macOS needs at least \(MemoryPlanner.formatGiB(MemoryPlanner.systemReserveBytes)). Lower the context."
                         case .notAvailableNow:
-                            return "Close apps to free \(MemoryPlanner.formatGiB(need - r.available)) more, or lower the context."
+                            return "It can start, but the Mac may slow down: closing apps to free \(MemoryPlanner.formatGiB(need - r.available)) more avoids that."
                         }
                     }()
                     Text("To start: \(MemoryPlanner.formatTokens(plan.contextTokens)) needs \(MemoryPlanner.formatGiB(plan.engineBytes)) + \(MemoryPlanner.formatGiB(MemoryPlanner.startHeadroomBytes)) headroom = \(MemoryPlanner.formatGiB(need)) of the \(MemoryPlanner.formatGiB(r.available)) available; macOS keeps \(MemoryPlanner.formatGiB(left)) of \(MemoryPlanner.formatGiB(r.total)).\(mapped) " + verdict)

@@ -3,64 +3,9 @@ import AsteralBrand
 import SwiftTerm
 import SwiftUI
 
-struct SidePane: View {
-    let tab: SidePaneTab
-    @EnvironmentObject var app: CodeApp
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 2) {
-                ForEach(SidePaneTab.allCases) { t in
-                    Button { app.sidePane = t } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: t.symbol)
-                            if tab == t { Text(t.title).lineLimit(1) }
-                            if t == .problems, !app.problems.isEmpty {
-                                Text("\(app.problems.count)").font(Typo.caption.weight(.semibold)).padding(.horizontal, 5)
-                                    .background(Capsule().fill(Palette.rose)).foregroundStyle(Palette.roseInk)
-                            }
-                            if t == .changes, let n = app.current?.changes.count, n > 0 {
-                                Text("\(n)").font(Typo.caption.weight(.semibold)).padding(.horizontal, 5)
-                                    .background(Capsule().fill(Palette.butter)).foregroundStyle(Palette.onPastel)
-                            }
-                        }
-                        .font(Typo.label)
-                        .foregroundStyle(tab == t ? Palette.ink : Palette.ink2)
-                        .padding(.horizontal, tab == t ? 10 : 7).frame(height: 28)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(tab == t ? Palette.selection : .clear))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(t.title)
-                }
-                Spacer(minLength: 4)
-                Button { app.sidePane = nil } label: { Image(systemName: "sidebar.right") }
-                    .buttonStyle(.plain).foregroundStyle(Palette.ink2).help("Hide side pane")
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 52)
-            .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-            .contentShape(Rectangle())
-            .gesture(WindowDragGesture())
-
-            if let session = app.current {
-                switch tab {
-                case .files: FilesTab(session: session)
-                case .search: SearchTab(session: session)
-                case .changes: ChangesTab(session: session)
-                case .problems: ProblemsTab(session: session)
-                case .preview: PreviewTab(session: session, model: app.preview)
-                case .simulator: SimulatorTab(session: session, model: app.simulator)
-                case .terminal: TerminalTab(project: session.workspace.root)
-                }
-            }
-        }
-    }
-}
-
 // MARK: Files
 
-private struct FilesTab: View {
+struct FilesTab: View {
     @ObservedObject var session: AgentSession
     @EnvironmentObject var app: CodeApp
     @EnvironmentObject var settings: CodeSettings
@@ -90,7 +35,9 @@ private struct FilesTab: View {
             if let url = app.activeFile {
                 VStack(spacing: 0) {
                     tabs
-                    if let doc = document(url) {
+                    if DocumentViewer.binaryTypes.contains(url.pathExtension.lowercased()) {
+                        DocumentViewer(url: url, editable: !session.running) { s in session.pointed = Pointed(thing: .file(url), name: url.lastPathComponent, selection: s) }.id(url)
+                    } else if let doc = document(url) {
                         EditorArea(document: doc, fontSize: settings.editorFontSize)
                     }
                 }
@@ -313,7 +260,7 @@ private struct FileTree: View {
 
 // MARK: Changes
 
-private struct ChangesTab: View {
+struct ChangesTab: View {
     @ObservedObject var session: AgentSession
     @EnvironmentObject var app: CodeApp
     @State private var expanded: Set<String> = []
@@ -355,6 +302,7 @@ private struct ChangesTab: View {
                     .padding(14)
                 }
             }
+            GitBar(session: session)
         }
         .confirmationDialog(confirmRevert == "*" ? "Undo every change from this session?" : "Undo all changes to this file?",
                             isPresented: Binding(get: { confirmRevert != nil }, set: { if !$0 { confirmRevert = nil } })) {
@@ -494,69 +442,30 @@ private struct HunkView: View {
 
 // MARK: Terminal
 
-private struct TerminalTab: View {
-    let project: URL
-    @EnvironmentObject var app: CodeApp
-    @State private var generation = 0
-    @State private var selection: Int = 0 // 0 = shell, otherwise a job id
+/// The project's shell. It keeps running while its pane is closed or moved; background jobs are in Tasks.
+struct TerminalTab: View {
+    @ObservedObject var session: AgentSession
+
+    private var root: URL { session.workspace.root }
 
     var body: some View {
-        if let session = app.current { content(jobs: session.jobs) }
-    }
-
-    private func content(jobs: JobManager) -> some View {
-        JobsAware(jobs: jobs) { list in
-            VStack(spacing: 0) {
-                if !list.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            chip("Shell", id: 0, running: true)
-                            ForEach(list) { job in chip("Job \(job.id): \(job.command)", id: job.id, running: job.running) }
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                    }
-                    .background(Palette.sidebar)
-                    .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                }
-                if selection != 0, let job = list.first(where: { $0.id == selection }) {
-                    JobLogView(job: job, stop: { jobs.stop(job.id) }, close: { jobs.remove(job.id); selection = 0 })
-                } else {
-                    TerminalView(project: project).id("\(project.path)#\(generation)")
-                    HStack {
-                        Text("zsh · \(project.lastPathComponent)").font(Typo.caption).foregroundStyle(Palette.ink3)
-                        Spacer()
-                        Button("New shell") { generation += 1 }.buttonStyle(SecondaryButtonStyle(height: 22))
-                    }
-                    .padding(.horizontal, 12).frame(height: 30)
-                    .background(Palette.sidebar)
-                    .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                }
+        VStack(spacing: 0) {
+            TerminalView(project: root, keep: root.path).id(root.path + "#\(generation)")
+            HStack {
+                Text("zsh · \(root.lastPathComponent)").font(Typo.caption).foregroundStyle(Palette.ink3)
+                Spacer()
+                Button("New shell") { TerminalView.end(root.path); generation += 1 }.buttonStyle(SecondaryButtonStyle(height: 22))
             }
+            .padding(.horizontal, 12).frame(height: 30)
+            .background(Palette.sidebar)
+            .overlay(alignment: .top) { Rectangle().fill(Palette.hairline).frame(height: 1) }
         }
     }
 
-    private func chip(_ title: String, id: Int, running: Bool) -> some View {
-        Button { selection = id } label: {
-            HStack(spacing: 6) {
-                Circle().fill(running ? Palette.aqua : Palette.ink3).frame(width: 6, height: 6)
-                Text(title).font(Typo.caption).lineLimit(1).frame(maxWidth: 220)
-            }
-            .foregroundStyle(selection == id ? Palette.ink : Palette.ink2)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(RoundedRectangle(cornerRadius: 6).fill(selection == id ? Palette.selection : .clear))
-        }
-        .buttonStyle(.plain)
-    }
+    @State private var generation = 0
 }
 
-/// Re-renders when the job list changes.
-private struct JobsAware<Content: View>: View {
-    @ObservedObject var jobs: JobManager
-    @ViewBuilder let content: ([JobManager.Job]) -> Content
-    var body: some View { content(jobs.jobs) }
-}
-
-private struct JobLogView: View {
+struct JobLogView: View {
     @ObservedObject var job: JobManager.Job
     let stop: () -> Void
     let close: () -> Void
@@ -601,8 +510,30 @@ struct TerminalView: NSViewRepresentable {
     let project: URL
     /// HOME for the shell (a Duo agent's computer keeps its shell history and dotfiles inside itself).
     var home: URL? = nil
+    /// With a key, the shell outlives the view: a pane that's moved or reopened finds it as it was.
+    var keep: String? = nil
+    @MainActor private static var kept: [String: LocalProcessTerminalView] = [:]
+    final class Coordinator { var kept = false }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// Ends a kept shell ("New shell", or its project was closed).
+    @MainActor static func end(_ key: String) { kept.removeValue(forKey: key)?.terminate() }
+    /// Types into a kept shell (tests).
+    @MainActor static func type(_ s: String, _ key: String) { kept[key]?.send(txt: s) }
+    @MainActor static func endAll() { kept.values.forEach { $0.terminate() }; kept = [:] }
 
     func makeNSView(context: Context) -> LocalProcessTerminalView {
+        context.coordinator.kept = keep != nil
+        if let keep, let tv = Self.kept[keep] {
+            if tv.process.running { tv.removeFromSuperview(); return tv }
+            Self.kept[keep] = nil
+        }
+        let tv = start()
+        if let keep { Self.kept[keep] = tv }
+        return tv
+    }
+
+    private func start() -> LocalProcessTerminalView {
         let tv = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 500, height: 400))
         tv.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         tv.nativeBackgroundColor = NSColor(Palette.surface)
@@ -620,7 +551,7 @@ struct TerminalView: NSViewRepresentable {
 
     func updateNSView(_ nsView: LocalProcessTerminalView, context: Context) {}
 
-    static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: ()) {
-        nsView.terminate()
+    static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: Coordinator) {
+        if !coordinator.kept { nsView.terminate() }
     }
 }

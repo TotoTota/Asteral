@@ -50,6 +50,8 @@ struct ArtifactSelection: Equatable {
     var label: String
     /// For the request: what it is and what it holds.
     var detail: String
+    /// The cells, when that's what it is.
+    var cells: CellArea?
 }
 
 enum ArtifactStore {

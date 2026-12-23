@@ -17,7 +17,15 @@ final class AppState: ObservableObject {
     let gateway: Gateway
     let engine = EngineController()
 
-    @Published var activity: Activity = .idle
+    @Published var activity: Activity = .idle {
+        didSet {
+            switch activity {
+            case .idle: gateway.progress = nil
+            case .transfer(let label, let received, let total, _): gateway.progress = (label, received, total)
+            case .verifying(let label, _), .unpacking(let label): gateway.progress = (label, 0, 0)
+            }
+        }
+    }
     @Published var phase: EngineController.Phase = .stopped {
         didSet {
             switch phase {
@@ -25,6 +33,7 @@ final class AppState: ObservableObject {
             case .starting: gateway.engineStatus = "starting"
             case .stopped, .failed: gateway.engineStatus = "stopped"
             }
+            if case .failed(let why) = phase { gateway.engineNote = why } else if case .ready = phase { gateway.engineNote = nil }
         }
     }
     @Published var servedContext: Int?
@@ -43,6 +52,7 @@ final class AppState: ObservableObject {
     /// When the gateway last had a request in flight (the dream waits for 10 quiet minutes).
     var lastActivity = Date()
     private var dreamTimer: Timer?
+    private var memoryGuard: Task<Void, Never>?
 
     /// The engine's measured memory for the current settings (Inkling's local build), and the measuring state.
     @Published var measuredPlan: MemoryPlan?
@@ -57,7 +67,7 @@ final class AppState: ObservableObject {
 
     /// Memory available for planning: nil while the engine runs, since what it already holds would count against
     /// itself (a re-measure then saw no room and moved every layer off the GPU on paper). The GPU limit still applies.
-    var planningAvailable: Double? { engine.isRunning ? nil : Hardware.availableMemoryBytes() }
+    var planningAvailable: Double? { engine.isRunning ? nil : MemoryPlanner.plannedAvailableBytes }
     @Published var measureError: String?
     private var measuredSignature = ""
     private var measureTask: Task<MemoryPlan?, Never>?
@@ -71,7 +81,7 @@ final class AppState: ObservableObject {
     @Published var streamKind: StreamKind = .idle
     @Published var compactions: [CompactionEvent] = []
     @Published var logTail: [String] = []
-    @Published var notice: String?
+    @Published var notice: String? { didSet { gateway.engineNote = notice } }
     @Published var gatewayError: String?
     @Published var harnessPaths: [String: String] = [:]
     @Published var harnessesScanned = false
@@ -176,15 +186,42 @@ final class AppState: ObservableObject {
 
     // MARK: Derived
 
-    var engineKind: EngineKind { settings.engineChoice.resolve(for: Catalog.model) }
+    var engineKind: EngineKind { engineKind(for: settings.engineChoice) }
 
-    var budgetBytes: Double {
-        min(settings.memoryCeilingGB * MemoryPlanner.gib, Double(hardware.gpuBudgetBytes))
+    /// The engine a choice runs with the current settings. Auto leaves Splash for the slower llama.cpp only when a model
+    /// that has to fit whole (Muse Glimmer 1.5) can't start on Splash at all; when only image input doesn't fit, it
+    /// stays on Splash without it.
+    func engineKind(for choice: EngineChoice) -> EngineKind {
+        let kind = choice.resolve(for: Catalog.model)
+        guard choice == .auto, kind == .splash, Catalog.model.splash?.streams == false else { return kind }
+        return MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budgetBytes(.splash), vision: settings.vision,
+                                         autoContext: settings.autoContext) == nil ? .llama : .splash
+    }
+
+    var budgetBytes: Double { budgetBytes(engineKind) }
+
+    /// Image input as the engine will run it: Splash starts without it when the model only fits without it under the
+    /// GPU limit macOS sets. The setting itself isn't changed.
+    var visionOn: Bool {
+        guard settings.vision, engineKind == .splash else { return settings.vision }
+        return MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budgetBytes, vision: true, autoContext: settings.autoContext)?.vision ?? true
+    }
+
+    /// Why images are off although they're on in Settings (nil when they aren't).
+    var visionNote: String? {
+        guard settings.vision, !visionOn else { return nil }
+        let need = MemoryPlanner.splashPlan(context: settings.contextTokens, budgetBytes: budgetBytes, vision: true).usedBytes
+        return "Image input is off on Splash here: with it \(Catalog.displayName) needs \(MemoryPlanner.formatGiB(need)) of GPU memory, and macOS leaves Splash \(MemoryPlanner.formatGiB(budgetBytes)). To read images, set the engine to llama.cpp (slower) or raise the GPU limit."
+    }
+
+    private func budgetBytes(_ kind: EngineKind) -> Double {
+        let gpu = Double(hardware.gpuBudgetBytes)
+        return min(settings.memoryCeilingGB * MemoryPlanner.gib, kind == .splash ? SplashEngine.budget(gpuLimit: gpu) : gpu)
     }
 
     var plan: MemoryPlan {
         if let m = measuredPlan, measuredSignature == measureSignature { return m }
-        return MemoryPlanner.plan(engine: engineKind, context: settings.contextTokens, budgetBytes: budgetBytes, vision: settings.vision)
+        return MemoryPlanner.plan(engine: engineKind, context: settings.contextTokens, budgetBytes: budgetBytes, vision: visionOn)
     }
 
     // MARK: Measured memory (the locally built llama.cpp engine)
@@ -203,7 +240,7 @@ final class AppState: ObservableObject {
         EngineController.LaunchOptions(
             kind: kind, port: settings.enginePort, context: context,
             memoryCeilingGB: min(settings.memoryCeilingGB, Double(hardware.gpuBudgetBytes) / MemoryPlanner.gib),
-            effort: settings.effort, vision: settings.vision, keepWarm: settings.keepWarm,
+            effort: settings.effort, vision: visionOn, keepWarm: settings.keepWarm,
             kvFolder: settings.kvDiskCache ? KVStore.folder(kind) : nil, kvCapGB: settings.kvCacheCapGB,
             ubatch: ubatch, streamedLayers: streamedLayers, draft: draft)
     }
@@ -335,7 +372,7 @@ final class AppState: ObservableObject {
         var p = EngineMeasure.plan(r, context: settings.contextTokens, budgetBytes: budgetBytes, ubatch: ub,
                                    smallestUbatch: Self.measuredUbatches.last!)
         p.draftDropped = true
-        let available = Hardware.availableMemoryBytes()
+        let available = MemoryPlanner.plannedAvailableBytes
         if Self.overBytes(p, available: available) > 0,
            let s = await fitStreaming(base: p, available: available, draft: false) { p = s }
         return p.fits && freeMemoryBlocker(for: p) == nil ? p : nil
@@ -350,23 +387,21 @@ final class AppState: ObservableObject {
         var p = EngineMeasure.plan(r, context: context, budgetBytes: budgetBytes, ubatch: ub,
                                    smallestUbatch: Self.measuredUbatches.last!)
         p.draftDropped = !draft && Catalog.activeLlamaDraft != nil
-        let available = Hardware.availableMemoryBytes()
+        let available = MemoryPlanner.plannedAvailableBytes
         if Self.overBytes(p, available: available) > 0,
            let s = await fitStreaming(base: p, available: available, draft: draft, context: context), s.fits || !p.fits { p = s }
         return p
     }
 
     /// Auto context: the largest context up to `target` (in 4K steps, at least 16K) whose measured plan fits the GPU
-    /// limit and the memory free now, without the draft (the context comes first). Starts from the measurement's own
+    /// limit and the ceiling, without the draft (the context comes first). Starts from the measurement's own
     /// estimate and confirms it with the engine's measurer, stepping down until one fits. nil when even 16K doesn't.
     func fitContext(upTo target: Int, ubatch: Int?) async -> MemoryPlan? {
         let draft = false
         guard let full = await measurePlan(context: target, ubatch: ubatch, draft: draft) else { return nil }
         if full.fits && freeMemoryBlocker(for: full) == nil { return full }
         var estimate = full.maxContext
-        if let available = Hardware.availableMemoryBytes() {
-            estimate = min(estimate, MemoryPlanner.freeMemoryPlan(full, availableBytes: available, vision: settings.vision).maxContext)
-        }
+        estimate = min(estimate, MemoryPlanner.freeMemoryPlan(full, availableBytes: MemoryPlanner.plannedAvailableBytes, vision: visionOn).maxContext)
         var context = min(target, estimate) / 4096 * 4096
         for _ in 0..<8 {
             guard context >= 16_384 else { return nil }
@@ -393,11 +428,17 @@ final class AppState: ObservableObject {
         return MemoryPlanner.plan(engine: engineKind, context: settings.contextTokens, budgetBytes: ceiling, vision: settings.vision)
     }
 
+    /// macOS gives the GPU less than the memory ceiling: the limit can be raised to the ceiling.
+    var gpuBelowCeiling: Bool { Double(hardware.gpuBudgetBytes) < (settings.memoryCeilingGB - 0.05) * MemoryPlanner.gib }
+
+    /// The limit Raise GPU limit sets: the memory ceiling, never less than what macOS gives now.
+    var raisedLimitMB: Int { max(Int(settings.memoryCeilingGB * 1024), Int(hardware.gpuBudgetBytes / 1_048_576)) }
+
     /// True when only macOS's default GPU limit stands between the user and their chosen context.
     /// With expert streaming, also true when a higher limit would run the model without streaming.
     var needsGPULimitRaise: Bool {
         let base = measuredSignature == measureSignature ? (measuredBase ?? plan) : plan
-        return !base.fits && ceilingPlan.fits && Double(hardware.gpuBudgetBytes) < settings.memoryCeilingGB * MemoryPlanner.gib
+        return (!base.fits || visionNote != nil) && ceilingPlan.fits && Double(hardware.gpuBudgetBytes) < settings.memoryCeilingGB * MemoryPlanner.gib
     }
 
     var isReady: Bool { phase == .ready }
@@ -405,16 +446,15 @@ final class AppState: ObservableObject {
     /// The plan the engine would start with (the context is never shrunk on its own).
     var startPlan: MemoryPlan { plan }
 
-    /// Why the engine can't start with the memory that's free now, or nil when it can (or macOS doesn't say).
-    /// "Available" already leaves out what macOS and the apps in active use hold, so the engine has to fit in it with
-    /// only a small headroom; macOS's own 4 GB is checked once, against the Mac's total RAM.
+    /// Why the engine is too big for this Mac, counting on every other app being closed, or nil when it can start.
+    /// macOS keeps 4 GB of the Mac's total RAM; the GPU limit and the ceiling are checked by the plan itself.
     func freeMemoryBlocker(for plan: MemoryPlan? = nil) -> String? {
-        guard let available = Hardware.availableMemoryBytes() else { return nil }
+        let available = MemoryPlanner.plannedAvailableBytes
         let p = plan ?? startPlan
         guard let shortfall = MemoryPlanner.freeMemoryShortfall(p, availableBytes: available) else { return nil }
         let need = MemoryPlanner.formatGiB(p.engineBytes) + (p.measured ? " (measured)" : "")
         let name = "\(MemoryPlanner.formatTokens(p.contextTokens)) with \(Catalog.displayName)"
-        let now = MemoryPlanner.freeMemoryPlan(p, availableBytes: available, vision: settings.vision)
+        let now = MemoryPlanner.freeMemoryPlan(p, availableBytes: available, vision: visionOn)
         let lower = now.maxContext >= 16_384 ? "lower the context to \(MemoryPlanner.formatTokens(now.maxContext)) or less" : "lower the context"
         switch shortfall {
         case .exceedsMac:
@@ -513,10 +553,10 @@ final class AppState: ObservableObject {
             if size != f.size { needs.append(Need(id: f.path, label: label, file: f, destination: dest)) }
         }
         add("\(Catalog.displayName) \(Catalog.variant)", Catalog.target, Paths.targetFile)
-        if settings.vision { add("Vision projector", Catalog.projector, Paths.projectorFile) }
+        if kind == .splash ? visionOn : settings.vision { add("Vision projector", Catalog.projector, Paths.projectorFile) }
         if kind == .llama, let draft = Catalog.activeLlamaDraft { add("DSpark draft", draft, Paths.llamaDraftFile(draft)) }
         if kind == .splash {
-            if Catalog.draftEnabled { for f in SplashEngine.draftFiles { add("DFlash2 draft", f, Paths.modelFile(f)) } }
+            for f in Catalog.model.splash?.draftFiles ?? [] { add("DFlash2 draft", f, Paths.modelFile(f)) }
             for extra in Catalog.model.llamaFiles { add(extra.label, extra.file, Paths.modelFile(extra.file)) }
         }
         if kind == .llama {
@@ -566,7 +606,7 @@ final class AppState: ObservableObject {
             for extra in Catalog.model.llamaFiles {
                 try await verifyIfNeeded(Paths.modelFile(extra.file), sha: extra.file.sha256, label: "Verifying \(extra.label.lowercased())")
             }
-            if let draft = SplashEngine.draftFiles.first, Catalog.draftEnabled {
+            if let draft = Catalog.model.splash?.draftFiles.first {
                 try await verifyIfNeeded(Paths.modelFile(draft), sha: draft.sha256, label: "Verifying DFlash2 draft")
             }
             Paths.linkModelFiles() // the n-gram table as the GGUF's last part, as Splash loads it
@@ -580,7 +620,7 @@ final class AppState: ObservableObject {
             }
             Paths.linkModelFiles()
         }
-        if settings.vision, let sha = Catalog.projector.sha256 {
+        if kind == .splash ? visionOn : settings.vision, let sha = Catalog.projector.sha256 {
             try await verifyIfNeeded(Paths.projectorFile, sha: sha, label: "Verifying vision projector")
         }
         if !EngineController.isInstalled(kind) {
@@ -590,6 +630,10 @@ final class AppState: ObservableObject {
                     self.activity = .transfer(label: "\(kind.title) engine", received: p.received, total: p.total, rate: p.rate)
                 }
             }
+        }
+        if kind == .splash, Catalog.model.splash?.converted != nil {
+            activity = .transfer(label: "Preparing the model for Splash", received: 0, total: 0, rate: 0)
+            try await SplashEngine.convert(Catalog.model)
         }
         downloader = nil
         activity = .idle
@@ -609,7 +653,7 @@ final class AppState: ObservableObject {
             notice = "\(MemoryPlanner.formatTokens(settings.contextTokens)) of context doesn't fit in memory with \(Catalog.displayName) under this Mac's GPU limit. Lower the context to \(MemoryPlanner.formatTokens(plan.maxContext)) or less\(settings.vision ? " (or turn off Vision input)" : "") and start again."
             return
         }
-        // Never start an engine bigger than the memory that's free now: its GPU memory can't be compressed or
+        // Never start an engine bigger than this Mac can hold beside macOS: its GPU memory can't be compressed or
         // swapped, and taking it from other apps can freeze the screen until macOS restarts. The context isn't shrunk.
         if !measured, kind != .splash, let blocker = freeMemoryBlocker() {
             notice = blocker
@@ -627,6 +671,7 @@ final class AppState: ObservableObject {
             }
             let context: Int
             let launchPlan: MemoryPlan
+            var launchVision = visionOn
             if measured {
                 // The engine's own measurement of these exact arguments decides; nothing is started on a guess.
                 activity = .transfer(label: "Measuring memory", received: 0, total: 0, rate: 0)
@@ -638,7 +683,7 @@ final class AppState: ObservableObject {
                 }
                 // The memory available now decides how many experts stream from the SSD (none if everything fits).
                 if let base = measuredBase, streamingAllowed {
-                    let available = Hardware.availableMemoryBytes()
+                    let available = MemoryPlanner.plannedAvailableBytes
                     if Self.overBytes(base, available: available) <= 0 {
                         m = base
                     } else if let s = await fitStreaming(base: base, available: available), s.fits || !m.fits {
@@ -671,19 +716,18 @@ final class AppState: ObservableObject {
                 launchPlan = m
             } else if kind == .splash {
                 // Splash sizes its own memory within --max-memory, streaming the experts and the n-gram table
-                // through what its floors leave. Its budget is the ceiling, or less when that much isn't free now.
-                let available = Hardware.availableMemoryBytes() ?? budgetBytes
-                let budget = min(budgetBytes, available - MemoryPlanner.startHeadroomBytes)
-                var p = MemoryPlanner.splashPlan(context: settings.contextTokens, budgetBytes: budget, vision: settings.vision)
-                if !p.fits, settings.autoContext, p.maxContext >= 16_384 {
-                    p = MemoryPlanner.splashPlan(context: p.maxContext / 4096 * 4096, budgetBytes: budget, vision: settings.vision)
-                }
-                guard p.fits else {
-                    notice = "Splash needs at least \(MemoryPlanner.formatGiB(p.usedBytes)) for \(MemoryPlanner.formatTokens(p.contextTokens)) of context; \(MemoryPlanner.formatGiB(max(0, budget))) is free for it now. Close apps\(settings.vision ? ", turn off Vision input" : "") or lower the context, and start again."
+                // through what its floors leave. Its budget is the ceiling, macOS's GPU limit or what the
+                // Mac has beyond macOS's share and Splash's own RAM, whichever is lowest.
+                let budget = max(0, min(budgetBytes, MemoryPlanner.roomNow(availableBytes: MemoryPlanner.plannedAvailableBytes) - MemoryPlanner.splashHostBytes))
+                guard let start = MemoryPlanner.splashStart(context: settings.contextTokens, budgetBytes: budget, vision: visionOn, autoContext: settings.autoContext) else {
+                    let p = MemoryPlanner.splashPlan(context: settings.autoContext ? 16_384 : settings.contextTokens, budgetBytes: budget, vision: false)
+                    let need = "\(Catalog.displayName) needs \(MemoryPlanner.formatGiB(p.usedBytes)) on Splash with \(MemoryPlanner.formatTokens(p.contextTokens)) of context"
+                    notice = need + ", and it can use \(MemoryPlanner.formatGiB(budget)) on this Mac. Lower the context, or set the engine to llama.cpp, which needs less."
                     return
                 }
-                context = p.contextTokens
-                launchPlan = p
+                context = start.plan.contextTokens
+                launchPlan = start.plan
+                launchVision = start.vision
             } else {
                 // Without the measurer (it is built with the engine): the formula's plan, checked above.
                 context = settings.contextTokens
@@ -691,11 +735,19 @@ final class AppState: ObservableObject {
             }
             var options = launchOptions(kind: kind, context: context, ubatch: launchPlan.ubatch,
                                         streamedLayers: launchPlan.streamedLayers, draft: !launchPlan.draftDropped)
-            if kind == .splash { options.memoryCeilingGB = launchPlan.budgetBytes / MemoryPlanner.gib }
+            if kind == .splash {
+                options.memoryCeilingGB = launchPlan.budgetBytes / MemoryPlanner.gib
+                options.kvFormat = launchPlan.kvFormat
+            }
+            options.vision = launchVision
             if context < settings.contextTokens {
-                notice = "Auto context: started with \(MemoryPlanner.formatTokens(context)) of context, the most that fits in the memory free now (\(MemoryPlanner.formatTokens(settings.contextTokens)) is set)\(launchPlan.draftDropped ? ", without the draft model" : ""). Close apps and restart the engine for more\(settings.vision ? ", or turn off Vision input" : "")."
+                notice = "Auto context: started with \(MemoryPlanner.formatTokens(context)) of context, the most that fits under your memory ceiling and this Mac's GPU limit (\(MemoryPlanner.formatTokens(settings.contextTokens)) is set)\(launchPlan.draftDropped ? ", without the draft model" : "").\(launchVision ? " Turn off Vision input for more." : "")"
             } else if launchPlan.draftDropped {
-                notice = "\(Catalog.displayName) started without its draft model: with it, \(MemoryPlanner.formatTokens(context)) of context doesn't fit in the memory free now. Answers come without speculative decoding (slower); close apps or lower the context to get it back."
+                notice = "\(Catalog.displayName) started without its draft model: with it, \(MemoryPlanner.formatTokens(context)) of context doesn't fit under your memory ceiling and this Mac's GPU limit. Answers come without speculative decoding (slower); lower the context to get it back."
+            }
+            if settings.vision, !launchVision {
+                let why = visionNote ?? "Started without image input: this Mac doesn't have enough memory for it with this model."
+                notice = [notice, why].compactMap { $0 }.joined(separator: " ")
             }
             streamingNow = launchPlan.streamedLayers > 0 ? launchPlan : nil
             runningPlan = launchPlan
@@ -709,7 +761,7 @@ final class AppState: ObservableObject {
             // The start check keeps 1 GB of headroom above the plan, so a normal load never comes near this.
             let watchdog = Task.detached { [engine] () -> String? in
                 while !Task.isCancelled, engine.isRunning {
-                    if let r = RAMStats.read(), r.pressure >= 4 || r.available < MemoryPlanner.watchdogFloorBytes {
+                    if let r = RAMStats.read(), MemoryPlanner.struggling(pressure: r.pressure, availableBytes: r.available) {
                         engine.killNow()
                         return "The engine was stopped while loading: memory ran low (\(MemoryPlanner.formatGiB(r.available)) available, pressure \(r.pressure >= 4 ? "critical" : "high")). Close some apps or lower the context, and start again."
                     }
@@ -727,7 +779,7 @@ final class AppState: ObservableObject {
             guard let ready else { return }
             servedContext = ready.context
             gateway.link = EngineLink(kind: kind, base: URL(string: "http://127.0.0.1:\(port)")!, modelID: ready.modelID,
-                                      context: ready.context, apiKey: nil, vision: settings.vision,
+                                      context: ready.context, apiKey: nil, vision: launchVision,
                                       model: settings.modelChoice)
             if kind == .llama, settings.kvDiskCache {
                 let kv = SlotCache(folder: KVStore.folder(.llama), cap: Int64(settings.kvCacheCapGB * 1_000_000_000))
@@ -738,6 +790,30 @@ final class AppState: ObservableObject {
             }
             kvSize = KVStore.size()
             phase = .ready
+            guardMemory()
+        }
+    }
+
+    /// The safety stop while the engine runs: when the Mac runs out of memory for about two seconds, the engine is
+    /// killed at once, before macOS can freeze the screen. Splash's conversations are already on the SSD.
+    private func guardMemory() {
+        memoryGuard?.cancel()
+        memoryGuard = Task.detached { [engine, weak self] in
+            var strikes = 0
+            while !Task.isCancelled, engine.isRunning {
+                if let r = RAMStats.read() {
+                    strikes = MemoryPlanner.struggling(pressure: r.pressure, availableBytes: r.available) ? strikes + 1 : 0
+                    if strikes >= MemoryPlanner.runningStrikes {
+                        engine.killNow()
+                        let left = MemoryPlanner.formatGiB(r.available)
+                        await MainActor.run { [weak self] in
+                            self?.notice = "Asteral stopped the engine to protect your Mac: memory ran out (\(left) available). Close some apps or lower the context, then start again."
+                        }
+                        return
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
         }
     }
 
@@ -918,14 +994,14 @@ final class AppState: ObservableObject {
 
     /// Opens Terminal with the command that lifts macOS's GPU memory limit (asks for the user's password; resets at reboot).
     func openGPULimitHelper() {
-        let mb = MemoryPlanner.wiredLimitNeeded(ceilingPlan)
+        let mb = raisedLimitMB
         let text = """
         #!/bin/zsh
         clear
         echo
         echo "  ✦ Asteral · raise the GPU memory limit to \(mb) MB"
         echo "  macOS keeps part of unified memory away from the GPU by default."
-        echo "  This lets the model and a \(MemoryPlanner.formatTokens(settings.contextTokens)) context fit. It resets when you restart the Mac."
+        echo "  This is your memory ceiling in Asteral. Close big apps first. It resets when you restart the Mac."
         echo
         sudo sysctl iogpu.wired_limit_mb=\(mb) && echo && echo "  Done. Return to Asteral and press Ignite."
         """
